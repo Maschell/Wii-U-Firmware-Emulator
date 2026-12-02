@@ -2,6 +2,10 @@
 #pragma once
 
 #include <vector>
+#include <mutex>
+#include <chrono>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <cstdint>
 
@@ -297,9 +301,13 @@ class GPUController {
 public:
 	enum Register {
 		// Interrupt handling
+		GPU_IH_RB_CNTL = 0xC203E00,
 		GPU_IH_RB_BASE = 0xC203E04,
 		GPU_IH_RB_RPTR = 0xC203E08,
+		GPU_IH_RB_WPTR = 0xC203E0C,
+		GPU_IH_RB_WPTR_ADDR_HI = 0xC203E10,
 		GPU_IH_RB_WPTR_ADDR_LO = 0xC203E14,
+		GPU_IH_CNTL = 0xC203E18,
 		GPU_IH_STATUS = 0xC203E20,
 		
 		// Run list controller
@@ -359,9 +367,29 @@ private:
 	DMAController dma;
 	HDPController hdp;
 	
+	uint32_t ih_ring_size();
+
+	// update() runs on the ARM thread, registers are accessed from the PPC
+	// threads. Recursive because PM4 type 0 packets write GPU registers
+	// through physical memory while the lock is held.
+	std::recursive_mutex lock;
+
+	uint32_t ih_rb_cntl;
 	uint32_t ih_rb_base;
 	uint32_t ih_rb_rptr;
+	uint32_t ih_rb_wptr;
 	uint32_t ih_rb_wptr_addr;
+	uint32_t ih_rb_wptr_addr_hi;
+	uint32_t ih_cntl;
+	bool ih_overflow;
+	bool ih_wrapped;
+	uint64_t ih_dropped;
+
+	uint32_t vsync_counter;
+	std::chrono::steady_clock::time_point next_vsync;
+
+	std::unordered_map<uint32_t, uint32_t> shadow_regs;
+	std::unordered_set<uint32_t> shadow_read_logged;
 
 	uint32_t rlc_ucode_addr;
 	uint32_t rlc_ucode_data[0x400];
@@ -373,5 +401,4 @@ private:
 	uint32_t gb_tiling_config;
 	uint32_t cc_rb_backend_disable;
 	
-	uint32_t timer;
 };

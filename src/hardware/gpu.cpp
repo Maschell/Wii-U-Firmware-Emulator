@@ -8,6 +8,9 @@
 #include <cstring>
 
 
+static const std::chrono::microseconds VSYNC_INTERVAL(16667); // 60 Hz
+
+
 void DCController::reset() {
 	crtc_interrupt_control = 0;
 	
@@ -157,6 +160,7 @@ void PM4Processor::execute() {
 			}
 		}
 		else if (opcode == PM4_ME_INITIALIZE) {} // Micro-engine initialization
+		else if (opcode == PM4_EVENT_WRITE) {} // Cache flush / sync events, nothing to do without rendering
 		else if (opcode == PM4_EVENT_WRITE_EOP) {
 			uint32_t addr = args.at(2);
 			int datasel = args.at(3) >> 29;
@@ -532,9 +536,24 @@ void GPUController::reset() {
 	scratch_umsk = 0;
 	scratch_addr = 0;
 	
+	std::lock_guard<std::recursive_mutex> guard(lock);
+
+	ih_rb_cntl = 0;
 	ih_rb_base = 0;
 	ih_rb_rptr = 0;
+	ih_rb_wptr = 0;
 	ih_rb_wptr_addr = 0;
+	ih_rb_wptr_addr_hi = 0;
+	ih_cntl = 0;
+	ih_overflow = false;
+	ih_wrapped = false;
+	ih_dropped = 0;
+
+	vsync_counter = 0;
+	next_vsync = std::chrono::steady_clock::now() + VSYNC_INTERVAL;
+
+	shadow_regs.clear();
+	shadow_read_logged.clear();
 	
 	rlc_ucode_addr = 0;
 	
@@ -548,23 +567,80 @@ void GPUController::reset() {
 	hdp.reset();
 }
 
+// Interrupt handler ring buffer (IH)
+//
+// tcl.rpl (retail, IH::init / IH::wake / IH::getWrPtr / IH::readEntry /
+// IH::setRdPtr) sets the ring up like this:
+//   IH_RB_CNTL  = (log2(size in dwords) << 1) | 0x1C0, later |= 1 (enable)
+//   IH_RB_BASE  = physical ring address >> 8
+//   IH_RB_WPTR_ADDR_LO = physical address of a 4 byte write pointer copy
+//   IH_RB_RPTR  = read pointer in bytes (written by the driver)
+//   IH_CNTL     = 0x01080004, later |= 1
+// The driver reads the write pointer only from the write back copy in memory
+// (byte offset >> 2 = dword index) and wraps its own read index with the ring
+// size. The ring is 0x10000 bytes (2^14 dwords). The bit meanings below follow
+// the R6xx IH_RB_CNTL layout (enable = bit 0, size = bits 1-5, write back
+// enable = bit 8, overflow flag = bit 0 of the write pointer).
+//
+// Each entry is 16 bytes: source id, source data, 0, 0.
+
+uint32_t GPUController::ih_ring_size() {
+	return 4u << ((ih_rb_cntl >> 1) & 0x1F);
+}
+
 void GPUController::trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3) {
-	uint32_t pos = physmem->read<uint32_t>(ih_rb_wptr_addr);
+	if (!(ih_rb_cntl & 1) || !ih_rb_wptr_addr) {
+		ih_dropped++;
+		return;
+	}
+
+	uint32_t size = ih_ring_size();
+	uint32_t pos = ih_rb_wptr & (size - 1);
+	uint32_t next = (pos + 16) & (size - 1);
+	if (next == (ih_rb_rptr & (size - 1))) {
+		// The ring is full: drop the entry instead of overwriting
+		// unread entries, like the hardware does.
+		if (!ih_overflow) {
+			Logger::warning("IH ring overflow (size 0x%X, rptr 0x%X), dropping interrupts", size, ih_rb_rptr);
+		}
+		ih_overflow = true;
+		ih_dropped++;
+		return;
+	}
+
 	physmem->write<uint32_t>(ih_rb_base + pos, type);
 	physmem->write<uint32_t>(ih_rb_base + pos + 4, data1);
 	physmem->write<uint32_t>(ih_rb_base + pos + 8, data2);
 	physmem->write<uint32_t>(ih_rb_base + pos + 12, data3);
-	physmem->write<uint32_t>(ih_rb_wptr_addr, pos + 16);
+
+	if (next < pos && !ih_wrapped) {
+		Logger::info("IH ring wrapped for the first time (size 0x%X)", size);
+		ih_wrapped = true;
+	}
+	ih_rb_wptr = next;
+	if (ih_rb_cntl & 0x100) {
+		physmem->write<uint32_t>(ih_rb_wptr_addr, ih_rb_wptr | (ih_overflow ? 1 : 0));
+	}
 }
 
 void GPUController::update() {
-	timer++;
-	if (timer == 35000) { // Trigger vsync
-		if (dc0.crtc_interrupt_control & 0x01000000) trigger_irq(2, 3, 0, 0);
-		if (dc1.crtc_interrupt_control & 0x01000000) trigger_irq(6, 3, 0, 0);
-		timer = 0;
+	std::lock_guard<std::recursive_mutex> guard(lock);
+
+	// Vertical blank at 60 Hz wall clock time. update() is called very
+	// often (every 100 ARM instructions and in a loop while the ARM waits
+	// for an interrupt), so the clock is only checked every 64 calls.
+	if ((++vsync_counter & 63) == 0) {
+		auto now = std::chrono::steady_clock::now();
+		if (now >= next_vsync) {
+			if (dc0.crtc_interrupt_control & 0x01000000) trigger_irq(2, 3, 0, 0);
+			if (dc1.crtc_interrupt_control & 0x01000000) trigger_irq(6, 3, 0, 0);
+			next_vsync += VSYNC_INTERVAL;
+			if (next_vsync < now) {
+				next_vsync = now + VSYNC_INTERVAL;
+			}
+		}
 	}
-	
+
 	if (dma.check_interrupts()) {
 		trigger_irq(0xE0, 0, 0, 0);
 	}
@@ -574,14 +650,23 @@ void GPUController::update() {
 }
 
 bool GPUController::check_interrupts() {
-	return ih_rb_wptr_addr && physmem->read<uint32_t>(ih_rb_wptr_addr) != ih_rb_rptr;
+	std::lock_guard<std::recursive_mutex> guard(lock);
+	if (!(ih_rb_cntl & 1) || !ih_rb_wptr_addr) return false;
+	uint32_t mask = ih_ring_size() - 1;
+	return (ih_rb_wptr & mask) != (ih_rb_rptr & mask);
 }
 
 uint32_t GPUController::read(uint32_t addr) {
+	std::lock_guard<std::recursive_mutex> guard(lock);
+
 	switch (addr) {
+		case GPU_IH_RB_CNTL: return ih_rb_cntl;
 		case GPU_IH_RB_BASE: return ih_rb_base >> 8;
 		case GPU_IH_RB_RPTR: return ih_rb_rptr;
+		case GPU_IH_RB_WPTR: return ih_rb_wptr | (ih_overflow ? 1 : 0);
+		case GPU_IH_RB_WPTR_ADDR_HI: return ih_rb_wptr_addr_hi;
 		case GPU_IH_RB_WPTR_ADDR_LO: return ih_rb_wptr_addr;
+		case GPU_IH_CNTL: return ih_cntl;
 		case GPU_IH_STATUS: return 5;
 		
 		case GPU_RLC_UCODE_DATA: {
@@ -608,16 +693,47 @@ uint32_t GPUController::read(uint32_t addr) {
 	if (GPU_DMA_START <= addr && addr < GPU_DMA_END) return dma.read(addr);
 	if (GPU_HDP_START <= addr && addr < GPU_HDP_END) return hdp.read(addr);
 	if (GPU_TILING_START <= addr && addr < GPU_TILING_END) return hdp.read(addr);
-	
-	Logger::warning("Unknown gpu read: 0x%X", addr);
-	return 0;
+
+	// Unknown registers read back the last value that was written, so
+	// read-modify-write sequences in the drivers keep their other bits.
+	if (shadow_read_logged.insert(addr).second) {
+		Logger::warning("Unknown gpu read: 0x%X (returning last written value, logged once)", addr);
+	}
+	auto it = shadow_regs.find(addr);
+	return it != shadow_regs.end() ? it->second : 0;
 }
 
 void GPUController::write(uint32_t addr, uint32_t value) {
-	if (addr == GPU_IH_RB_BASE) ih_rb_base = value << 8;
-	else if (addr == GPU_IH_RB_RPTR) ih_rb_rptr = value;
-	else if (addr == GPU_IH_RB_WPTR_ADDR_LO) ih_rb_wptr_addr = value;
-	
+	std::lock_guard<std::recursive_mutex> guard(lock);
+
+	if (addr == GPU_IH_RB_BASE) {
+		ih_rb_base = value << 8;
+		Logger::info("IH_RB_BASE = 0x%08X", ih_rb_base);
+	}
+	else if (addr == GPU_IH_RB_RPTR) {
+		ih_rb_rptr = value;
+		if (ih_overflow && (ih_rb_wptr & (ih_ring_size() - 1)) == (value & (ih_ring_size() - 1))) {
+			ih_overflow = false;
+		}
+	}
+	else if (addr == GPU_IH_RB_WPTR) {
+		ih_rb_wptr = value & ~3;
+		ih_overflow = false;
+	}
+	else if (addr == GPU_IH_RB_WPTR_ADDR_HI) ih_rb_wptr_addr_hi = value;
+	else if (addr == GPU_IH_RB_WPTR_ADDR_LO) {
+		ih_rb_wptr_addr = value & ~3;
+		Logger::info("IH_RB_WPTR_ADDR_LO = 0x%08X", value);
+	}
+	else if (addr == GPU_IH_RB_CNTL) {
+		ih_rb_cntl = value;
+		Logger::info("IH_RB_CNTL = 0x%08X (ring size 0x%X)", value, ih_ring_size());
+	}
+	else if (addr == GPU_IH_CNTL) {
+		ih_cntl = value;
+		Logger::info("IH_CNTL = 0x%08X", value);
+	}
+
 	else if (addr == GPU_RLC_UCODE_ADDR) rlc_ucode_addr = value % 0x400;
 	else if (addr == GPU_RLC_UCODE_DATA) {
 		rlc_ucode_data[rlc_ucode_addr++] = value;
@@ -654,6 +770,7 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 	else if (GPU_TILING_START <= addr && addr < GPU_TILING_END) hdp.write(addr, value);
 	
 	else {
+		shadow_regs[addr] = value;
 		Logger::warning("Unknown gpu write: 0x%X (0x%08X)", addr, value);
 	}
 }
