@@ -6,6 +6,9 @@
 #include <chrono>
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
+
+#include "hardware/scanout.h"
 
 #include <cstdint>
 
@@ -20,41 +23,67 @@ public:
 		D1CRTC_FORCE_COUNT_NOW_CNTL = 0x70,
 		D1CRTC_STATUS = 0x9C,
 		D1CRTC_INTERRUPT_CONTROL = 0xDC,
-		
+
 		// Deep flip queue
 		D1GRPH_ENABLE = 0x100,
 		D1GRPH_CONTROL = 0x104,
+		// radeon D1GRPH_SWAP_CNTL 0x610C [R]. Read-modify-written by the system
+		// (reads 0x10C, writes 0x220 in the snap3 run); meaning unchecked.
+		D1GRPH_SWAP_CNTL = 0x10C,
 		D1GRPH_PRIMARY_SURFACE_ADDRESS = 0x110,
+		// rv770d.h: D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH 0x6914, D2 0x6114 [R].
+		// OSScreen writes 0 here before each flip (osscreen.md setScanoutAddr).
+		D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH = 0x114,
 		D1GRPH_SECONDARY_SURFACE_ADDRESS = 0x118,
+		// WiiUPluginLoaderBackend source/utils/dc.h, indices 0x1848/0x184D/0x184E
+		D1GRPH_PITCH = 0x120,
+		D1GRPH_X_END = 0x134,
+		D1GRPH_Y_END = 0x138,
 		D1GRPH_DFQ_CONTROL = 0x150,
 		D1GRPH_DFQ_STATUS = 0x154,
-		
+
 		// Overlay
 		D1OVL_ENABLE = 0x180,
 		D1OVL_CONTROL1 = 0x184,
 		D1OVL_SURFACE_ADDRESS = 0x190,
-		
+		D1OVL_PITCH = 0x198, // dc.h index 0x1866
+
 		DC_LUT_PWL_DATA = 0x490,
 		DC_LUT_AUTOFILL = 0x4A0
 	};
-	
+
+	DCController(const char *name);
+
 	void reset();
-	
+
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
-	
+
+	// Current scanout surface. Width/height come from X_END/Y_END; if they
+	// were never written, the OSScreen fallback is used (TV 1280x720,
+	// DRC 854x480, osscreen.md [RE]).
+	Scanout::Surface surface();
+
 	uint32_t crtc_interrupt_control;
-	
+
+	const char *name;
+
 private:
 	uint32_t grph_enable;
 	uint32_t grph_control;
+	uint32_t grph_swap_cntl;
 	uint32_t grph_primary_surface_addr;
+	uint32_t grph_primary_surface_addr_high;
 	uint32_t grph_secondary_surface_addr;
 	uint32_t grph_dfq_status;
-	
+	uint32_t grph_pitch;
+	uint32_t grph_x_end;
+	uint32_t grph_y_end;
+
 	uint32_t ovl_enable;
 	uint32_t ovl_control1;
 	uint32_t ovl_surface_addr;
+	uint32_t ovl_pitch;
 
 	uint32_t lut_autofill;
 };
@@ -355,7 +384,11 @@ public:
 	void write(uint32_t addr, uint32_t value);
 	
 	bool check_interrupts();
-	
+
+	// screen 0 = TV (DC0), 1 = DRC (DC1). Writes a PNG of the current
+	// scanout surface. Returns false and sets *message on failure.
+	bool screenshot(int screen, const std::string &path, std::string *message);
+
 private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);
 
@@ -387,6 +420,15 @@ private:
 
 	uint32_t vsync_counter;
 	std::chrono::steady_clock::time_point next_vsync;
+
+	// Automatic dump into logs/scanout/ whenever a screen flips (new scanout
+	// address), at most once per second per screen and only if the picture
+	// changed since the last dump.
+	void on_flip(int screen);
+	std::chrono::steady_clock::time_point last_dump[2];
+	uint64_t last_dump_hash[2];
+	uint32_t dump_count[2];
+	std::string dump_error[2];
 
 	std::unordered_map<uint32_t, uint32_t> shadow_regs;
 	std::unordered_set<uint32_t> shadow_read_logged;

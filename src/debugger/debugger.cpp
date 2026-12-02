@@ -10,6 +10,16 @@
 
 #include <readline/readline.h>
 #include <algorithm>
+#include <fstream>
+#include <iterator>
+#include <thread>
+#include <chrono>
+#include <cstring>
+#include <cstdlib>
+
+
+// Set by SIGINT (emulator.cpp), TCP "pause" and "run <n>s".
+extern bool keyboard_interrupt;
 
 
 const char *HELP_TEXT =
@@ -21,7 +31,11 @@ const char *HELP_TEXT =
 	"\n"
 	"Emulation:\n"
 	"    step (<steps>)\n"
-	"    run\n"
+	"    run (<n>s)                         // with <n>s: pause after n seconds\n"
+	"    pause                              // over TCP: break into the debugger\n"
+	#if BREAKPOINTS
+	"    continue-until <address>           // temporary breakpoint\n"
+	#endif
 	"    reset\n"
 	"    restart\n"
 	#if STATS
@@ -44,7 +58,7 @@ const char *HELP_TEXT =
 	"    \n"
 	#endif
 	#if WATCHPOINTS
-	"    watch add/del virt/phys read/write <address>\n"
+	"    watch add/del virt/phys read/write <address>  // phys write: also device writes\n"
 	"    watch list\n"
 	"    watch clear\n"
 	#endif
@@ -57,6 +71,10 @@ const char *HELP_TEXT =
 	"Memory state:\n"
 	"    read virt/phys <address> <length>  // ARM + PPC\n"
 	"    read code/data <address> <length>  // DSP\n"
+	"    write virt/phys <address> <hex bytes>\n"
+	"    dump virt/phys <address> <length> <file>\n"
+	"    load virt/phys <address> <file>\n"
+	"    setreg <register> <value>\n"
 	"    translate <address>\n"
 	"    memmap\n"
 	"\n"
@@ -66,6 +84,7 @@ const char *HELP_TEXT =
 	"    threads\n"
 	"    thread <id>\n"
 	"    hardware\n"
+	"    screenshot tv/drc <file.png>  // tiled surfaces: raw dump\n"
 	"    ipc\n"
 	"\n"
 	"IOSU:\n"
@@ -135,7 +154,51 @@ Debugger::Debugger(Emulator *emulator) {
 	dsp = new DSPDebugger(&emulator->dsp);
 	
 	core = 0;
+	
+	// Device write watchpoints: log, then stop the processor whose thread
+	// did the write (it is selected in the debugger), or break into the
+	// debugger if the write came from another thread.
+	physmem->setDeviceWatchHandler([](uint32_t wp, uint32_t addr, uint32_t size) {
+		static const char *names[] = {"ARM", "PPC0", "PPC1", "PPC2", "DSP"};
+		Processor *cpu = Processor::current;
+		int index = cpu ? cpu->getIndex() : -1;
+		Sys::out->write(
+			"Device write watchpoint hit at physical address 0x%X (write of %i bytes at 0x%X, %s thread)\n",
+			wp, size, addr, index >= 0 && index < 5 ? names[index] : "main"
+		);
+		if (cpu) cpu->requestBreak();
+		else keyboard_interrupt = true;
+	});
+
+	runGeneration = 0;
+	
+	if (!DebugOptions::script.empty()) {
+		std::ifstream file(DebugOptions::script);
+		if (!file) {
+			Sys::out->write("Failed to open debugger script %s\n", DebugOptions::script);
+		}
+		std::string line;
+		while (std::getline(file, line)) {
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			size_t start = line.find_first_not_of(" \t");
+			if (start == std::string::npos || line[start] == '#') continue;
+			scriptLines.push_back(line.substr(start));
+		}
+	}
+	
+	if (DebugOptions::port) {
+		server.reset(new DebugServer(DebugOptions::port));
+		if (server->start()) {
+			Sys::out->write("Debug server listening on 127.0.0.1:%i\n", DebugOptions::port);
+		}
+		else {
+			Sys::out->write("Failed to start the debug server on port %i\n", DebugOptions::port);
+			server.reset();
+		}
+	}
 }
+
+Debugger::~Debugger() {}
 
 Ref<DebugInterface> Debugger::getInterface() {
 	if (core == 0) return arm;
@@ -149,11 +212,59 @@ Ref<DebugInterface> Debugger::getInterface() {
 bool Debugger::isPPC() { return core == 1 || core == 2 || core == 3; }
 bool Debugger::isDSP() { return core == 4; }
 
+bool Debugger::nextLine(const std::string &prompt, std::string *line, bool *remote) {
+	*remote = false;
+	if (!scriptLines.empty()) {
+		*line = scriptLines.front();
+		scriptLines.pop_front();
+		Sys::out->write("%s%s\n", prompt, *line);
+		return true;
+	}
+	if (server) {
+		if (!server->pop(line)) return false;
+		*remote = true;
+		Sys::out->write("%s%s\n", prompt, *line);
+		return true;
+	}
+	
+	char *text = readline(prompt.c_str());
+	if (!text) return false;
+	*line = text;
+	History::append(text); // as before: the line is not freed
+
+	return true;
+}
+
+void Debugger::removeTempBreakpoints() {
+	#if BREAKPOINTS
+	for (auto &bp : tempBreakpoints) {
+		bp.first->removeBreakpoint(bp.second);
+	}
+	#endif
+	tempBreakpoints.clear();
+}
+
 void Debugger::show(int core) {
 	emulator->pause();
+	runGeneration++; // cancels a pending "run <n>s" timer
+	removeTempBreakpoints();
 	
 	if (core != -1) {
 		this->core = core;
+	}
+	
+	{
+		DebugInterface *debugger = getInterface();
+		std::string format = StringUtils::format("Stopped (%%s): %%s pc=0x%s\n", debugger->format());
+		std::string message = StringUtils::format(
+			format, core == -1 ? "interrupt" : "breakpoint/watchpoint", debugger->name(), debugger->pc()
+		);
+		Sys::out->write(message);
+		
+		if (server) {
+			server->setPaused(true);
+			server->event("@@@ stopped: " + message);
+		}
 	}
 	
 	debugging = true;
@@ -165,18 +276,17 @@ void Debugger::show(int core) {
 		
 		std::vector<std::string> args;
 		
-		char *line = readline(prompt.c_str());
-		if (!line) {
+		std::string line;
+		bool remote;
+		if (!nextLine(prompt, &line, &remote)) {
 			ArgParser parser(debugger->getContext(), args);
 			quit(&parser);
 			return;
 		}
 		
-		History::append(line);
-		
 		std::string current;
-		for (char c : std::string(line)) {
-			if (c == ' ') {
+		for (char c : line) {
+			if (c == ' ' || c == '\t') {
 				if (!current.empty()) {
 					args.push_back(current);
 					current.clear();
@@ -190,9 +300,26 @@ void Debugger::show(int core) {
 			args.push_back(current);
 		}
 		
+		std::string output;
+		Ref<OutputTextStream> stdout_stream = Sys::out;
+		if (remote) {
+			Sys::out = new TeeOutput(stdout_stream, &output);
+		}
+		
 		if (args.size() > 0) {
 			ArgParser parser(debugger->getContext(), args);
 			processCommand(args[0], &parser);
+		}
+		
+		if (remote) {
+			Sys::out = stdout_stream;
+		}
+		if (!debugging && server) {
+			// Resuming: from now on the server only accepts "pause"
+			server->setPaused(false);
+		}
+		if (remote) {
+			server->reply(output);
 		}
 	}
 }
@@ -205,6 +332,10 @@ void Debugger::processCommand(std::string command, ArgParser *args) {
 	
 	else if (command == "step") step(args);
 	else if (command == "run") run(args);
+	else if (command == "pause") pause(args);
+	#if BREAKPOINTS
+	else if (command == "continue-until") continueUntil(args);
+	#endif
 	else if (command == "reset") reset(args);
 	else if (command == "restart") restart(args);
 	#if STATS
@@ -227,6 +358,10 @@ void Debugger::processCommand(std::string command, ArgParser *args) {
 	else if (command == "trace") trace(args);
 	
 	else if (command == "read") read(args);
+	else if (command == "write") write(args);
+	else if (command == "setreg") setreg(args);
+	else if (command == "dump") dump(args);
+	else if (command == "load") load(args);
 	else if (command == "translate") translate(args);
 	else if (command == "memmap") memmap(args);
 	
@@ -238,6 +373,7 @@ void Debugger::processCommand(std::string command, ArgParser *args) {
 	else if (command == "queue") queue(args);
 	else if (command == "devices") devices(args);
 	else if (command == "hardware") hardware(args);
+	else if (command == "screenshot") screenshot(args);
 	else if (command == "ipc") ipc(args);
 	
 	else if (command == "volumes") volumes(args);
@@ -294,8 +430,266 @@ void Debugger::step(ArgParser *args) {
 }
 
 void Debugger::run(ArgParser *args) {
-	if (!args->finish()) return;
+	// run            runs until a breakpoint, watchpoint or interrupt
+	// run <n>s       runs for n seconds (wall clock), then pauses
+	int seconds = 0;
+	if (!args->eof()) {
+		std::string time;
+		if (!args->string(&time)) return;
+		if (!args->finish()) return;
+
+		char *end;
+		long value = strtol(time.c_str(), &end, 10);
+		if (end == time.c_str() || (*end && strcmp(end, "s") != 0) || value <= 0) {
+			Sys::out->write("Usage: run (<seconds>s)\n");
+			return;
+		}
+		seconds = value;
+	}
+
+	if (seconds) {
+		uint32_t generation = ++runGeneration;
+		std::thread([this, generation, seconds] {
+			std::this_thread::sleep_for(std::chrono::seconds(seconds));
+			if (runGeneration == generation) {
+				keyboard_interrupt = true;
+			}
+		}).detach();
+		Sys::out->write("Running for %i seconds.\n", seconds);
+	}
 	debugging = false;
+}
+
+void Debugger::pause(ArgParser *args) {
+	// Sent over TCP while the emulator runs, it breaks into the debugger
+	// (see DebugServer). While paused it only reports the state.
+	if (!args->finish()) return;
+	DebugInterface *debugger = getInterface();
+	std::string format = StringUtils::format("Paused: %%s pc=0x%s\n", debugger->format());
+	Sys::out->write(format, debugger->name(), debugger->pc());
+}
+
+#if BREAKPOINTS
+void Debugger::continueUntil(ArgParser *args) {
+	// Temporary breakpoint on the selected processor (all PPC cores if a
+	// PPC core is selected), removed when the emulator stops again.
+	uint32_t address;
+	if (!args->integer(&address)) return;
+	if (!args->finish()) return;
+
+	std::vector<Processor *> cpus;
+	if (isPPC()) {
+		for (int i = 0; i < 3; i++) cpus.push_back(ppc[i]->getProcessor());
+	}
+	else {
+		cpus.push_back(getInterface()->getProcessor());
+	}
+
+	for (Processor *cpu : cpus) {
+		if (!cpu->isBreakpoint(address)) {
+			cpu->addBreakpoint(address);
+			tempBreakpoints.push_back(std::make_pair(cpu, address));
+		}
+	}
+	Sys::out->write("Running until 0x%08X.\n", address);
+	debugging = false;
+}
+#endif
+
+static bool parseHex(const std::string &text, std::vector<uint8_t> *data) {
+	std::string digits;
+	for (char c : text) {
+		if (isxdigit((unsigned char)c)) digits += c;
+		else if (c != ' ' && c != '_' && c != ':') return false;
+	}
+	if (digits.size() > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+		digits = digits.substr(2);
+	}
+	if (digits.empty() || digits.size() % 2) return false;
+	for (size_t i = 0; i < digits.size(); i += 2) {
+		data->push_back(strtoul(digits.substr(i, 2).c_str(), nullptr, 16));
+	}
+	return true;
+}
+
+// Translates a virtual range page by page (4 KiB). Returns false if a page
+// is not mapped or a physical address is a hardware register.
+bool Debugger::translateRange(bool virt, uint32_t address, uint32_t length, std::vector<std::pair<uint32_t, uint32_t>> *ranges) {
+	uint32_t offset = 0;
+	while (offset < length) {
+		uint32_t addr = address + offset;
+		uint32_t size = std::min<uint32_t>(length - offset, 0x1000 - (addr & 0xFFF));
+		uint32_t phys = addr;
+		if (virt && !getInterface()->translate(&phys)) {
+			Sys::out->write("Address translation failed at 0x%08X.\n", addr);
+			return false;
+		}
+		if (isHardware(phys) || isHardware(phys + size - 1)) {
+			Sys::out->write("0x%08X is a hardware register range, use read/write with 2 or 4 bytes.\n", phys);
+			return false;
+		}
+		ranges->push_back(std::make_pair(phys, size));
+		offset += size;
+	}
+	return true;
+}
+
+void Debugger::write(ArgParser *args) {
+	// write virt/phys <address> <hex bytes>, e.g. write phys 0x10000000 DEADBEEF
+	std::string mode;
+	uint32_t address;
+	if (!args->string(&mode)) return;
+	if (!args->integer(&address)) return;
+	if (!args->check()) return;
+
+	std::string hex;
+	while (!args->eof()) {
+		std::string part;
+		args->string(&part);
+		hex += part;
+	}
+
+	if (mode != "phys" && mode != "virt") {
+		Sys::out->write("Please specify either 'phys' or 'virt'.\n");
+		return;
+	}
+	if (isDSP()) {
+		Sys::out->write("Not supported for the DSP.\n");
+		return;
+	}
+
+	std::vector<uint8_t> data;
+	if (!parseHex(hex, &data)) {
+		Sys::out->write("Invalid hex bytes.\n");
+		return;
+	}
+
+	bool virt = mode == "virt";
+	uint32_t phys = address;
+	if (virt && !getInterface()->translate(&phys)) {
+		Sys::out->write("Address translation failed.\n");
+		return;
+	}
+
+	if (isHardware(phys)) {
+		// Hardware registers: one 16 or 32 bit write
+		if (data.size() != 2 && data.size() != 4) {
+			Sys::out->write("Hardware registers can only be written with 2 or 4 bytes.\n");
+			return;
+		}
+		physmem->write(phys, data.data(), data.size());
+		Sys::out->write("Wrote %i bytes to hardware register 0x%08X.\n", data.size(), phys);
+		return;
+	}
+
+	std::vector<std::pair<uint32_t, uint32_t>> ranges;
+	if (!translateRange(virt, address, data.size(), &ranges)) return;
+
+	uint32_t offset = 0;
+	for (auto &range : ranges) {
+		physmem->write(range.first, data.data() + offset, range.second);
+		offset += range.second;
+	}
+	Sys::out->write("Wrote %i bytes to %s address 0x%08X.\n", data.size(), virt ? "virtual" : "physical", address);
+}
+
+void Debugger::setreg(ArgParser *args) {
+	std::string name;
+	uint32_t value;
+	if (!args->string(&name)) return;
+	if (!args->integer(&value)) return;
+	if (!args->finish()) return;
+
+	if (getInterface()->setRegister(name, value)) {
+		Sys::out->write("%s = 0x%08X\n", name, value);
+	}
+	else {
+		Sys::out->write("Unknown register: %s\n", name);
+	}
+}
+
+void Debugger::dump(ArgParser *args) {
+	// dump phys/virt <address> <length> <file>
+	std::string mode, filename;
+	uint32_t address, length;
+	if (!args->string(&mode)) return;
+	if (!args->integer(&address)) return;
+	if (!args->integer(&length)) return;
+	if (!args->string(&filename)) return;
+	if (!args->finish()) return;
+
+	if (mode != "phys" && mode != "virt") {
+		Sys::out->write("Please specify either 'phys' or 'virt'.\n");
+		return;
+	}
+	if (isDSP()) {
+		Sys::out->write("Not supported for the DSP.\n");
+		return;
+	}
+	if (!length || address + length - 1 < address) {
+		Sys::out->write("Invalid length.\n");
+		return;
+	}
+
+	std::vector<std::pair<uint32_t, uint32_t>> ranges;
+	if (!translateRange(mode == "virt", address, length, &ranges)) return;
+
+	FILE *file = fopen(filename.c_str(), "wb");
+	if (!file) {
+		Sys::out->write("Failed to open %s.\n", filename);
+		return;
+	}
+	std::vector<uint8_t> buffer;
+	for (auto &range : ranges) {
+		buffer.resize(range.second);
+		physmem->read(range.first, buffer.data(), range.second);
+		fwrite(buffer.data(), 1, range.second, file);
+	}
+	bool ok = !ferror(file);
+	fclose(file);
+
+	if (ok) Sys::out->write("Dumped 0x%X bytes from %s address 0x%08X to %s.\n", length, mode, address, filename);
+	else Sys::out->write("Failed to write %s.\n", filename);
+}
+
+void Debugger::load(ArgParser *args) {
+	// load phys/virt <address> <file>
+	std::string mode, filename;
+	uint32_t address;
+	if (!args->string(&mode)) return;
+	if (!args->integer(&address)) return;
+	if (!args->string(&filename)) return;
+	if (!args->finish()) return;
+
+	if (mode != "phys" && mode != "virt") {
+		Sys::out->write("Please specify either 'phys' or 'virt'.\n");
+		return;
+	}
+	if (isDSP()) {
+		Sys::out->write("Not supported for the DSP.\n");
+		return;
+	}
+
+	std::ifstream file(filename, std::ios::binary);
+	if (!file) {
+		Sys::out->write("Failed to open %s.\n", filename);
+		return;
+	}
+	std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	if (data.empty() || address + data.size() - 1 < address) {
+		Sys::out->write("The file is empty or does not fit.\n");
+		return;
+	}
+
+	std::vector<std::pair<uint32_t, uint32_t>> ranges;
+	if (!translateRange(mode == "virt", address, data.size(), &ranges)) return;
+
+	uint32_t offset = 0;
+	for (auto &range : ranges) {
+		physmem->write(range.first, data.data() + offset, range.second);
+		offset += range.second;
+	}
+	Sys::out->write("Loaded 0x%X bytes from %s to %s address 0x%08X.\n", data.size(), filename, mode, address);
 }
 
 void Debugger::reset(ArgParser *args) {
@@ -517,6 +911,7 @@ void Debugger::watch(ArgParser *args) {
 		for (int i = 0; i < 4; i++) {
 			cpu->watchpoints[i / 2][i % 2].clear();
 		}
+		physmem->clearDeviceWatches();
 	}
 	else if (command == "add" || command == "del") {
 		std::string mode, type;
@@ -555,15 +950,27 @@ void Debugger::watch(ArgParser *args) {
 			else {
 				Sys::out->write("Added watchpoint (%s) at %s address 0x%X.\n", type, mode, address);
 				cpu->addWatchpoint(write, virt, address);
+				if (write && !virt && !isDSP()) {
+					// Also catch writes by devices (GPU, DMA, IPC, ...)
+					physmem->addDeviceWatch(address);
+					Sys::out->write("Device writes to physical address 0x%X are watched too.\n", address);
+				}
 			}
 		}
 		else {
-			if (!exists) {
-				Sys::out->write("Watchpoint (%s) at %s address 0x%X does not exists.\n", type, mode, address);
-			}
-			else {
+			// Device watches are global, so they are removed even if the
+			// selected processor has no matching CPU watchpoint (e.g. after
+			// a stop switched the selected processor).
+			bool device = write && !virt && !isDSP() && physmem->removeDeviceWatch(address);
+			if (exists) {
 				Sys::out->write("Removed watchpoint (%s) at %s address 0x%X.\n", type, mode, address);
 				cpu->removeWatchpoint(write, virt, address);
+			}
+			if (device) {
+				Sys::out->write("Removed device write watch at physical address 0x%X.\n", address);
+			}
+			if (!exists && !device) {
+				Sys::out->write("Watchpoint (%s) at %s address 0x%X does not exists.\n", type, mode, address);
 			}
 		}
 	}
@@ -669,16 +1076,26 @@ void Debugger::memmap(ArgParser *args) {
 	getInterface()->printMemoryMap();
 }
 
+// The module list is the same for all PPC cores: use the selected PPC core,
+// otherwise the first PPC core with the MMU on (PPC1 if none).
+Ref<PPCDebugger> Debugger::modulePPC() {
+	if (isPPC()) return ppc[core - 1];
+	for (int i = 0; i < 3; i++) {
+		if (ppc[i]->getProcessor()->isEnabled() && (emulator->ppc[i].core.msr & 0x10)) return ppc[i];
+	}
+	return ppc[1];
+}
+
 void Debugger::modules(ArgParser *args) {
 	if (!args->finish()) return;
-	ppc[1]->printModules();
+	modulePPC()->printModules();
 }
 
 void Debugger::module(ArgParser *args) {
 	std::string name;
 	if (!args->string(&name)) return;
 	if (!args->finish()) return;
-	ppc[1]->printModuleDetails(name);
+	modulePPC()->printModuleDetails(name);
 }
 
 void Debugger::threads(ArgParser *args) {
@@ -719,6 +1136,22 @@ void Debugger::ipc(ArgParser *args) {
 		}
 		ppc[i]->printIPC();
 	}
+}
+
+void Debugger::screenshot(ArgParser *args) {
+	std::string screen, path;
+	if (!args->string(&screen)) return;
+	if (!args->string(&path)) return;
+	if (!args->finish()) return;
+
+	if (screen != "tv" && screen != "drc") {
+		Sys::out->write("Screen must be tv or drc.\n");
+		return;
+	}
+
+	std::string message;
+	emulator->hardware.gpu.screenshot(screen == "tv" ? 0 : 1, path, &message);
+	Sys::out->write("%s\n", message);
 }
 
 void Debugger::hardware(ArgParser *args) {

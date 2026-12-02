@@ -70,7 +70,7 @@ public:
 			}
 		}
 		
-		physmem->write<T>(addr, value);
+		physmem->writeFromCPU<T>(addr, value);
 		return true;
 	}
 	

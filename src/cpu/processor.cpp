@@ -58,7 +58,19 @@ void Processor::setEnabled(bool enabled) {
 	else disable();
 }
 
+thread_local Processor *Processor::current = nullptr;
+
+void Processor::requestBreak() {
+	emulator->signal(index);
+	paused = true;
+}
+
+int Processor::getIndex() {
+	return index;
+}
+
 void Processor::threadFunc(Processor *cpu) {
+	current = cpu;
 	cpu->mainLoop();
 }
 

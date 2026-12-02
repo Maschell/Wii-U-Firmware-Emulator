@@ -28,6 +28,15 @@ public:
 	
 	void setEnabled(bool enabled);
 	
+	// Stops this processor and breaks into the debugger with it selected
+	// (like a breakpoint). Called from the processor's own thread.
+	void requestBreak();
+	int getIndex();
+	
+	// The processor whose thread is running the current code (null on
+	// other threads, e.g. the main thread).
+	static thread_local Processor *current;
+	
 	virtual void reset() = 0;
 	virtual void step() = 0;
 

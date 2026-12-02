@@ -9,6 +9,7 @@
 #include "debugger/ppc.h"
 #include "debugger/arm.h"
 #include "debugger/dsp.h"
+#include "debugger/debugserver.h"
 
 #include "physicalmemory.h"
 #include "config.h"
@@ -16,6 +17,9 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <deque>
+#include <memory>
+#include <atomic>
 
 
 class Emulator;
@@ -44,6 +48,8 @@ class Debugger : public RefCountedObj {
 public:
 	Debugger(Emulator *emulator);
 	
+	~Debugger();
+	
 	void show(int core);
 	
 private:
@@ -60,6 +66,10 @@ private:
 	
 	void step(ArgParser *parser);
 	void run(ArgParser *parser);
+	void pause(ArgParser *parser);
+	#if BREAKPOINTS
+	void continueUntil(ArgParser *parser);
+	#endif
 	void reset(ArgParser *parser);
 	void restart(ArgParser *parser);
 	#if STATS
@@ -83,10 +93,16 @@ private:
 	void trace(ArgParser *parser);
 	
 	void read(ArgParser *parser);
+	void write(ArgParser *parser);
+	void setreg(ArgParser *parser);
+	void dump(ArgParser *parser);
+	void load(ArgParser *parser);
+	bool translateRange(bool virt, uint32_t address, uint32_t length, std::vector<std::pair<uint32_t, uint32_t>> *ranges);
 	void translate(ArgParser *parser);
 	void memmap(ArgParser *parser);
 	
 	void modules(ArgParser *parser);
+	Ref<PPCDebugger> modulePPC();
 	void module(ArgParser *parser);
 	void threads(ArgParser *parser);
 	void thread(ArgParser *parser);
@@ -95,6 +111,7 @@ private:
 	void devices(ArgParser *parser);
 	void ipc(ArgParser *parser);
 	void hardware(ArgParser *parser);
+	void screenshot(ArgParser *parser);
 	
 	void volumes(ArgParser *parser);
 	void fileclients(ArgParser *parser);
@@ -109,4 +126,12 @@ private:
 	
 	int core;
 	bool debugging;
+	
+	bool nextLine(const std::string &prompt, std::string *line, bool *remote);
+	void removeTempBreakpoints();
+	
+	std::deque<std::string> scriptLines;      // --script
+	std::unique_ptr<DebugServer> server;      // --debug-port
+	std::atomic<uint32_t> runGeneration;      // cancels stale "run <n>s" timers
+	std::vector<std::pair<Processor *, uint32_t>> tempBreakpoints; // continue-until
 };

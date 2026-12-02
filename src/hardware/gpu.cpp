@@ -6,25 +6,56 @@
 #include "common/endian.h"
 
 #include <cstring>
+#include <sys/stat.h>
 
 
 static const std::chrono::microseconds VSYNC_INTERVAL(16667); // 60 Hz
+static const std::chrono::seconds SCANOUT_DUMP_INTERVAL(1);
+static const uint32_t SCANOUT_DUMP_LIMIT = 200; // per screen and run
 
+
+DCController::DCController(const char *name) {
+	this->name = name;
+}
 
 void DCController::reset() {
 	crtc_interrupt_control = 0;
-	
+
 	grph_enable = 0;
 	grph_control = 0;
+	grph_swap_cntl = 0;
 	grph_primary_surface_addr = 0;
+	grph_primary_surface_addr_high = 0;
 	grph_secondary_surface_addr = 0;
 	grph_dfq_status = 0;
-	
+	grph_pitch = 0;
+	grph_x_end = 0;
+	grph_y_end = 0;
+
 	ovl_enable = 0;
 	ovl_control1 = 0;
 	ovl_surface_addr = 0;
-	
+	ovl_pitch = 0;
+
 	lut_autofill = 0;
+}
+
+Scanout::Surface DCController::surface() {
+	bool tv = name[0] == 'T';
+	Scanout::Surface s;
+	s.address = grph_primary_surface_addr & ~0xFF;
+	s.enabled = grph_primary_surface_addr & 1;
+	s.pitch = grph_pitch & 0x3FFF;
+	s.control = grph_control;
+	s.width = grph_x_end & 0x3FFF;
+	s.height = grph_y_end & 0x3FFF;
+	s.fallback_size = false;
+	if (!s.width || !s.height) {
+		s.width = tv ? 1280 : 854;
+		s.height = tv ? 720 : 480;
+		s.fallback_size = true;
+	}
+	return s;
 }
 
 uint32_t DCController::read(uint32_t addr) {
@@ -35,13 +66,19 @@ uint32_t DCController::read(uint32_t addr) {
 		
 		case D1GRPH_ENABLE: return grph_enable;
 		case D1GRPH_CONTROL: return grph_control;
+		case D1GRPH_SWAP_CNTL: return grph_swap_cntl;
 		case D1GRPH_PRIMARY_SURFACE_ADDRESS: return grph_primary_surface_addr;
+		case D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH: return grph_primary_surface_addr_high;
 		case D1GRPH_SECONDARY_SURFACE_ADDRESS: return grph_secondary_surface_addr;
+		case D1GRPH_PITCH: return grph_pitch;
+		case D1GRPH_X_END: return grph_x_end;
+		case D1GRPH_Y_END: return grph_y_end;
 		case D1GRPH_DFQ_STATUS: return grph_dfq_status;
-		
+
 		case D1OVL_ENABLE: return ovl_enable;
 		case D1OVL_CONTROL1: return ovl_control1;
 		case D1OVL_SURFACE_ADDRESS: return ovl_surface_addr;
+		case D1OVL_PITCH: return ovl_pitch;
 		
 		case DC_LUT_AUTOFILL: return lut_autofill;
 	}
@@ -54,9 +91,29 @@ void DCController::write(uint32_t addr, uint32_t value) {
 	if (addr == D1CRTC_INTERRUPT_CONTROL) crtc_interrupt_control = value;
 	
 	else if (addr == D1GRPH_ENABLE) grph_enable = value;
-	else if (addr == D1GRPH_CONTROL) grph_control = value;
+	else if (addr == D1GRPH_CONTROL) {
+		if (value != grph_control) {
+			// Bit fields after radeon r600 [R]: depth 0-1, format 8-10, array mode 20-23
+			Logger::info(
+				"DC %s: D1GRPH_CONTROL = 0x%08X (depth %i, format %i, array mode %i = %s)",
+				name, value, value & 3, (value >> 8) & 7, Scanout::arrayMode(value),
+				Scanout::isLinear(value) ? "linear" : "tiled"
+			);
+		}
+		grph_control = value;
+	}
+	else if (addr == D1GRPH_SWAP_CNTL) {
+		if (value != grph_swap_cntl) {
+			Logger::info("DC %s: D1GRPH_SWAP_CNTL = 0x%08X (not applied to the scanout dump)", name, value);
+		}
+		grph_swap_cntl = value;
+	}
 	else if (addr == D1GRPH_PRIMARY_SURFACE_ADDRESS) grph_primary_surface_addr = value;
+	else if (addr == D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH) grph_primary_surface_addr_high = value;
 	else if (addr == D1GRPH_SECONDARY_SURFACE_ADDRESS) grph_secondary_surface_addr = value;
+	else if (addr == D1GRPH_PITCH) grph_pitch = value;
+	else if (addr == D1GRPH_X_END) grph_x_end = value;
+	else if (addr == D1GRPH_Y_END) grph_y_end = value;
 	else if (addr == D1GRPH_DFQ_CONTROL) {
 		if (value & 1) {
 			grph_dfq_status |= 0x100;
@@ -71,6 +128,7 @@ void DCController::write(uint32_t addr, uint32_t value) {
 	else if (addr == D1OVL_ENABLE) ovl_enable = value;
 	else if (addr == D1OVL_CONTROL1) ovl_control1 = value;
 	else if (addr == D1OVL_SURFACE_ADDRESS) ovl_surface_addr = value;
+	else if (addr == D1OVL_PITCH) ovl_pitch = value;
 	
 	else if (addr == DC_LUT_PWL_DATA) {}
 	else if (addr == DC_LUT_AUTOFILL) {
@@ -523,6 +581,8 @@ HDPHandle *HDPController::find_handle(uint32_t addr) {
 
 
 GPUController::GPUController(PhysicalMemory *physmem) :
+	dc0("TV"),
+	dc1("DRC"),
 	cp(physmem),
 	dma(physmem)
 {
@@ -554,7 +614,14 @@ void GPUController::reset() {
 
 	shadow_regs.clear();
 	shadow_read_logged.clear();
-	
+
+	for (int i = 0; i < 2; i++) {
+		last_dump[i] = std::chrono::steady_clock::time_point();
+		last_dump_hash[i] = 0;
+		dump_count[i] = 0;
+		dump_error[i].clear();
+	}
+
 	rlc_ucode_addr = 0;
 	
 	gb_tiling_config = 0;
@@ -762,8 +829,16 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 		}
 	}
 	
-	else if (GPU_DC0_START <= addr && addr < GPU_DC0_END) dc0.write(addr - GPU_DC0_START, value);
-	else if (GPU_DC1_START <= addr && addr < GPU_DC1_END) dc1.write(addr - GPU_DC1_START, value);
+	else if (GPU_DC0_START <= addr && addr < GPU_DC0_END) {
+		uint32_t old = dc0.read(DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS);
+		dc0.write(addr - GPU_DC0_START, value);
+		if (addr - GPU_DC0_START == DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS && value != old) on_flip(0);
+	}
+	else if (GPU_DC1_START <= addr && addr < GPU_DC1_END) {
+		uint32_t old = dc1.read(DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS);
+		dc1.write(addr - GPU_DC1_START, value);
+		if (addr - GPU_DC1_START == DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS && value != old) on_flip(1);
+	}
 	else if (GPU_CP_START <= addr && addr < GPU_CP_END) cp.write(addr, value);
 	else if (GPU_DMA_START <= addr && addr < GPU_DMA_END) dma.write(addr, value);
 	else if (GPU_HDP_START <= addr && addr < GPU_HDP_END) hdp.write(addr, value);
@@ -773,4 +848,89 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 		shadow_regs[addr] = value;
 		Logger::warning("Unknown gpu write: 0x%X (0x%08X)", addr, value);
 	}
+}
+
+
+bool GPUController::screenshot(int screen, const std::string &path, std::string *message) {
+	std::lock_guard<std::recursive_mutex> guard(lock);
+	
+	DCController *dc = screen == 0 ? &dc0 : &dc1;
+	Scanout::Surface s = dc->surface();
+	bool tiled = !Scanout::isLinear(s.control);
+	
+	std::vector<uint8_t> rgb;
+	std::string stats, error;
+	if (!Scanout::capture(physmem, s, true, &rgb, &stats, &error)) {
+		*message = StringUtils::format(
+			"%s: %s (address 0x%08X, pitch %i, control 0x%08X)",
+			dc->name, error, s.address, s.pitch, s.control
+		);
+		return false;
+	}
+	if (!Scanout::writePNG(path, s.width, s.height, rgb)) {
+		*message = StringUtils::format("%s: failed to write %s", dc->name, path);
+		return false;
+	}
+	*message = StringUtils::format(
+		"%s: %ix%i%s, pitch %i, address 0x%08X%s, control 0x%08X, %s -> %s%s",
+		dc->name, s.width, s.height, s.fallback_size ? " (OSScreen fallback, X_END/Y_END not set)" : "",
+		s.pitch, s.address, s.enabled ? "" : " (disabled)", s.control, stats, path,
+		tiled ? StringUtils::format(" (tiled, nicht unterstuetzt: raw dump, array mode %i)", Scanout::arrayMode(s.control)) : ""
+	);
+	return true;
+}
+
+void GPUController::on_flip(int screen) {
+	if (dump_count[screen] >= SCANOUT_DUMP_LIMIT) return;
+	
+	auto now = std::chrono::steady_clock::now();
+	if (now - last_dump[screen] < SCANOUT_DUMP_INTERVAL) return;
+	
+	DCController *dc = screen == 0 ? &dc0 : &dc1;
+	Scanout::Surface s = dc->surface();
+	bool tiled = !Scanout::isLinear(s.control);
+	
+	// Tiled surfaces (GX2) are not detiled yet. They are dumped raw, as if
+	// they were linear, so the pixel values can still be inspected.
+	std::vector<uint8_t> rgb;
+	std::string stats, error;
+	if (!Scanout::capture(physmem, s, true, &rgb, &stats, &error)) {
+		if (error != dump_error[screen]) {
+			Logger::warning("Scanout %s: %s (address 0x%08X)", dc->name, error, s.address);
+			dump_error[screen] = error;
+		}
+		last_dump[screen] = now;
+		return;
+	}
+	if (tiled) {
+		error = StringUtils::format("tiled, nicht unterstuetzt (array mode %i), raw dump", Scanout::arrayMode(s.control));
+		if (error != dump_error[screen]) {
+			Logger::warning("Scanout %s: %s", dc->name, error);
+			dump_error[screen] = error;
+		}
+	}
+	else {
+		dump_error[screen].clear();
+	}
+	
+	uint64_t hash = 0xCBF29CE484222325ull;
+	for (uint8_t c : rgb) {
+		hash = (hash ^ c) * 0x100000001B3ull;
+	}
+	if (hash == last_dump_hash[screen]) return;
+	
+	mkdir("logs/scanout", 0755);
+	std::string path = StringUtils::format(
+		"logs/scanout/%s_%03i%s.png", screen == 0 ? "tv" : "drc", dump_count[screen], tiled ? "_tiled_raw" : ""
+	);
+	if (Scanout::writePNG(path, s.width, s.height, rgb)) {
+		Logger::info(
+			"Scanout %s: %ix%i%s, pitch %i, address 0x%08X, control 0x%08X, %s -> %s",
+			dc->name, s.width, s.height, s.fallback_size ? " (fallback size)" : "",
+			s.pitch, s.address, s.control, stats, path
+		);
+		dump_count[screen]++;
+		last_dump_hash[screen] = hash;
+	}
+	last_dump[screen] = now;
 }

@@ -4,6 +4,9 @@
 #include "common/logger.h"
 
 int main(int argc, const char *argv[]) {
+	// Removes --script and --debug-port from argv (see DebugOptions)
+	argc = DebugOptions::consume(argc, argv);
+
 	Logger::init(Logger::DEBUG);
 	History::init();
 

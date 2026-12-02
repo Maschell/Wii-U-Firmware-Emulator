@@ -40,6 +40,7 @@ public:
 	void printModuleDetails(std::string name);
 	void printThreads();
 	void printThreadDetails(uint32_t thread);
+	bool setRegister(const std::string &name, uint32_t value);
 	void printIPC();
 	
 	#if STATS

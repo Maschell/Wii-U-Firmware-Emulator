@@ -68,7 +68,7 @@ public:
 		checkWatchpoints(true, false, addr, sizeof(T));
 		#endif
 		
-		physmem->write<T>(addr, value);
+		physmem->writeFromCPU<T>(addr, value);
 		return true;
 	}
 	

@@ -28,6 +28,7 @@ public:
 	void printMemoryMap();
 	void printThreads();
 	void printThreadDetails(uint32_t id);
+	bool setRegister(const std::string &name, uint32_t value);
 	
 	Buffer read(uint32_t address, uint32_t length, bool code);
 	

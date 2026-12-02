@@ -765,3 +765,21 @@ void ARMDebugger::printStats() {
 	Sys::out->write("    MMU cache misses: %i\n", cpu->mmu.cache.misses);
 }
 #endif
+
+bool ARMDebugger::setRegister(const std::string &name, uint32_t value) {
+	std::string upper;
+	for (char c : name) upper += toupper((unsigned char)c);
+	
+	if (upper.size() >= 2 && upper[0] == 'R' && isdigit((unsigned char)upper[1])) {
+		int index = atoi(upper.c_str() + 1);
+		if (index < 0 || index >= 16 || upper != StringUtils::format("R%i", index)) return false;
+		cpu->core.regs[index] = value;
+	}
+	else if (upper == "SP") cpu->core.regs[13] = value;
+	else if (upper == "LR") cpu->core.regs[14] = value;
+	else if (upper == "PC") cpu->core.regs[15] = value;
+	else if (upper == "CPSR") cpu->core.cpsr = value;
+	else if (upper == "SPSR") cpu->core.spsr = value;
+	else return false;
+	return true;
+}

@@ -25,6 +25,7 @@ public:
 	void printMemoryMap();
 	void printThreads();
 	void printThreadDetails(uint32_t id);
+	bool setRegister(const std::string &name, uint32_t value);
 	void printMessageQueues();
 	void printMessageQueueDetails(uint32_t id);
 	void printDevices();

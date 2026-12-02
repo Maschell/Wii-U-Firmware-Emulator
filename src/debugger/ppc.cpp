@@ -6,6 +6,24 @@
 #include <algorithm>
 
 
+// OSThread layout and list heads, checked against retail coreinit.rpl
+// (Ghidra) [RE]:
+//   0x100567F8  head of the active thread list (OSEnableAllThreadFPUException,
+//               OSJoinThread, OSDetachThread)
+//   0x10081018  head of the loaded RPL list (OSDynLoad_GetRPLInfo,
+//               OSDynLoad_AcquireContainingModule); next = +0x54, info = +0x28
+//   +0x304 & 7  affinity (OSGetThreadAffinity)
+//   +0x320      tag 'tHrD' (OSGetActiveThreadLink)
+//   +0x324      state byte, 0/8 = terminated (OSIsThreadTerminated)
+//   +0x330      base priority, +0x5BC thread type (OSGetThreadPriority)
+//   +0x38C      next active thread (OSEnableAllThreadFPUException)
+//   +0x5C0      name (OSGetThreadName)
+// Not checked: +0xC stack pointer, +0x35C wait queue, +0x394/0x398 stack,
+// +0x39C entry point.
+static const uint32_t ACTIVE_THREAD_LIST = 0x100567F8;
+static const uint32_t LOADED_RPL_LIST = 0x10081018;
+
+
 static uint32_t phys(uint32_t address) {
 	if (address >= 0xFFE00000) {
 		return address - 0xFFE00000 + 0x08000000;
@@ -324,9 +342,18 @@ void PPCDebugger::printBAT(uint32_t batu, uint32_t batl) {
 }
 
 void PPCDebugger::printModules() {
+	if (!(cpu->core.msr & 0x10)) {
+		Sys::out->write("%s: MMU is disabled (real mode or core reset), the module list is not available.\n", name());
+		return;
+	}
+
 	ModuleList modules = getModules();
 	std::sort(modules.begin(), modules.end(), PPCModule::compareText);
-	
+
+	if (modules.empty()) {
+		Sys::out->write("%s: no modules (0x%08X not mapped or empty, coreinit not loaded yet?).\n", name(), LOADED_RPL_LIST);
+	}
+
 	for (Ref<PPCModule> module : modules) {
 		Sys::out->write(" %08X: %s\n", module->text, module->path);
 	}
@@ -348,18 +375,32 @@ const char *ThreadAffinity[] = {
 	"core 2", "core 0/2", "core 1/2", "any core"
 };
 
+
 void PPCDebugger::printThreads() {
-	if (!(cpu->core.msr & 0x10)) return;
-	
+	if (!(cpu->core.msr & 0x10)) {
+		Sys::out->write("%s: MMU is disabled (real mode or core reset), the thread list is not available.\n", name());
+		return;
+	}
+
 	ModuleList modules = getModules();
-	
-	uint32_t thread = 0x100567F8;
-	if (!translate(&thread)) return;
-	
+
+	uint32_t thread = ACTIVE_THREAD_LIST;
+	if (!translate(&thread)) {
+		Sys::out->write("%s: 0x%08X is not mapped (coreinit not loaded yet?).\n", name(), ACTIVE_THREAD_LIST);
+		return;
+	}
+
 	thread = physmem->read<uint32_t>(thread);
+	if (!thread) {
+		Sys::out->write("%s: the active thread list is empty.\n", name());
+		return;
+	}
 	while (thread) {
 		uint32_t addr = thread;
-		if (!translate(&thread)) break;
+		if (!translate(&thread)) {
+			Sys::out->write(" %08X:  <not mapped, list ends here>\n", addr);
+			break;
+		}
 		
 		uint32_t entryPoint = physmem->read<uint32_t>(thread + 0x39C);
 		
@@ -383,8 +424,13 @@ void PPCDebugger::printThreads() {
 		std::string core = StringUtils::format("[%s]", ThreadAffinity[affinity]);
 		
 		uint8_t stateId = physmem->read<uint8_t>(thread + 0x324);
-		uint32_t priority = physmem->read<uint32_t>(thread + 0x32C);
-		
+
+		// Same as OSGetThreadPriority: base priority minus 0x20 per type
+		int priority = physmem->read<uint32_t>(thread + 0x330);
+		uint32_t type = physmem->read<uint32_t>(thread + 0x5BC);
+		if (type == 1) priority -= 0x20;
+		else if (type == 2) priority -= 0x40;
+
 		std::string stateName = "invalid";
 		if (stateId == 1) stateName = "ready";
 		else if (stateId == 2) stateName = "running";
@@ -489,7 +535,7 @@ std::string PPCDebugger::formatAddress(uint32_t addr, ModuleList &modules) {
 PPCDebugger::ModuleList PPCDebugger::getModules() {
 	ModuleList modules;
 	
-	uint32_t addr = 0x10081018;
+	uint32_t addr = LOADED_RPL_LIST;
 	if ((cpu->core.msr & 0x10) && translate(&addr)) {
 		addr = physmem->read<uint32_t>(addr);
 		while (addr) {
@@ -588,3 +634,21 @@ void PPCDebugger::printStats() {
 	Sys::out->write("    System calls:     %i\n", cpu->core.systemCalls);
 }
 #endif
+
+bool PPCDebugger::setRegister(const std::string &name, uint32_t value) {
+	if (name.size() >= 2 && name[0] == 'r' && isdigit((unsigned char)name[1])) {
+		int index = atoi(name.c_str() + 1);
+		if (index < 0 || index >= 32 || name != StringUtils::format("r%i", index)) return false;
+		cpu->core.regs[index] = value;
+	}
+	else if (name == "pc") cpu->core.pc = value;
+	else if (name == "lr") cpu->core.sprs[PPCCore::LR] = value;
+	else if (name == "ctr") cpu->core.sprs[PPCCore::CTR] = value;
+	else if (name == "xer") cpu->core.sprs[PPCCore::XER] = value;
+	else if (name == "cr") cpu->core.cr = value;
+	else if (name == "msr") cpu->core.msr = value;
+	else if (name == "srr0") cpu->core.sprs[PPCCore::SRR0] = value;
+	else if (name == "srr1") cpu->core.sprs[PPCCore::SRR1] = value;
+	else return false;
+	return true;
+}

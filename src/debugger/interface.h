@@ -22,4 +22,8 @@ public:
 	virtual void printMemoryMap() = 0;
 	virtual void printThreads() = 0;
 	virtual void printThreadDetails(uint32_t id) = 0;
+
+	// Sets a register by name (same names as in print). Returns false if
+	// the name is unknown.
+	virtual bool setRegister(const std::string &name, uint32_t value) = 0;
 };

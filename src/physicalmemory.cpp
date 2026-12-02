@@ -16,6 +16,7 @@ PhysicalMemory::PhysicalMemory(Hardware *hardware) {
 	this->hardware = hardware;
 	
 	mem = (char *)malloc(0x100000000);
+	device_watch_count = 0;
 }
 
 PhysicalMemory::~PhysicalMemory() {
@@ -65,6 +66,9 @@ void PhysicalMemory::write(uint32_t addr, const void *buffer, size_t size) {
 		}
 	}
 	else {
+		if (device_watch_count.load(std::memory_order_relaxed)) {
+			checkDeviceWatch(addr, size);
+		}
 		memcpy(mem + addr, buffer, size);
 	}
 }
@@ -77,4 +81,52 @@ Buffer PhysicalMemory::read(uint32_t addr, size_t size) {
 
 void PhysicalMemory::write(uint32_t addr, Buffer buffer) {
 	write(addr, buffer.get(), buffer.size());
+}
+
+void PhysicalMemory::addDeviceWatch(uint32_t addr) {
+	std::lock_guard<std::mutex> guard(device_watch_mutex);
+	if (std::find(device_watches.begin(), device_watches.end(), addr) == device_watches.end()) {
+		device_watches.push_back(addr);
+	}
+	device_watch_count = device_watches.size();
+}
+
+bool PhysicalMemory::removeDeviceWatch(uint32_t addr) {
+	std::lock_guard<std::mutex> guard(device_watch_mutex);
+	auto end = std::remove(device_watches.begin(), device_watches.end(), addr);
+	bool found = end != device_watches.end();
+	device_watches.erase(end, device_watches.end());
+	device_watch_count = device_watches.size();
+	return found;
+}
+
+void PhysicalMemory::clearDeviceWatches() {
+	std::lock_guard<std::mutex> guard(device_watch_mutex);
+	device_watches.clear();
+	device_watch_count = 0;
+}
+
+void PhysicalMemory::setDeviceWatchHandler(std::function<void(uint32_t, uint32_t, uint32_t)> handler) {
+	std::lock_guard<std::mutex> guard(device_watch_mutex);
+	device_watch_handler = handler;
+}
+
+void PhysicalMemory::checkDeviceWatch(uint32_t addr, size_t size) {
+	std::function<void(uint32_t, uint32_t, uint32_t)> handler;
+	uint32_t hit = 0;
+	bool found = false;
+	{
+		std::lock_guard<std::mutex> guard(device_watch_mutex);
+		for (uint32_t wp : device_watches) {
+			if (addr <= wp && wp - addr < size) {
+				hit = wp;
+				found = true;
+				break;
+			}
+		}
+		handler = device_watch_handler;
+	}
+	if (found && handler) {
+		handler(hit, addr, size);
+	}
 }

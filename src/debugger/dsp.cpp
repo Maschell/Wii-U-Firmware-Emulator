@@ -173,3 +173,7 @@ void DSPDebugger::printStats() {
 	Sys::out->write("    DRAM to CPU: %i\n", cpu->dma_transfers[1]);
 }
 #endif
+
+bool DSPDebugger::setRegister(const std::string &name, uint32_t value) {
+	return false;
+}

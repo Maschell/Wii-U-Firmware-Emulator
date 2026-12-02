@@ -6,6 +6,11 @@
 #include "hardware.h"
 
 #include <string>
+#include <vector>
+#include <mutex>
+#include <atomic>
+#include <functional>
+#include <algorithm>
 
 #include <cstdint>
 #include <cstddef>
@@ -29,8 +34,25 @@ public:
 		return value;
 	}
 	
+	// Writes by devices (GPU, DMA, IPC, ...) and the debugger. They are
+	// checked against the device write watchpoints.
 	template <class T>
 	void write(uint32_t addr, T value) {
+		if (isHardware(addr)) {
+			hardware->write<T>(addr, value);
+		}
+		else {
+			if (device_watch_count.load(std::memory_order_relaxed)) {
+				checkDeviceWatch(addr, sizeof(T));
+			}
+			Endian::swap(&value);
+			*(T *)(mem + addr) = value;
+		}
+	}
+
+	// Writes by CPU instructions. The CPU checks its own watchpoints.
+	template <class T>
+	void writeFromCPU(uint32_t addr, T value) {
 		if (isHardware(addr)) {
 			hardware->write<T>(addr, value);
 		}
@@ -39,17 +61,31 @@ public:
 			*(T *)(mem + addr) = value;
 		}
 	}
-	
+
 	void read(uint32_t addr, void *buffer, size_t size);
 	void write(uint32_t addr, const void *buffer, size_t size);
-	
+
 	Buffer read(uint32_t addr, size_t size);
 	void write(uint32_t addr, Buffer data);
-	
+
+	// Device write watchpoints (physical addresses). The handler is called
+	// before the write, with the address and size of the write.
+	void addDeviceWatch(uint32_t addr);
+	bool removeDeviceWatch(uint32_t addr); // returns false if not watched
+	void clearDeviceWatches();
+	void setDeviceWatchHandler(std::function<void(uint32_t, uint32_t, uint32_t)> handler);
+
 private:
+	void checkDeviceWatch(uint32_t addr, size_t size);
+
 	char *mem;
-	
+
 	Hardware *hardware;
+
+	std::mutex device_watch_mutex;
+	std::vector<uint32_t> device_watches;
+	std::atomic<int> device_watch_count;
+	std::function<void(uint32_t, uint32_t, uint32_t)> device_watch_handler;
 };
 
 template <> std::string PhysicalMemory::read<std::string>(uint32_t addr);
