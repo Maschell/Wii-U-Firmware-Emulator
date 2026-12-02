@@ -147,7 +147,8 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 	else if (type == 18) generateB(instr);
 	else if (type == 19) {
 		int type = instr.opcode2();
-		if (type == 16) generateUnimplemented(instr);
+		if (type == 0) generateUnimplemented(instr); // mcrf
+		else if (type == 16) generateUnimplemented(instr);
 		else if (type == 33) generateUnimplemented(instr);
 		else if (type == 50) generateUnimplemented(instr);
 		else if (type == 129) generateUnimplemented(instr);

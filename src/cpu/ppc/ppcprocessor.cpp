@@ -7,6 +7,23 @@
 #include "common/logger.h"
 
 
+std::atomic<uint32_t> PPCProcessor::scr;
+std::atomic<uint32_t> PPCProcessor::iciRequests[3];
+
+uint32_t PPCProcessor::readSCR() {
+	return scr;
+}
+
+void PPCProcessor::writeSCR(uint32_t value) {
+	uint32_t old = scr.exchange(value);
+	uint32_t raised = value & ~old & 0x1C0000;
+	for (int i = 0; i < 3; i++) {
+		if (raised & (0x100000 >> i)) {
+			iciRequests[i]++;
+		}
+	}
+}
+
 PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, int index) :
 	Processor(emulator, index + 1, true),
 	mmu(&emulator->physmem, &core),
@@ -36,6 +53,57 @@ void PPCProcessor::reset() {
 	#endif
 	
 	timer = 0;
+
+	scr = 0;
+	iciRequests[index - 1] = 0;
+	iciHandled = 0;
+}
+
+bool PPCProcessor::loadReserved(uint32_t addr, uint32_t *value) {
+	#if WATCHPOINTS
+	checkWatchpoints(false, true, addr, 4);
+	#endif
+
+	bool supervisor = !(core.msr & 0x4000);
+	if (!mmu.translate(&addr, MemoryAccess::DataRead, supervisor)) {
+		core.sprs[PPCCore::DAR] = addr;
+		core.sprs[PPCCore::DSISR] = 0x40000000;
+		core.triggerException(PPCCore::DSI);
+		return false;
+	}
+
+	#if WATCHPOINTS
+	checkWatchpoints(false, false, addr, 4);
+	#endif
+
+	// Reserve before the load, so a store by another core after the load
+	// cancels the reservation.
+	reservation->reserve(index - 1, addr);
+	*value = physmem->read<uint32_t>(addr);
+	return true;
+}
+
+bool PPCProcessor::storeConditional(uint32_t addr, uint32_t value, bool *success) {
+	#if WATCHPOINTS
+	checkWatchpoints(true, true, addr, 4);
+	#endif
+
+	bool supervisor = !(core.msr & 0x4000);
+	if (!mmu.translate(&addr, MemoryAccess::DataWrite, supervisor)) {
+		core.sprs[PPCCore::DAR] = addr;
+		core.sprs[PPCCore::DSISR] = 0x42000000;
+		core.triggerException(PPCCore::DSI);
+		return false;
+	}
+
+	#if WATCHPOINTS
+	checkWatchpoints(true, false, addr, 4);
+	#endif
+
+	*success = reservation->storeConditional(index - 1, addr, [&] {
+		physmem->writeFromCPU<uint32_t>(addr, value);
+	});
+	return true;
 }
 
 void PPCProcessor::copy(uint32_t dst, uint32_t src, uint32_t length) {
@@ -125,5 +193,11 @@ void PPCProcessor::updateTimer() {
 void PPCProcessor::checkInterrupts() {
 	if (hardware->check_interrupts_ppc(index - 1)) {
 		core.triggerException(PPCCore::ExternalInterrupt);
+	}
+
+	uint32_t requests = iciRequests[index - 1];
+	if (requests != iciHandled) {
+		iciHandled = requests;
+		core.triggerException(PPCCore::ICI);
 	}
 }

@@ -6,21 +6,20 @@ PPCReservation::PPCReservation() {
 }
 
 void PPCReservation::reset() {
-	owner = 0;
-	addr = 0;
+	for (int i = 0; i < 3; i++) {
+		granules[i] = INVALID;
+	}
 }
 
-void PPCReservation::reserve(void *owner, uint32_t addr) {
-	this->owner = owner;
-	this->addr = addr;
+void PPCReservation::reserve(int core, uint32_t addr) {
+	std::lock_guard<std::mutex> guard(mutex);
+	granules[core] = addr & ~0x1F;
 }
 
-bool PPCReservation::check(void *owner, uint32_t addr) {
-	return this->owner == owner && this->addr == addr;
-}
-
-void PPCReservation::write(uint32_t addr) {
-	if (this->addr == addr) {
-		reset();
+void PPCReservation::cancel(uint32_t granule) {
+	for (int i = 0; i < 3; i++) {
+		if (granules[i] == granule) {
+			granules[i] = INVALID;
+		}
 	}
 }

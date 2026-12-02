@@ -14,6 +14,8 @@
 #include "config.h"
 #include "enum.h"
 
+#include <atomic>
+
 
 class Emulator;
 
@@ -49,8 +51,6 @@ public:
 		checkWatchpoints(true, true, addr, sizeof(T));
 		#endif
 		
-		reservation->write(addr);
-		
 		bool supervisor = !(core.msr & 0x4000);
 		if (!mmu.translate(&addr, MemoryAccess::DataWrite, supervisor)) {
 			core.sprs[PPCCore::DAR] = addr;
@@ -70,9 +70,16 @@ public:
 			}
 		}
 		
-		physmem->writeFromCPU<T>(addr, value);
+		reservation->store(addr, [&] {
+			physmem->writeFromCPU<T>(addr, value);
+		});
 		return true;
 	}
+
+	// lwarx / stwcx. (atomic with respect to the other cores, see
+	// PPCReservation). Return false if a DSI was raised.
+	bool loadReserved(uint32_t addr, uint32_t *value);
+	bool storeConditional(uint32_t addr, uint32_t value, bool *success);
 	
 	void copy(uint32_t dst, uint32_t src, uint32_t size);
 	
@@ -92,12 +99,24 @@ public:
 	#if METRICS
 	PPCMetrics metrics;
 	#endif
-	
+
+	// SCR (SPR 947) is shared by all PPC cores (core 0 writes the wake up
+	// bits of core 1 and 2 into it). Setting bit 0x100000 >> n requests an
+	// inter-core interrupt (ICI, vector 0x1700) on core n; the kernel's ICI
+	// handler clears the bits again. A rising bit is latched for the target
+	// core, so a later clear by another core does not lose the request.
+	static uint32_t readSCR();
+	static void writeSCR(uint32_t value);
+
 private:
 	void updateTimer();
 	void checkDebugPoints();
 	void checkInterrupts();
-	
+
+	static std::atomic<uint32_t> scr;
+	static std::atomic<uint32_t> iciRequests[3];
+	uint32_t iciHandled;
+
 	int timer;
 	
 	WGController *wg;

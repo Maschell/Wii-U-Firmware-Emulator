@@ -472,6 +472,14 @@ void PPCInstr_mtcrf(PPCInstruction *instr, PPCProcessor *cpu) {
 	cpu->core.cr = (cpu->core.cr & ~mask) | value;
 }
 
+void PPCInstr_mcrf(PPCInstruction *instr, PPCProcessor *cpu) {
+	int crfD = (instr->value >> 23) & 7;
+	int crfS = (instr->value >> 18) & 7;
+	uint32_t field = (cpu->core.cr >> (28 - 4 * crfS)) & 0xF;
+	uint32_t mask = 0xF << (28 - 4 * crfD);
+	cpu->core.cr = (cpu->core.cr & ~mask) | (field << (28 - 4 * crfD));
+}
+
 void PPCInstr_bclr(PPCInstruction *instr, PPCProcessor *cpu) {
 	if (checkCondition(instr, cpu)) {
 		uint32_t target = cpu->core.sprs[PPCCore::LR];
@@ -504,13 +512,21 @@ void PPCInstr_mftb(PPCInstruction *instr, PPCProcessor *cpu) {
 
 void PPCInstr_mfspr(PPCInstruction *instr, PPCProcessor *cpu) {
 	PPCCore::SPR spr = convertSpr(instr->spr());
+	if (spr == PPCCore::SCR) {
+		cpu->core.regs[instr->rD()] = PPCProcessor::readSCR();
+		return;
+	}
 	cpu->core.regs[instr->rD()] = cpu->core.sprs[spr];
 }
 
 void PPCInstr_mtspr(PPCInstruction *instr, PPCProcessor *cpu) {
 	PPCCore::SPR spr = convertSpr(instr->spr());
 	cpu->core.sprs[spr] = cpu->core.regs[instr->rS()];
-	
+
+	if (spr == PPCCore::SCR) {
+		PPCProcessor::writeSCR(cpu->core.regs[instr->rS()]);
+	}
+
 	if (spr == PPCCore::DMAL) {
 		uint32_t dmau = cpu->core.sprs[PPCCore::DMAU];
 		uint32_t dmal = cpu->core.sprs[PPCCore::DMAL];
@@ -656,21 +672,15 @@ void PPCInstr_stswi(PPCInstruction *instr, PPCProcessor *cpu) {
 void PPCInstr_lwarx(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t base = instr->rA() ? cpu->core.regs[instr->rA()] : 0;
 	uint32_t addr = base + cpu->core.regs[instr->rB()];
-	cpu->reservation->reserve(cpu, addr);
-	cpu->read<uint32_t>(addr, &cpu->core.regs[instr->rD()]);
+	cpu->loadReserved(addr, &cpu->core.regs[instr->rD()]);
 }
 
 void PPCInstr_stwcx(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t base = instr->rA() ? cpu->core.regs[instr->rA()] : 0;
 	uint32_t addr = base + cpu->core.regs[instr->rB()];
-	if (cpu->reservation->check(cpu, addr)) {
-		if (!cpu->write<uint32_t>(addr, cpu->core.regs[instr->rS()])) return;
-		cpu->core.cr.set(PPCCore::EQ, true);
-		cpu->reservation->reset();
-	}
-	else {
-		cpu->core.cr.set(PPCCore::EQ, false);
-	}
+	bool success;
+	if (!cpu->storeConditional(addr, cpu->core.regs[instr->rS()], &success)) return;
+	cpu->core.cr.set(PPCCore::EQ, success);
 	cpu->core.cr.set(PPCCore::LT | PPCCore::GT, false);
 }
 
@@ -1121,7 +1131,8 @@ void PPCInstruction::execute(PPCProcessor *cpu) {
 	else if (type == 17) PPCInstr_sc(this, cpu);
 	else if (type == 19) {
 		int type = opcode2();
-		if (type == 16) PPCInstr_bclr(this, cpu);
+		if (type == 0) PPCInstr_mcrf(this, cpu);
+		else if (type == 16) PPCInstr_bclr(this, cpu);
 		else if (type == 33) PPCInstr_crnor(this, cpu);
 		else if (type == 50) PPCInstr_rfi(this, cpu);
 		else if (type == 129) PPCInstr_crandc(this, cpu);
