@@ -6,6 +6,7 @@
 #include "hardware/ahci.h"
 #include "hardware/ahmn.h"
 #include "hardware/ai.h"
+#include "hardware/drh.h"
 #include "hardware/dsp.h"
 #include "hardware/ehci.h"
 #include "hardware/exi.h"
@@ -60,6 +61,8 @@ public:
 	DSPController dsp;
 	
 	AHCIController ahci;
+	
+	DRHDevice drh;
 	
 	EHCIController ehci0;
 	EHCIController ehci1;

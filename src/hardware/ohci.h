@@ -87,7 +87,7 @@ private:
 	void process_bulk();
 	
 	void process_eds(uint32_t current_ed);
-	void process_tds(uint32_t head, uint32_t tail, int function);
+	void process_tds(uint32_t head, uint32_t tail, int function, int endpoint);
 	
 	USBDevice *get_device(int address);
 	

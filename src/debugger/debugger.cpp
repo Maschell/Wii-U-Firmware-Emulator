@@ -94,6 +94,13 @@ const char *HELP_TEXT =
 	"    screenshot tv/drc <file.png>  // tiled surfaces: raw dump\n"
 	"    ipc\n"
 	"\n"
+	"Input:\n"
+	"    pad                                // show the GamePad state\n"
+	"    pad press/hold/release <buttons>   // a b x y up down left right l r zl zr\n"
+	"                                       // plus minus home lstick rstick tv\n"
+	"                                       // press: 0.1 s, release all: everything\n"
+	"    pad stick l/r <x> <y>              // -1 to 1, up and right positive\n"
+	"\n"
 	"IOSU:\n"
 	"    queues\n"
 	"    queue <id>\n"
@@ -396,6 +403,7 @@ void Debugger::processCommand(std::string command, ArgParser *args) {
 	else if (command == "devices") devices(args);
 	else if (command == "hardware") hardware(args);
 	else if (command == "screenshot") screenshot(args);
+	else if (command == "pad") pad(args);
 	else if (command == "ipc") ipc(args);
 	
 	else if (command == "volumes") volumes(args);
@@ -1219,6 +1227,102 @@ void Debugger::screenshot(ArgParser *args) {
 	std::string message;
 	scanout.screenshot(screen == "tv" ? 0 : 1, path, &message);
 	Sys::out->write("%s\n", message);
+}
+
+struct PadButton {
+	const char *name;
+	uint32_t mask;
+};
+
+// Bits of VPADStatus.hold
+static const PadButton pad_buttons[] = {
+	{"a", 0x8000}, {"b", 0x4000}, {"x", 0x2000}, {"y", 0x1000},
+	{"left", 0x800}, {"right", 0x400}, {"up", 0x200}, {"down", 0x100},
+	{"zl", 0x80}, {"zr", 0x40}, {"l", 0x20}, {"r", 0x10},
+	{"plus", 0x8}, {"minus", 0x4}, {"home", 0x2},
+	{"rstick", 0x10000}, {"lstick", 0x20000}, {"tv", 0x40000}
+};
+
+static bool parse_pad_buttons(ArgParser *args, uint32_t *buttons) {
+	*buttons = 0;
+	if (!args->check()) return false;
+	while (!args->eof()) {
+		std::string name;
+		args->string(&name);
+		uint32_t mask = 0;
+		for (const PadButton &button : pad_buttons) {
+			if (name == button.name || name == "all") mask |= button.mask;
+		}
+		if (!mask) {
+			Sys::out->write("Unknown button: %s\n", name);
+			return false;
+		}
+		*buttons |= mask;
+	}
+	return true;
+}
+
+static bool parse_float(ArgParser *args, float *value) {
+	std::string text;
+	if (!args->string(&text)) return false;
+
+	char *end;
+	*value = strtof(text.c_str(), &end);
+	if (text.empty() || *end) {
+		Sys::out->write("Invalid number: %s\n", text);
+		return false;
+	}
+	return true;
+}
+
+void Debugger::pad(ArgParser *args) {
+	DRHDevice *drh = &emulator->hardware.drh;
+	DRCInput input = drh->input();
+
+	if (args->eof()) {
+		std::string held;
+		for (const PadButton &button : pad_buttons) {
+			if (input.buttons & button.mask) {
+				held += " " + std::string(button.name);
+			}
+		}
+		Sys::out->write("buttons:%s\n", held.empty() ? std::string(" none") : held);
+		Sys::out->write("left stick: %f %f\n", input.sticks[0], input.sticks[1]);
+		Sys::out->write("right stick: %f %f\n", input.sticks[2], input.sticks[3]);
+		return;
+	}
+
+	std::string action;
+	args->string(&action);
+	if (action == "press" || action == "hold" || action == "release") {
+		uint32_t buttons;
+		if (!parse_pad_buttons(args, &buttons)) return;
+
+		if (action == "press") drh->press(buttons);
+		else if (action == "hold") input.buttons |= buttons;
+		else input.buttons &= ~buttons;
+	}
+	else if (action == "stick") {
+		std::string stick;
+		float x, y;
+		if (!args->string(&stick)) return;
+		if (!parse_float(args, &x)) return;
+		if (!parse_float(args, &y)) return;
+		if (!args->finish()) return;
+
+		if (stick != "l" && stick != "r") {
+			Sys::out->write("Stick must be l or r.\n");
+			return;
+		}
+		int index = stick == "l" ? 0 : 2;
+		input.sticks[index] = x;
+		input.sticks[index + 1] = y;
+	}
+	else {
+		Sys::out->write("Unknown pad command: %s\n", action);
+		return;
+	}
+	drh->set_input(input);
 }
 
 void Debugger::hardware(ArgParser *args) {

@@ -29,7 +29,12 @@ Hardware::Hardware(Emulator *emulator) :
 	sha(&emulator->physmem),
 	nand(&emulator->physmem),
 	gpu(&emulator->physmem, &clock),
-	
+
+	drh(&clock),
+	ehci0(&emulator->physmem, &clock, 4),
+	ehci1(&emulator->physmem, &clock, 2),
+	ehci2(&emulator->physmem, &clock, 1),
+
 	ohci00(&emulator->physmem, 0),
 	ohci01(&emulator->physmem, 1),
 	ohci1(&emulator->physmem, 2),
@@ -39,7 +44,9 @@ Hardware::Hardware(Emulator *emulator) :
 	sdio1(&emulator->physmem, new DummyCard()),
 	sdio2(&emulator->physmem, new MLCCard()),
 	sdio3(&emulator->physmem, new DummyCard())
-	{}
+{
+	ehci2.attach(0, &drh);
+}
 
 void Hardware::reset() {
 	clock.reset();
@@ -169,6 +176,10 @@ void Hardware::update() {
 	gpu.update();
 	latte.update();
 	
+	ehci0.update();
+	ehci1.update();
+	ehci2.update();
+	
 	ohci00.update();
 	ohci01.update();
 	ohci1.update();
@@ -177,6 +188,7 @@ void Hardware::update() {
 	if (nand.check_interrupts()) latte.irq_arm.intsr_all |= 1 << 1;
 	if (aes.check_interrupts()) latte.irq_arm.intsr_all |= 1 << 2;
 	if (sha.check_interrupts()) latte.irq_arm.intsr_all |= 1 << 3;
+	if (ehci0.check_interrupts()) latte.irq_arm.intsr_all |= 1 << 4;
 	if (ohci00.check_interrupts()) latte.irq_arm.intsr_all |= 1 << 5;
 	if (ohci01.check_interrupts()) latte.irq_arm.intsr_all |= 1 << 6;
 	if (sdio0.check_interrupts()) latte.irq_arm.intsr_all |= 1 << 7;
@@ -185,7 +197,9 @@ void Hardware::update() {
 	
 	if (sdio2.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 0;
 	if (sdio3.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 1;
+	if (ehci1.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 2;
 	if (ohci1.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 3;
+	if (ehci2.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 4;
 	if (ohci2.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 5;
 	
 	pi.set_irq(6, dsp.check_interrupts());

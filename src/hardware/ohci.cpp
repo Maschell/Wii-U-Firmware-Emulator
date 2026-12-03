@@ -206,7 +206,7 @@ void OHCIController::process_eds(uint32_t current_ed) {
 		
 		int function = ed.control & 0x7F;
 		if (!(ed.control & 0x4000)) {
-			process_tds(ed.head & ~0xF, ed.tail & ~0xF, function);
+			process_tds(ed.head & ~0xF, ed.tail & ~0xF, function, (ed.control >> 7) & 0xF);
 			ed.head = ed.tail;
 			physmem->write(current_ed, &ed, 16);
 		}
@@ -220,7 +220,7 @@ void OHCIController::process_eds(uint32_t current_ed) {
 	interrupt_status |= 2;
 }
 
-void OHCIController::process_tds(uint32_t head, uint32_t tail, int function) {
+void OHCIController::process_tds(uint32_t head, uint32_t tail, int function, int endpoint) {
 	USBDevice *device = get_device(function);
 	if (!device) {
 		Logger::error("Invalid USB device address: %i", function);
@@ -231,20 +231,26 @@ void OHCIController::process_tds(uint32_t head, uint32_t tail, int function) {
 		OHCITransferDescriptor td;
 		physmem->read(head, &td, 16);
 		
-		uint32_t size = td.end - td.buffer + 1;
+		uint32_t size = td.buffer ? td.end - td.buffer + 1 : 0;
 		
 		int direction = (td.control >> 19) & 3;
 		if (direction == 0) {
-			Buffer data = physmem->read(td.buffer, size);
-			device->setup(data);
+			if (size == 8) {
+				Buffer data = physmem->read(td.buffer, size);
+				device->setup(USBSetupPacket::parse(data.get()));
+			}
+			else {
+				Logger::error("USB setup packet has invalid size");
+			}
 		}
 		else if (direction == 1) {
-			Buffer data = physmem->read(td.buffer, size);
-			device->write(data);
+			device->out(endpoint, physmem->read(td.buffer, size));
 		}
 		else if (direction == 2) {
-			Buffer data = device->read(size);
-			physmem->write(td.buffer, data);
+			Buffer data;
+			if (device->in(endpoint, &data, size) == USB_ACK && data.size()) {
+				physmem->write(td.buffer, data);
+			}
 		}
 		
 		uint32_t next = td.next;
@@ -262,7 +268,7 @@ void OHCIController::process_tds(uint32_t head, uint32_t tail, int function) {
 
 USBDevice *OHCIController::get_device(int address) {
 	for (int i = 0; i < 4; i++) {
-		if (devices[i].address == address) {
+		if (devices[i].address() == address) {
 			return &devices[i];
 		}
 	}
