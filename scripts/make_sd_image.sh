@@ -8,8 +8,18 @@
 #   scripts/make_sd_image.sh <image> [size_mib=128] [sd_path=local_file ...]
 #
 # Each further argument copies a local file into the image, for example
-#   scripts/make_sd_image.sh logs/sd/test.img 128 \
-#       wiiu/payload.elf=sd/wiiu/payload.elf
+#   scripts/make_sd_image.sh logs/sd/test.img 128 wiiu/payload.elf=sd/wiiu/payload.elf
+#
+# A complete Aroma SD card (all files below sd/wiiu, e.g. from an Aroma
+# release) is built with
+#   scripts/make_sd_image.sh logs/sd/aroma.img 256 \
+#       $(cd sd && find wiiu -type f | sed 's|.*|&=sd/&|')
+#
+# sd:/wiiu/payload.elf must be the payload that PayloadFromRPX (Health &
+# Safety) loads, i.e. PayloadLoaderPayload from Aroma. It is linked to
+# 0x00800000-0x01000000, the only range PayloadFromRPX maps. The ELF that
+# wut builds next to an RPX (e.g. EnvironmentLoader's payload.elf, linked
+# to 0x02000000) is not such a payload and makes safe.rpx fault.
 #
 # An existing image is never overwritten; delete it (and <image>.overlay)
 # yourself if you want to rebuild it.

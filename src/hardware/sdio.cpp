@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <cstring>
 
 SDIOCard::SDIOCard() : csd() {
 	csd.csd_structure = 1; // version 2
@@ -46,22 +47,33 @@ MLCCard::MLCCard() {
 		runtime_error("Failed to open \"files/mlc.bin\"");
 	}
 	fseek(f, 0, SEEK_END);
-	loff_t size = ftello64(f);
+	size = ftello64(f);
 	fclose(f);
 
 	is_32gb = size >= 0x1DB800000;
 
 	csd.csize_lo = is_32gb ? 0xFFFF : 0x3FFF;
 
-	data = memory_mapped_file_open("files/mlc.bin", is_32gb ? 0x76E000000 : 0x1DB800000);
+	// 32GB consoles use different eMMC chips with slightly different sizes,
+	// so map the dump as it is instead of assuming a fixed size.
+	data = memory_mapped_file_open("files/mlc.bin", size);
 }
 
 MLCCard::~MLCCard() {
-	memory_mapped_file_close(data, is_32gb ? 0x76E000000 : 0x1DB800000);
+	memory_mapped_file_close(data, size);
 }
 
-Buffer MLCCard::read(uint64_t offset, uint32_t size) {
-	return Buffer(data + offset, size, Buffer::CreateCopy);
+Buffer MLCCard::read(uint64_t offset, uint32_t length) {
+	if (offset >= size || length > size - offset) {
+		Logger::warning("MLC read beyond end of dump: offset 0x%X, size 0x%X", offset, length);
+		Buffer buffer(length);
+		memset(buffer.get(), 0, length);
+		if (offset < size) {
+			memcpy(buffer.get(), data + offset, size - offset);
+		}
+		return buffer;
+	}
+	return Buffer(data + offset, length, Buffer::CreateCopy);
 }
 
 

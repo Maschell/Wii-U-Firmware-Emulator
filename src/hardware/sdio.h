@@ -76,6 +76,7 @@ public:
 	
 private:
 	bool is_32gb;
+	uint64_t size;
 	uint8_t *data;
 };
 

@@ -18,11 +18,19 @@ class JIT {
 public:
 	typedef void *(*JITEntryFunc)(Processor *cpu);
 	
-	JIT(PhysicalMemory *physmem, Processor *cpu) {
+	// checkCode: before an instruction runs, compare it with the word it was
+	// translated from and translate its page again if the word changed. Code
+	// that was written as data without an instruction cache invalidation
+	// (e.g. the IOSU kernel filling a new thread stack) then runs as it is in
+	// memory, as it does on the console once the old lines have left the
+	// instruction cache, instead of the old translation staying for good.
+	JIT(PhysicalMemory *physmem, Processor *cpu, bool checkCode = false) {
 		this->physmem = physmem;
 		this->cpu = cpu;
+		this->checkCode = checkCode;
 		
 		memset(table, 0, sizeof(table));
+		memset(words, 0, sizeof(words));
 		memset(sizes, 0, sizeof(sizes));
 	}
 	
@@ -40,6 +48,8 @@ public:
 		if (table[index]) {
 			munmap(table[index], sizes[index]);
 			table[index] = nullptr;
+			delete[] words[index];
+			words[index] = nullptr;
 			
 			#if STATS
 			instrSize -= sizes[index];
@@ -52,6 +62,8 @@ public:
 			if (table[i]) {
 				munmap(table[i], sizes[i]);
 				table[i] = nullptr;
+				delete[] words[i];
+				words[i] = nullptr;
 			}
 		}
 		
@@ -62,6 +74,12 @@ public:
 	
 	void execute(uint32_t pc) {
 		char *target = table[pc >> 12];
+		if (target && checkCode) {
+			if (physmem->read<TValue>(pc) != words[pc >> 12][(pc & 0xFFF) / sizeof(TValue)]) {
+				invalidateBlock(pc);
+				target = nullptr;
+			}
+		}
 		if (!target) {
 			target = generateCode(pc & ~0xFFF);
 			table[pc >> 12] = target;
@@ -84,9 +102,16 @@ public:
 	
 private:
 	char *generateCode(uint32_t pc) {
+		TValue *code = nullptr;
+		if (checkCode) {
+			code = new TValue[0x1000 / sizeof(TValue)];
+			words[pc >> 12] = code;
+		}
+		
 		TGenerator generator;
 		for (int offs = 0; offs < 0x1000; offs += sizeof(TValue)) {
 			TValue value = physmem->read<TValue>(pc + offs);
+			if (code) code[offs / sizeof(TValue)] = value;
 			generator.generate(value);
 		}
 		
@@ -110,7 +135,9 @@ private:
 	
 	PhysicalMemory *physmem;
 	Processor *cpu;
+	bool checkCode;
 	
 	char *table[0x100000];
 	uint32_t sizes[0x100000];
+	TValue *words[0x100000]; // the words each page was translated from (checkCode)
 };

@@ -12,8 +12,8 @@
 ARMProcessor::ARMProcessor(Emulator *emulator) :
 	Processor(emulator, 0, true),
 	mmu(&emulator->physmem, &core),
-	jit(&emulator->physmem, this),
-	thumb(&emulator->physmem, this)
+	jit(&emulator->physmem, this, true),
+	thumb(&emulator->physmem, this, true)
 {
 	printer.init("ARM");
 	
