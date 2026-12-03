@@ -14,6 +14,7 @@ public:
 	size_t tell();
 	void seek(size_t pos);
 	void write(const void *buffer, size_t size);
+	void flush();
 	using OutputStream::write;
 	
 private:

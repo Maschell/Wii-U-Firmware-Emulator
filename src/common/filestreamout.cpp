@@ -38,3 +38,7 @@ void FileStreamOut::write(const void *buffer, size_t size) {
 		runtime_error("Failed to write to file");
 	}
 }
+
+void FileStreamOut::flush() {
+	fflush(file);
+}

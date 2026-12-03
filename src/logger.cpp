@@ -27,4 +27,5 @@ void FileLogger::init(std::string filename) {
 
 void FileLogger::write(std::string text) {
 	stream->write(text.c_str(), text.size());
+	stream->flush();
 }

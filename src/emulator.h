@@ -22,6 +22,9 @@ public:
 	void reset();
 	void quit();
 	
+	void setAutorun(bool autorun);
+	void setStatusInterval(int seconds);
+	
 	PhysicalMemory physmem;
 	
 	PPCReservation reservation;
@@ -36,4 +39,9 @@ private:
 	int core;
 	
 	bool running;
+	
+	bool autorun;
+	int statusInterval;
+	
+	void printStatus(double seconds);
 };
