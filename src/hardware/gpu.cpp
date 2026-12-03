@@ -143,123 +143,575 @@ void DCController::write(uint32_t addr, uint32_t value) {
 }
 
 
+// Sources for the packet layouts below:
+//  - packets built by the retail gx2.rpl / tcl.rpl (Ghidra decompilation):
+//    GX2SetGPUFence, GX2WaitForFreeScanBuffer,
+//    GX2SetSemaphore, GX2SampleBottomGPUCycle, GX2QueryBegin (0x0202bc34),
+//    GX2QueryGetOcclusionResult, TCL retire timestamp (tcl 0x0200f820),
+//    COND_EXEC (gx2 0x02052fc4), INDIRECT_BUFFER (gx2 0x02053860),
+//  - the public AMD R6xx/R7xx PM4 packet descriptions,
+//  - laut decaf (latte_pm4_commands.h, pm4_processor.cpp): register class
+//    bases, CONTEXT_CONTROL bits, LOAD_* / shadow handling, COPY_DW,
+//    STRMOUT_BUFFER_UPDATE and SET_ALL_CONTEXTS layouts.
+
+static const uint32_t PM4_REG_FILE_SIZE = 0x40000; // bytes of register space
+static const uint32_t PM4_CONTEXT_START = 0x28000; // below: config / MMIO
+static const uint32_t PM4_MAX_IB_DEPTH = 8;
+static const std::chrono::seconds PM4_STALL_TIMEOUT(5);
+
+// Byte offset of register 0 of each class, in the order of RegClass
+static const uint32_t PM4_CLASS_BASE[] = {
+	0x08000, // config
+	0x28000, // context
+	0x30000, // ALU constants
+	0x3E380, // bool constants
+	0x3E200, // loop constants
+	0x38000, // resources
+	0x3C000, // samplers
+	0x3CFF0  // control constants
+};
+
+
+static uint16_t pm4_swap16(uint16_t value) { return (value << 8) | (value >> 8); }
+static uint32_t pm4_swap32(uint32_t value) {
+	return ((uint32_t)pm4_swap16(value & 0xFFFF) << 16) | pm4_swap16(value >> 16);
+}
+static uint64_t pm4_swap64(uint64_t value) {
+	return ((uint64_t)pm4_swap32(value & 0xFFFFFFFF) << 32) | pm4_swap32(value >> 32);
+}
+
+static bool pm4_compare(int function, uint32_t value, uint32_t reference) {
+	switch (function) {
+		case 0: return true;
+		case 1: return value < reference;
+		case 2: return value <= reference;
+		case 3: return value == reference;
+		case 4: return value != reference;
+		case 5: return value >= reference;
+		case 6: return value > reference;
+	}
+	return true;
+}
+
+
+void PM4Processor::Parser::reset() {
+	state = STATE_NEXT;
+	args.clear();
+	argnum = 0;
+	skip = 0;
+}
+
+
 PM4Processor::PM4Processor(PhysicalMemory *physmem) {
 	this->physmem = physmem;
-	
+
 	reset();
 }
 
 void PM4Processor::reset() {
-	state = STATE_NEXT;
-	args.clear();
-	retired = false;
+	ring.reset();
+	ibs.clear();
+
+	regs.assign(PM4_REG_FILE_SIZE / 4, 0);
+	load_control = 0;
+	shadow_enable = 0;
+	for (int i = 0; i < CLASS_COUNT; i++) {
+		shadow_base[i] = 0;
+	}
+	for (int i = 0; i < 4; i++) {
+		strmout_filled[i] = 0;
+	}
+
+	stall_logged = false;
+	cur_opcode = 0;
+	retired = 0;
 }
 
 bool PM4Processor::check_interrupts() {
-	bool ret = retired;
-	retired = false;
-	return ret;
+	if (retired) {
+		retired--;
+		return true;
+	}
+	return false;
+}
+
+bool PM4Processor::busy() {
+	return !ibs.empty() || ring.state == STATE_STALLED;
+}
+
+void PM4Processor::warn_once(uint32_t key, const char *message) {
+	if (warned.insert(key).second) {
+		Logger::warning("%s (logged once)", message);
+	}
 }
 
 void PM4Processor::process(uint32_t value) {
-	if (state == STATE_NEXT) {
+	feed(ring, value);
+}
+
+bool PM4Processor::run() {
+	while (true) {
+		Parser &parser = ibs.empty() ? ring : ibs.back().parser;
+		if (parser.state == STATE_STALLED) {
+			if (!execute(parser)) return false;
+			parser.args.clear();
+			parser.state = STATE_NEXT;
+			stall_logged = false;
+			continue;
+		}
+
+		if (ibs.empty()) return true;
+
+		IndirectBuffer &ib = ibs.back();
+		if (ib.pos >= ib.size) {
+			if (ib.parser.state != STATE_NEXT) {
+				Logger::warning("PM4: indirect buffer 0x%08X ends inside a packet", ib.addr);
+			}
+			ibs.pop_back();
+			continue;
+		}
+
+		uint32_t value = physmem->read<uint32_t>(ib.addr + ib.pos * 4);
+		ib.pos++;
+		feed(ib.parser, value); // may push another indirect buffer
+	}
+}
+
+void PM4Processor::feed(Parser &parser, uint32_t value) {
+	if (parser.state == STATE_NEXT) {
+		if (parser.skip) {
+			parser.skip--;
+			return;
+		}
+
 		int type = value >> 30;
 		if (type == 0 || type == 3) {
-			state = STATE_ARGUMENTS;
-			argnum = ((value >> 16) & 0x3FFF) + 2;
-			args.push_back(value);
+			parser.state = STATE_ARGUMENTS;
+			parser.argnum = ((value >> 16) & 0x3FFF) + 2;
+			parser.args.clear();
+			parser.args.push_back(value);
 		}
-		else if (type == 2) {}
+		else if (type == 2) {} // filler
 		else {
 			Logger::warning("Unknown pm4 packet type: %i", type);
 		}
 	}
-	else if (state == STATE_ARGUMENTS) {
-		args.push_back(value);
-		if (args.size() == argnum) {
-			execute();
-			args.clear();
-			state = STATE_NEXT;
+	else if (parser.state == STATE_ARGUMENTS) {
+		parser.args.push_back(value);
+		if (parser.args.size() == parser.argnum) {
+			if (execute(parser)) {
+				parser.args.clear();
+				parser.state = STATE_NEXT;
+			}
+			else {
+				parser.state = STATE_STALLED;
+				stall_start = std::chrono::steady_clock::now();
+				stall_logged = false;
+			}
 		}
 	}
 }
 
-void PM4Processor::execute() {
-	int type = args[0] >> 30;
-	if (type == 0) {
-		uint32_t addr = 0xC200000 | ((args[0] & 0xFFFF) << 2);
-		for (int i = 1; i < args.size(); i++) {
-			physmem->write<uint32_t>(addr, args[i]);
-			addr += 4;
+// Called while a packet waits. After PM4_STALL_TIMEOUT the wait is given up
+// so that a condition the emulator can not satisfy yet does not hang the
+// command processor forever (the real GPU would hang; the driver would then
+// detect a GPU hang).
+bool PM4Processor::stall_expired(const char *what, uint32_t addr) {
+	if (std::chrono::steady_clock::now() - stall_start < PM4_STALL_TIMEOUT) {
+		return false;
+	}
+	if (!stall_logged) {
+		Logger::warning("PM4: %s at 0x%08X still not satisfied after %i s, continuing", what, addr, (int)PM4_STALL_TIMEOUT.count());
+		stall_logged = true;
+	}
+	return true;
+}
+
+void PM4Processor::call_ib(uint32_t addr, uint32_t size) {
+	Logger::info("GPU: pm4 indirect buffer 0x%08X, %i dwords (depth %i)", addr & ~3, (int)(size & 0xFFFFF), (int)ibs.size() + 1);
+	if (ibs.size() >= PM4_MAX_IB_DEPTH) {
+		Logger::warning("PM4: indirect buffers nested too deep, ignoring 0x%08X", addr);
+		return;
+	}
+	IndirectBuffer ib;
+	ib.addr = addr & ~3;
+	ib.size = size & 0xFFFFF;
+	ib.pos = 0;
+	ib.parser.reset();
+	ibs.push_back(ib);
+}
+
+uint32_t PM4Processor::read32(uint32_t addr, int swap) {
+	uint32_t value = physmem->read<uint32_t>(addr & ~3); // big endian view
+	if (swap == 0) return pm4_swap32(value);
+	if (swap == 1) return (value << 16) | (value >> 16);
+	return value;
+}
+
+// Every memory write of a packet is logged (except register shadow copies)
+// to follow GPU writes, e.g. from GX2DirectCallDisplayList.
+void PM4Processor::log_write(uint32_t addr, int size, uint64_t value, int swap) {
+	if (PM4_SET_CONFIG_REG <= cur_opcode && cur_opcode <= PM4_SET_ALL_CONTEXTS) return;
+	if (size == 8) {
+		Logger::info("GPU write: pm4 0x%02X%s -> [0x%08X] = 0x%08X%08X (64 bit, swap %i)", cur_opcode, ibs.empty() ? "" : " (ib)", addr, (uint32_t)(value >> 32), (uint32_t)value, swap);
+	}
+	else {
+		Logger::info("GPU write: pm4 0x%02X%s -> [0x%08X] = 0x%08X (32 bit, swap %i)", cur_opcode, ibs.empty() ? "" : " (ib)", addr, (uint32_t)value, swap);
+	}
+}
+
+void PM4Processor::write32(uint32_t addr, uint32_t value, int swap) {
+	log_write(addr & ~3, 4, value, swap);
+	if (swap == 0) value = pm4_swap32(value);
+	else if (swap == 1) value = (value << 16) | (value >> 16);
+	physmem->write<uint32_t>(addr & ~3, value);
+}
+
+uint64_t PM4Processor::read64(uint32_t addr, int swap) {
+	addr &= ~7;
+	if (swap == 3) return physmem->read<uint64_t>(addr);
+	uint64_t lo = read32(addr, swap);
+	uint64_t hi = read32(addr + 4, swap);
+	return lo | (hi << 32);
+}
+
+void PM4Processor::write64(uint32_t addr, uint64_t value, int swap) {
+	addr &= ~7;
+	if (swap == 3) {
+		log_write(addr, 8, value, swap);
+		physmem->write<uint64_t>(addr, value);
+	}
+	else {
+		write32(addr, value & 0xFFFFFFFF, swap);
+		write32(addr + 4, value >> 32, swap);
+	}
+}
+
+// 64 bit GPU clock counter for EVENT_WRITE_EOP DATA_SEL 3. GX2 calibrates the
+// GPU time against the CPU time itself (GX2GPUTimeToCPUTime), so only a
+// monotonic counter is needed. The 27 MHz rate is an assumption [V].
+uint64_t PM4Processor::gpu_clock() {
+	auto now = std::chrono::steady_clock::now().time_since_epoch();
+	uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+	return ns / 1000 * 27;
+}
+
+uint32_t PM4Processor::get_reg(uint32_t offset) {
+	offset &= ~3;
+	if (offset < PM4_CONTEXT_START) {
+		return physmem->read<uint32_t>(0xC200000 + offset);
+	}
+	if (offset < PM4_REG_FILE_SIZE) {
+		return regs[offset / 4];
+	}
+	return 0;
+}
+
+void PM4Processor::set_reg(uint32_t offset, uint32_t value) {
+	offset &= ~3;
+	if (offset >= PM4_REG_FILE_SIZE) {
+		warn_once(0x10000000 | (offset >> 12), "PM4: register write outside of the register file");
+		return;
+	}
+	regs[offset / 4] = value;
+	if (offset < PM4_CONTEXT_START) {
+		physmem->write<uint32_t>(0xC200000 + offset, value);
+	}
+}
+
+void PM4Processor::set_regs(RegClass cls, uint32_t index, const uint32_t *values, size_t count) {
+	uint32_t base = PM4_CLASS_BASE[cls];
+	for (size_t i = 0; i < count; i++) {
+		set_reg(base + (index + i) * 4, values[i]);
+	}
+
+	// Register shadowing (CONTEXT_CONTROL SHADOW_ENABLE): a copy of every
+	// register that is set goes to the shadow memory of its class, which
+	// a later LOAD_* packet loads again (GX2 context states). The shadow
+	// memory is not byte swapped (laut decaf).
+	if ((shadow_enable & (1 << cls)) && shadow_base[cls]) {
+		for (size_t i = 0; i < count; i++) {
+			write32(shadow_base[cls] + (index + i) * 4, values[i], 0);
 		}
 	}
-	else if (type == 3) {
-		int opcode = (args[0] >> 8) & 0xFF;
-		if (opcode == PM4_CONTEXT_CONTROL) {}
-		else if (opcode == PM4_INDIRECT_BUFFER) {
-			uint32_t addr = args.at(1) & ~3;
-			uint32_t size = args.at(3);
-			PM4Processor processor(physmem);
-			for (uint32_t i = 0 ; i < size; i++) {
-				uint32_t value = physmem->read<uint32_t>(addr + i * 4);
-				processor.process(value);
-			}
+}
+
+// LOAD_*: address lo, address hi, then pairs of (first dword, dword count)
+// relative to the class base. The address becomes the shadow address.
+void PM4Processor::load_regs(RegClass cls, const std::vector<uint32_t> &args) {
+	if (!(load_control & (1 << cls))) return; // laut decaf: LOAD_CONTROL gates the load
+
+	uint32_t addr = args.at(1) & ~3;
+	shadow_base[cls] = addr;
+
+	uint32_t base = PM4_CLASS_BASE[cls];
+	for (size_t i = 3; i + 1 < args.size(); i += 2) {
+		uint32_t start = args[i] & 0xFFFF;
+		uint32_t count = args[i + 1] & 0x3FFF;
+		for (uint32_t j = 0; j < count; j++) {
+			set_reg(base + (start + j) * 4, read32(addr + (start + j) * 4, 0));
 		}
-		else if (opcode == PM4_MEM_WRITE) {
+	}
+}
+
+bool PM4Processor::execute(Parser &parser) {
+	const std::vector<uint32_t> &args = parser.args;
+
+	int type = args[0] >> 30;
+	if (type == 0) {
+		uint32_t offset = (args[0] & 0xFFFF) << 2;
+		for (size_t i = 1; i < args.size(); i++) {
+			set_reg(offset, args[i]);
+			offset += 4;
+		}
+		return true;
+	}
+
+	int opcode = (args[0] >> 8) & 0xFF;
+	cur_opcode = opcode;
+	switch (opcode) {
+		// Packets without an effect outside of rendering: draws, cache
+		// flushes / syncs and predication.
+		case PM4_NOP:
+		case PM4_INDIRECT_BUFFER_END:
+		case PM4_SET_PREDICATION:
+		case PM4_START_3D_CMDBUF:
+		case PM4_INDEX_BASE:
+		case PM4_DRAW_INDEX_2:
+		case PM4_DRAW_INDEX_OFFSET:
+		case PM4_INDEX_TYPE:
+		case PM4_DRAW_INDEX:
+		case PM4_DRAW_INDEX_AUTO:
+		case PM4_DRAW_INDEX_IMMD:
+		case PM4_NUM_INSTANCES:
+		case PM4_DRAW_INDEX_MULTI_AUTO:
+		case PM4_DRAW_INDEX_OFFSET_2:
+		case PM4_DRAW_INDEX_MULTI_ELEMENT:
+		case PM4_PFP_SYNC_ME:
+		case PM4_SURFACE_SYNC:
+		case PM4_ME_INITIALIZE:
+		case PM4_STRMOUT_BASE_UPDATE:
+		case PM4_SURFACE_BASE_UPDATE:
+			return true;
+
+		// PRED_EXEC: DEVICE_SELECT (31-24), EXEC_COUNT (13-0). The following
+		// dwords are executed when this GPU is selected. There is only one
+		// GPU, so they are executed (not verified on the Wii U [V]).
+		case PM4_PRED_EXEC:
+			return true;
+
+		// COND_EXEC: address lo, address hi, dword count. The following
+		// dwords are skipped when the dword at the address is 0.
+		case PM4_COND_EXEC: {
+			uint32_t addr = args.at(1);
+			uint32_t count = args.at(3) & 0x3FFF;
+			if (read32(addr & ~3, addr & 3) == 0) {
+				parser.skip = count;
+			}
+			return true;
+		}
+
+		// CONTEXT_CONTROL: LOAD_CONTROL, SHADOW_ENABLE (bit = RegClass)
+		case PM4_CONTEXT_CONTROL:
+			load_control = args.at(1);
+			shadow_enable = args.at(2);
+			return true;
+
+		// INDIRECT_BUFFER(_PRIV): address lo, address hi, size in dwords
+		case PM4_INDIRECT_BUFFER:
+		case PM4_INDIRECT_BUFFER_PRIV:
+			call_ib(args.at(1), args.at(3));
+			return true;
+
+		// STRMOUT_BUFFER_UPDATE (laut decaf): control, dst lo, dst hi,
+		// src lo, src hi. control: STORE_BUFFER_FILLED_SIZE (0),
+		// OFFSET_SOURCE (2-1: packet, VGT filled size, memory, none),
+		// SELECT_BUFFER (9-8). Without stream out rendering the filled size
+		// stays at the last offset that was set.
+		case PM4_STRMOUT_BUFFER_UPDATE: {
+			uint32_t control = args.at(1);
+			int buffer = (control >> 8) & 3;
+			if (control & 1) {
+				uint32_t dst = args.at(2);
+				write32(dst & ~3, strmout_filled[buffer], dst & 3);
+			}
+			int source = (control >> 1) & 3;
+			if (source == 0) strmout_filled[buffer] = args.at(4);
+			else if (source == 2) {
+				uint32_t src = args.at(4);
+				strmout_filled[buffer] = read32(src & ~3, src & 3);
+			}
+			return true;
+		}
+
+		// MEM_SEMAPHORE: address lo, SEM_SEL (31-29, 6 = signal, 7 = wait) |
+		// address hi (7-0). Built by GX2SetSemaphore. The semaphore is a 64
+		// bit counter in GPU byte order: little endian, like every GPU memory
+		// access without a swap mode (the address has no swap bits set) [V].
+		// Before, it was kept big endian; then the signals of the payload's
+		// display list (0x1B800008) increased the wrong bytes.
+		case PM4_MEM_SEMAPHORE: {
+			uint32_t addr = args.at(1);
+			int swap = addr & 3;
+			addr &= ~7;
+			int sel = args.at(2) >> 29;
+			uint64_t value = read64(addr, swap);
+			if (sel == 6) {
+				write64(addr, value + 1, swap);
+			}
+			else if (sel == 7) {
+				if (value == 0) {
+					if (!stall_expired("MEM_SEMAPHORE wait", addr)) return false;
+				}
+				else {
+					write64(addr, value - 1, swap);
+				}
+			}
+			else {
+				warn_once(0x39000000 | sel, StringUtils::format("PM4: MEM_SEMAPHORE with unknown SEM_SEL %i", sel).c_str());
+			}
+			return true;
+		}
+		
+		// COPY_DW (laut decaf): select (bit 0 src, bit 1 dst: 0 = register,
+		// 1 = memory), src lo, src hi, dst lo, dst hi. Registers are given
+		// as dword index.
+		case PM4_COPY_DW: {
+			uint32_t select = args.at(1);
+			uint32_t src = args.at(2);
+			uint32_t dst = args.at(4);
+			uint32_t value = (select & 1) ? read32(src & ~3, src & 3) : get_reg(src << 2);
+			if (select & 2) write32(dst & ~3, value, dst & 3);
+			else set_reg(dst << 2, value);
+			return true;
+		}
+
+		// WAIT_REG_MEM: function (2-0) | MEM_SPACE (4) | ENGINE (8), address lo
+		// (swap in bits 1-0 for memory), address hi, reference, mask, poll
+		// interval. Built by GX2SetGPUFence, GX2WaitForFreeScanBuffer,
+		// GX2SwapScanBuffers, ...
+		case PM4_WAIT_REG_MEM: {
+			uint32_t control = args.at(1);
+			uint32_t addr = args.at(2);
+			uint32_t reference = args.at(4);
+			uint32_t mask = args.at(5);
+			uint32_t value;
+			if (control & 0x10) value = read32(addr & ~3, addr & 3);
+			else value = get_reg(addr << 2);
+			if (!pm4_compare(control & 7, value & mask, reference)) {
+				return stall_expired("WAIT_REG_MEM", addr & ~3);
+			}
+			return true;
+		}
+
+		// MEM_WRITE: address lo (swap in bits 1-0), address hi | CNTR_SEL (16)
+		// | WR_CONFIRM (17) | DATA32 (18), data lo, data hi.
+		case PM4_MEM_WRITE: {
 			uint32_t addr = args.at(1);
 			uint32_t flags = args.at(2);
 			uint32_t datalo = args.at(3);
 			uint32_t datahi = args.at(4);
-			if (flags & (1 << 18)) { // DATA32
-				physmem->write<uint32_t>(addr & ~3, datalo);
+			if (flags & (1 << 16)) {
+				write64(addr & ~7, gpu_clock(), addr & 3);
+			}
+			else if (flags & (1 << 18)) {
+				write32(addr & ~3, datalo, addr & 3);
 			}
 			else {
-				physmem->write<uint64_t>(addr & ~7, datalo | ((uint64_t)datahi << 32));
+				write64(addr & ~7, datalo | ((uint64_t)datahi << 32), addr & 3);
 			}
+			return true;
 		}
-		else if (opcode == PM4_ME_INITIALIZE) {} // Micro-engine initialization
-		else if (opcode == PM4_EVENT_WRITE) {} // Cache flush / sync events, nothing to do without rendering
-		else if (opcode == PM4_EVENT_WRITE_EOP) {
+
+		// EVENT_WRITE: event initiator (EVENT_TYPE 5-0, EVENT_INDEX 11-8),
+		// and for events with data: address lo, address hi.
+		case PM4_EVENT_WRITE: {
+			int event = args.at(1) & 0x3F;
+			if (args.size() >= 4 && event == 0x15) {
+				// ZPASS_DONE (occlusion query, GX2QueryBegin/End): every render
+				// backend writes a 64 bit sample count with bit 63 as valid flag
+				// to address + rb * 16. GX2QueryGetOcclusionResult reads the
+				// counts as little endian and waits for the valid flags of the
+				// begin (+0) and end (+8) values. The query buffer is 0x40 bytes
+				// (4 slots). Without rendering, all 4 slots report 0 samples.
+				uint32_t addr = args.at(2);
+				for (int rb = 0; rb < 4; rb++) {
+					write64((addr & ~7) + rb * 16, 0x8000000000000000ull, addr & 3);
+				}
+			}
+			else if (args.size() >= 4) {
+				warn_once(0x46000000 | event, StringUtils::format("PM4: EVENT_WRITE 0x%02X with address not implemented", event).c_str());
+			}
+			return true;
+		}
+
+		// EVENT_WRITE_EOP: event initiator, address lo (swap in bits 1-0),
+		// DATA_SEL (31-29) | INT_SEL (25-24) | address hi, data lo, data hi.
+		// DATA_SEL: 0 = none, 1 = 32 bit data, 2 = 64 bit data, 3 = 64 bit
+		// GPU clock (GX2SampleBottomGPUCycle). INT_SEL: 0 = none, 1 = interrupt
+		// only, 2 = interrupt after the write (TCL retire timestamp).
+		case PM4_EVENT_WRITE_EOP: {
 			uint32_t addr = args.at(2);
+			int swap = addr & 3;
 			int datasel = args.at(3) >> 29;
 			int intsel = (args.at(3) >> 24) & 3;
 			uint32_t datalo = args.at(4);
 			uint32_t datahi = args.at(5);
 			if (intsel != 1) {
-				if (datasel == 1) {
-					physmem->write<uint32_t>(addr & ~3, datalo);
-				}
-				else if (datasel == 2) {
-					addr &= ~7;
-					physmem->write<uint32_t>(addr, datalo);
-					physmem->write<uint32_t>(addr+4, datahi);
-				}
+				if (datasel == 1) write32(addr & ~3, datalo, swap);
+				else if (datasel == 2) write64(addr & ~7, datalo | ((uint64_t)datahi << 32), swap);
+				else if (datasel == 3) write64(addr & ~7, gpu_clock(), swap);
 			}
 			if (intsel == 1 || intsel == 2) {
-				retired = true;
+				retired++;
 			}
+			return true;
 		}
-		else if (opcode == PM4_SET_CONFIG_REG) {
-			uint32_t addr = 0xC208000 + args.at(1) * 4;
-			for (size_t i = 2; i < args.size(); i++) {
-				physmem->write<uint32_t>(addr, args[i]);
-				addr += 4;
+
+		case PM4_LOAD_CONFIG_REG: load_regs(CLASS_CONFIG, args); return true;
+		case PM4_LOAD_CONTEXT_REG: load_regs(CLASS_CONTEXT, args); return true;
+		case PM4_LOAD_ALU_CONST: load_regs(CLASS_ALU_CONST, args); return true;
+		case PM4_LOAD_BOOL_CONST: load_regs(CLASS_BOOL_CONST, args); return true;
+		case PM4_LOAD_LOOP_CONST: load_regs(CLASS_LOOP_CONST, args); return true;
+		case PM4_LOAD_RESOURCE: load_regs(CLASS_RESOURCE, args); return true;
+		case PM4_LOAD_SAMPLER: load_regs(CLASS_SAMPLER, args); return true;
+		case PM4_LOAD_CTL_CONST: load_regs(CLASS_CTL_CONST, args); return true;
+
+		// SET_*: register index relative to the class base, values
+		case PM4_SET_CONFIG_REG:
+		case PM4_SET_CONTEXT_REG:
+		case PM4_SET_ALU_CONST:
+		case PM4_SET_BOOL_CONST:
+		case PM4_SET_LOOP_CONST:
+		case PM4_SET_RESOURCE:
+		case PM4_SET_SAMPLER:
+		case PM4_SET_CTL_CONST: {
+			static const RegClass classes[] = {
+				CLASS_CONFIG, CLASS_CONTEXT, CLASS_ALU_CONST, CLASS_BOOL_CONST,
+				CLASS_LOOP_CONST, CLASS_RESOURCE, CLASS_SAMPLER, CLASS_CTL_CONST
+			};
+			RegClass cls = classes[opcode - PM4_SET_CONFIG_REG];
+			if (args.size() > 2) {
+				set_regs(cls, args.at(1) & 0xFFFF, &args[2], args.size() - 2);
 			}
+			return true;
 		}
-		else if (opcode == PM4_SET_CONTEXT_REG) {
-			uint32_t addr = 0xC228000 + args.at(1) * 4;
-			for (size_t i = 2; i < args.size(); i++) {
-				physmem->write<uint32_t>(addr, args[i]);
-				addr += 4;
+
+		// SET_ALL_CONTEXTS (laut decaf): context register index, value.
+		// Built by GX2SetShaderModeEx / GX2SetComputeShader.
+		case PM4_SET_ALL_CONTEXTS:
+			if (args.size() > 2) {
+				set_regs(CLASS_CONTEXT, args.at(1) & 0xFFFF, &args[2], args.size() - 2);
 			}
-		}
-		else {
-			Logger::warning("Unknown pm4 opcode: 0x%02X (%i dwords)", opcode, args.size());
-		}
+			return true;
 	}
-	else {
-		Logger::warning("Unknown pm4 packet type: %i", type);
+
+	std::string dump;
+	for (size_t i = 1; i < args.size() && i <= 8; i++) {
+		dump += StringUtils::format(" %08X", args[i]);
 	}
+	Logger::warning("Unknown pm4 opcode: 0x%02X%s (%i dwords):%s", opcode, ibs.empty() ? "" : " (ib)", (int)args.size(), dump);
+	return true;
 }
 
 
@@ -275,13 +727,13 @@ bool CPController::check_interrupts() {
 
 void CPController::reset() {
 	pm4.reset();
-	
+
 	memset(pfp_ucode_data, 0, sizeof(pfp_ucode_data));
 	memset(me_ram_data, 0, sizeof(me_ram_data));
-	
+
 	pfp_ucode_addr = 0;
 	me_ram_addr = 0;
-	
+
 	rb_base = 0;
 	rb_cntl = 0;
 	rb_rptr_addr = 0;
@@ -293,15 +745,21 @@ void CPController::reset() {
 
 void CPController::process() {
 	uint32_t bufsize = 2 << (rb_cntl & 0x3F);
-	
-	while (rb_rptr != rb_wptr) {
+
+	while (pm4.run() && rb_rptr != rb_wptr) {
 		uint32_t value = physmem->read<uint32_t>(rb_base + rb_rptr * 4);
 		pm4.process(value);
 		rb_rptr = (rb_rptr + 1) % bufsize;
 	}
-	
+
 	if (!(rb_cntl & 0x10)) {
 		physmem->write<uint32_t>(rb_rptr_addr & ~3, rb_rptr);
+	}
+}
+
+void CPController::update() {
+	if (pm4.busy()) {
+		process();
 	}
 }
 
@@ -418,6 +876,7 @@ void DMAProcessor::execute() {
 		int dwords = args[0] & 0xFFFF;
 		uint32_t dst = args[1];
 		uint32_t src = args[2];
+		Logger::info("GPU write: dma copy 0x%08X -> 0x%08X, %i dwords", src, dst, dwords);
 		for (int i = 0; i < dwords; i++) {
 			uint32_t value = physmem->read<uint32_t>(src + i * 4);
 			physmem->write<uint32_t>(dst + i * 4, value);
@@ -426,6 +885,7 @@ void DMAProcessor::execute() {
 	else if (opcode == DMA_PACKET_FENCE) {
 		uint32_t addr = args[1];
 		uint32_t value = args[3];
+		Logger::info("GPU write: dma fence -> [0x%08X] = 0x%08X", addr, value);
 		physmem->write<uint32_t>(addr, value);
 	}
 	else if (opcode == DMA_PACKET_TRAP) trap = true;
@@ -433,6 +893,7 @@ void DMAProcessor::execute() {
 		int dwords = args[0] & 0xFFFF;
 		uint32_t addr = args[1];
 		uint32_t value = Endian::swap32(args[2]);
+		Logger::info("GPU write: dma fill [0x%08X], %i dwords = 0x%08X", addr, dwords, args[2]);
 		for (int i = 0; i < dwords; i++) {
 			physmem->write(addr + i * 4, value);
 		}
@@ -711,6 +1172,7 @@ void GPUController::update() {
 	if (dma.check_interrupts()) {
 		trigger_irq(0xE0, 0, 0, 0);
 	}
+	cp.update();
 	if (cp.check_interrupts()) {
 		trigger_irq(0xB5, 0, 0, 0);
 	}

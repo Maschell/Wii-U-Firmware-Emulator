@@ -2,6 +2,7 @@
 #pragma once
 
 #include <vector>
+#include <deque>
 #include <mutex>
 #include <chrono>
 #include <unordered_map>
@@ -89,42 +90,163 @@ private:
 };
 
 
+// PM4 command processor (micro engine + prefetch parser, without rendering).
+//
+// Packets are executed in order. Indirect buffers are kept on a stack instead
+// of being run recursively, so that a packet that has to wait (WAIT_REG_MEM,
+// MEM_SEMAPHORE wait) can stall the whole command stream and be retried later
+// from GPUController::update(), like the hardware does.
+//
+// GPU registers set by packets are kept in a local register file. Writes to
+// the config register space (offset < 0x28000) are also forwarded to the MMIO
+// registers, like before, because some of them have side effects (scratch
+// registers, WAIT_UNTIL, ...).
 class PM4Processor {
 public:
 	PM4Processor(PhysicalMemory *physmem);
-	
+
 	void reset();
+
+	// Feeds one dword of the ring buffer. Only call it when run() returned
+	// true.
 	void process(uint32_t value);
+
+	// Runs pending indirect buffers and retries a stalled packet. Returns
+	// true when the processor is ready for the next ring buffer dword.
+	bool run();
+
+	bool busy();
 	bool check_interrupts();
-	
+
 private:
 	enum Opcode {
+		PM4_NOP = 0x10,
+		PM4_INDIRECT_BUFFER_END = 0x17,
+		PM4_SET_PREDICATION = 0x20,
+		PM4_REG_RMW = 0x21,
+		PM4_COND_EXEC = 0x22,
+		PM4_PRED_EXEC = 0x23,
+		PM4_START_3D_CMDBUF = 0x24,
+		PM4_INDEX_BASE = 0x26,
+		PM4_DRAW_INDEX_2 = 0x27,
 		PM4_CONTEXT_CONTROL = 0x28,
+		PM4_DRAW_INDEX_OFFSET = 0x29,
+		PM4_INDEX_TYPE = 0x2A,
+		PM4_DRAW_INDEX = 0x2B,
 		PM4_DRAW_INDEX_AUTO = 0x2D,
-		PM4_INDIRECT_BUFFER = 0x32,
+		PM4_DRAW_INDEX_IMMD = 0x2E,
+		PM4_NUM_INSTANCES = 0x2F,
+		PM4_DRAW_INDEX_MULTI_AUTO = 0x30,
+		PM4_INDIRECT_BUFFER_PRIV = 0x32,
+		PM4_STRMOUT_BUFFER_UPDATE = 0x34,
+		PM4_DRAW_INDEX_OFFSET_2 = 0x35,
+		PM4_DRAW_INDEX_MULTI_ELEMENT = 0x36,
+		PM4_MEM_SEMAPHORE = 0x39,
+		PM4_COPY_DW = 0x3B,
+		PM4_WAIT_REG_MEM = 0x3C,
 		PM4_MEM_WRITE = 0x3D,
+		PM4_INDIRECT_BUFFER = 0x3F,
+		PM4_PFP_SYNC_ME = 0x42,
+		PM4_SURFACE_SYNC = 0x43,
 		PM4_ME_INITIALIZE = 0x44,
 		PM4_EVENT_WRITE = 0x46,
 		PM4_EVENT_WRITE_EOP = 0x47,
+		PM4_LOAD_CONFIG_REG = 0x60,
+		PM4_LOAD_CONTEXT_REG = 0x61,
+		PM4_LOAD_ALU_CONST = 0x62,
+		PM4_LOAD_BOOL_CONST = 0x63,
+		PM4_LOAD_LOOP_CONST = 0x64,
+		PM4_LOAD_RESOURCE = 0x65,
+		PM4_LOAD_SAMPLER = 0x66,
+		PM4_LOAD_CTL_CONST = 0x67,
 		PM4_SET_CONFIG_REG = 0x68,
-		PM4_SET_CONTEXT_REG = 0x69
+		PM4_SET_CONTEXT_REG = 0x69,
+		PM4_SET_ALU_CONST = 0x6A,
+		PM4_SET_BOOL_CONST = 0x6B,
+		PM4_SET_LOOP_CONST = 0x6C,
+		PM4_SET_RESOURCE = 0x6D,
+		PM4_SET_SAMPLER = 0x6E,
+		PM4_SET_CTL_CONST = 0x6F,
+		PM4_STRMOUT_BASE_UPDATE = 0x72,
+		PM4_SURFACE_BASE_UPDATE = 0x73,
+		PM4_SET_ALL_CONTEXTS = 0x74
+	};
+
+	// Register classes of the SET_* / LOAD_* packets. The index is the bit in
+	// the LOAD_CONTROL / SHADOW_ENABLE masks of CONTEXT_CONTROL.
+	enum RegClass {
+		CLASS_CONFIG,
+		CLASS_CONTEXT,
+		CLASS_ALU_CONST,
+		CLASS_BOOL_CONST,
+		CLASS_LOOP_CONST,
+		CLASS_RESOURCE,
+		CLASS_SAMPLER,
+		CLASS_CTL_CONST,
+		CLASS_COUNT
 	};
 
 	enum State {
 		STATE_NEXT,
-		STATE_ARGUMENTS
+		STATE_ARGUMENTS,
+		STATE_STALLED
 	};
-	
-	void execute();
-	
+
+	struct Parser {
+		State state;
+		std::vector<uint32_t> args;
+		uint32_t argnum;
+		uint32_t skip; // dwords to drop (COND_EXEC)
+
+		void reset();
+	};
+
+	struct IndirectBuffer {
+		uint32_t addr;
+		uint32_t size;
+		uint32_t pos;
+		Parser parser;
+	};
+
+	void feed(Parser &parser, uint32_t value);
+	bool execute(Parser &parser); // false: the packet has to wait
+	bool stall_expired(const char *what, uint32_t addr);
+
+	void call_ib(uint32_t addr, uint32_t size);
+	void set_regs(RegClass cls, uint32_t index, const uint32_t *values, size_t count);
+	void load_regs(RegClass cls, const std::vector<uint32_t> &args);
+	uint32_t get_reg(uint32_t offset);
+	void set_reg(uint32_t offset, uint32_t value);
+
+	// Memory access with the endian swap mode of the packet (address bits
+	// 1-0): 0 = none (little endian), 1 = 8in16, 2 = 8in32, 3 = 8in64.
+	uint32_t read32(uint32_t addr, int swap);
+	void write32(uint32_t addr, uint32_t value, int swap);
+	uint64_t read64(uint32_t addr, int swap);
+	void write64(uint32_t addr, uint64_t value, int swap);
+	uint64_t gpu_clock();
+
+	void warn_once(uint32_t key, const char *message);
+	void log_write(uint32_t addr, int size, uint64_t value, int swap);
+	int cur_opcode;
+
 	PhysicalMemory *physmem;
-	
-	State state;
-	
-	std::vector<uint32_t> args;
-	int argnum;
-	
-	bool retired;
+
+	Parser ring;
+	std::deque<IndirectBuffer> ibs;
+
+	std::vector<uint32_t> regs;
+	uint32_t load_control;
+	uint32_t shadow_enable;
+	uint32_t shadow_base[CLASS_COUNT];
+	uint32_t strmout_filled[4];
+
+	std::chrono::steady_clock::time_point stall_start;
+	bool stall_logged;
+
+	std::unordered_set<uint32_t> warned;
+
+	uint32_t retired;
 };
 
 
@@ -154,15 +276,18 @@ public:
 	
 	void reset();
 	void process();
-	
+
+	// Retries a stalled command stream (called from GPUController::update).
+	void update();
+
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
-	
+
 	bool check_interrupts();
-	
+
 private:
 	PhysicalMemory *physmem;
-	
+
 	PM4Processor pm4;
 	
 	uint32_t rb_base;
