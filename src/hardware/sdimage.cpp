@@ -2,36 +2,11 @@
 #include "hardware/sdimage.h"
 #include "common/exceptions.h"
 #include "common/logger.h"
-
 #include "common/platform.h"
 
 #include <sys/stat.h>
 #include <cerrno>
 #include <cstring>
-
-
-std::string SDOptions::image;
-SDOptions::Mode SDOptions::mode = SDOptions::MODE_OVERLAY;
-
-int SDOptions::consume(int argc, const char *argv[]) {
-	int out = 1;
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--sd") == 0 && i + 1 < argc) {
-			image = argv[++i];
-		}
-		else if (strcmp(argv[i], "--sd-readonly") == 0) {
-			mode = MODE_READONLY;
-		}
-		else if (strcmp(argv[i], "--sd-write-through") == 0) {
-			mode = MODE_WRITE_THROUGH;
-		}
-		else {
-			argv[out++] = argv[i];
-		}
-	}
-	argv[out] = nullptr;
-	return out;
-}
 
 
 static const char OVERLAY_MAGIC[8] = {'W', 'I', 'I', 'U', 'S', 'D', 'O', 'V'};
@@ -90,7 +65,7 @@ static uint32_t get32(const uint8_t *p) {
 }
 
 
-SDImageCard::SDImageCard(const std::string &path, SDOptions::Mode mode) {
+SDImageCard::SDImageCard(const std::string &path, Mode mode) {
 	this->path = path;
 	this->mode = mode;
 	overlay_fd = -1;
@@ -99,7 +74,7 @@ SDImageCard::SDImageCard(const std::string &path, SDOptions::Mode mode) {
 	dirty = false;
 
 	// The image itself is only opened for writing in write-through mode
-	int flags = mode == SDOptions::MODE_WRITE_THROUGH ? O_RDWR : O_RDONLY;
+	int flags = mode == MODE_WRITE_THROUGH ? O_RDWR : O_RDONLY;
 	image_fd = open(path.c_str(), flags | O_BINARY);
 	if (image_fd < 0) {
 		runtime_error("Failed to open SD image \"%s\": %s", path, std::string(strerror(errno)));
@@ -119,14 +94,14 @@ SDImageCard::SDImageCard(const std::string &path, SDOptions::Mode mode) {
 	csd.csize_lo = csize & 0xFFFF;
 	csd.csize_hi = csize >> 16;
 	csd.perm_write_protect = 0;
-	csd.twp_write_protect = mode == SDOptions::MODE_READONLY;
+	csd.twp_write_protect = mode == MODE_READONLY;
 
-	if (mode == SDOptions::MODE_OVERLAY) {
-		openOverlay();
+	if (mode == MODE_OVERLAY) {
+		open_overlay();
 	}
 
 	const char *names[] = {"copy-on-write overlay", "read-only", "write-through"};
-	Logger::warning(
+	Logger::info(
 		"SD card: %s, %i MiB, %s", path, (size >> 20), std::string(names[mode])
 	);
 }
@@ -135,10 +110,10 @@ SDImageCard::~SDImageCard() {
 	flush();
 	if (overlay_fd >= 0) close(overlay_fd);
 	close(image_fd);
-	Logger::warning("SD card: %i blocks written in this run", blocks_written);
+	Logger::info("SD card: %i blocks written in this run", blocks_written);
 }
 
-void SDImageCard::openOverlay() {
+void SDImageCard::open_overlay() {
 	std::string overlay = path + ".overlay";
 	overlay_fd = open(overlay.c_str(), O_RDWR | O_CREAT | O_BINARY, 0644);
 	if (overlay_fd < 0) {
@@ -191,26 +166,29 @@ void SDImageCard::openOverlay() {
 		Logger::warning("SD overlay: ignoring %i bytes of a partial record", (file_size - overlay_end));
 	}
 
-	Logger::warning("SD overlay %s: %i blocks", overlay, overlay_map.size());
+	Logger::info("SD overlay %s: %i blocks", overlay, overlay_map.size());
 }
 
-uint64_t SDImageCard::getSize() {
-	return size;
-}
-
-bool SDImageCard::isPresent() {
+bool SDImageCard::is_present() {
 	return true;
 }
 
-bool SDImageCard::isWriteProtected() {
-	return mode == SDOptions::MODE_READONLY;
+bool SDImageCard::is_write_protected() {
+	return mode == MODE_READONLY;
 }
 
-bool SDImageCard::isInRange(uint64_t offset, uint32_t length) {
+bool SDImageCard::get_scr(uint8_t *scr) {
+	// SD spec 2.0, SDHC security, 1 and 4 bit bus
+	static const uint8_t value[8] = {0x02, 0x35, 0, 0, 0, 0, 0, 0};
+	memcpy(scr, value, sizeof(value));
+	return true;
+}
+
+bool SDImageCard::is_in_range(uint64_t offset, uint32_t length) {
 	return offset % BLOCK_SIZE == 0 && length % BLOCK_SIZE == 0 && offset <= size && length <= size - offset;
 }
 
-void SDImageCard::readBlock(uint64_t block, uint8_t *data) {
+void SDImageCard::read_block(uint64_t block, uint8_t *data) {
 	auto it = overlay_map.find(block);
 	bool ok;
 	if (it != overlay_map.end()) {
@@ -226,19 +204,19 @@ void SDImageCard::readBlock(uint64_t block, uint8_t *data) {
 
 Buffer SDImageCard::read(uint64_t offset, uint32_t length) {
 	Buffer buffer(length);
-	if (!isInRange(offset, length)) {
+	if (!is_in_range(offset, length)) {
 		Logger::warning("SD card: read out of range (offset 0x%X, size 0x%X)", offset, length);
 		memset(buffer.get(), 0, length);
 		return buffer;
 	}
 	for (uint32_t pos = 0; pos < length; pos += BLOCK_SIZE) {
-		readBlock((offset + pos) / BLOCK_SIZE, buffer.get() + pos);
+		read_block((offset + pos) / BLOCK_SIZE, buffer.get() + pos);
 	}
 	return buffer;
 }
 
-bool SDImageCard::writeBlock(uint64_t block, const uint8_t *data) {
-	if (mode == SDOptions::MODE_WRITE_THROUGH) {
+bool SDImageCard::write_block(uint64_t block, const uint8_t *data) {
+	if (mode == MODE_WRITE_THROUGH) {
 		return write_all(image_fd, data, BLOCK_SIZE, block * BLOCK_SIZE);
 	}
 
@@ -262,16 +240,16 @@ bool SDImageCard::writeBlock(uint64_t block, const uint8_t *data) {
 }
 
 bool SDImageCard::write(uint64_t offset, const uint8_t *data, uint32_t length) {
-	if (mode == SDOptions::MODE_READONLY) {
+	if (mode == MODE_READONLY) {
 		Logger::warning("SD card: write to write protected card ignored (offset 0x%X)", offset);
 		return false;
 	}
-	if (!isInRange(offset, length)) {
+	if (!is_in_range(offset, length)) {
 		Logger::warning("SD card: write out of range ignored (offset 0x%X, size 0x%X)", offset, length);
 		return false;
 	}
 	for (uint32_t pos = 0; pos < length; pos += BLOCK_SIZE) {
-		if (!writeBlock((offset + pos) / BLOCK_SIZE, data + pos)) {
+		if (!write_block((offset + pos) / BLOCK_SIZE, data + pos)) {
 			runtime_error("SD card: failed to write block %i: %s", ((offset + pos) / BLOCK_SIZE), std::string(strerror(errno)));
 		}
 	}
@@ -282,7 +260,7 @@ bool SDImageCard::write(uint64_t offset, const uint8_t *data, uint32_t length) {
 
 void SDImageCard::flush() {
 	if (!dirty) return;
-	int fd = mode == SDOptions::MODE_WRITE_THROUGH ? image_fd : overlay_fd;
+	int fd = mode == MODE_WRITE_THROUGH ? image_fd : overlay_fd;
 	if (fd >= 0 && fsync(fd) < 0) {
 		Logger::warning("SD card: fsync failed: %s", std::string(strerror(errno)));
 	}

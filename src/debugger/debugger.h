@@ -10,6 +10,7 @@
 #include "debugger/arm.h"
 #include "debugger/dsp.h"
 #include "debugger/debugserver.h"
+#include "debugger/scanout.h"
 
 #include "physicalmemory.h"
 #include "config.h"
@@ -52,6 +53,9 @@ public:
 	
 	void show(int core);
 	
+	// Called regularly by the emulator while it runs
+	void update();
+	
 private:
 	void processCommand(std::string command, ArgParser *args);
 	
@@ -91,6 +95,12 @@ private:
 	void state(ArgParser *parser);
 	void print(ArgParser *parser);
 	void trace(ArgParser *parser);
+	#if BREAKPOINTS
+	void armtrap(ArgParser *parser);
+	#endif
+	#if HISTORY
+	void armhistory(ArgParser *parser);
+	#endif
 	
 	void read(ArgParser *parser);
 	void write(ArgParser *parser);
@@ -132,6 +142,7 @@ private:
 	
 	std::deque<std::string> scriptLines;      // --script
 	std::unique_ptr<DebugServer> server;      // --debug-port
+	ScanoutCapture scanout;
 	std::atomic<uint32_t> runGeneration;      // cancels stale "run <n>s" timers
 	std::vector<std::pair<Processor *, uint32_t>> tempBreakpoints; // continue-until
 };

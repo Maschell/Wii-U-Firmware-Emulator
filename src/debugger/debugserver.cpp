@@ -2,33 +2,7 @@
 
 #include "common/sys.h"
 #include "common/stringutils.h"
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-// Winsock socket handles fit into an int in practice; the server keeps
-// them as int like on Linux.
-#define SHUT_RDWR SD_BOTH
-#define MSG_NOSIGNAL 0
-static int close_socket(int fd) { return closesocket((SOCKET)fd); }
-static int open_socket() {
-	static bool initialized = false;
-	if (!initialized) {
-		WSADATA data;
-		if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return -1;
-		initialized = true;
-	}
-	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	return s == INVALID_SOCKET ? -1 : (int)s;
-}
-#else
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-static int close_socket(int fd) { return close(fd); }
-static int open_socket() { return socket(AF_INET, SOCK_STREAM, 0); }
-#endif
+#include "common/socket.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -36,27 +10,6 @@ static int open_socket() { return socket(AF_INET, SOCK_STREAM, 0); }
 
 // Set by SIGINT in emulator.cpp; makes the run loop break into the debugger.
 extern bool keyboard_interrupt;
-
-
-std::string DebugOptions::script;
-int DebugOptions::port = 0;
-
-int DebugOptions::consume(int argc, const char *argv[]) {
-	int out = 1;
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
-			script = argv[++i];
-		}
-		else if (strcmp(argv[i], "--debug-port") == 0 && i + 1 < argc) {
-			port = atoi(argv[++i]);
-		}
-		else {
-			argv[out++] = argv[i];
-		}
-	}
-	argv[out] = nullptr;
-	return out;
-}
 
 
 TeeOutput::TeeOutput(Ref<OutputTextStream> out, std::string *capture) {
@@ -83,12 +36,12 @@ DebugServer::DebugServer(int port) {
 DebugServer::~DebugServer() {
 	stopping = true;
 	if (listenfd >= 0) {
-		shutdown(listenfd, SHUT_RDWR);
-		close_socket(listenfd);
+		Socket::shutdown(listenfd);
+		Socket::close(listenfd);
 	}
 	int fd = clientfd.exchange(-1);
 	if (fd >= 0) {
-		shutdown(fd, SHUT_RDWR);
+		Socket::shutdown(fd);
 	}
 	cond.notify_all();
 	if (thread.joinable()) {
@@ -97,23 +50,8 @@ DebugServer::~DebugServer() {
 }
 
 bool DebugServer::start() {
-	listenfd = open_socket();
+	listenfd = Socket::listen(port);
 	if (listenfd < 0) return false;
-
-	int one = 1;
-	setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
-
-	sockaddr_in addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(port);
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // 127.0.0.1 only
-
-	if (bind(listenfd, (sockaddr *)&addr, sizeof(addr)) < 0 || listen(listenfd, 1) < 0) {
-		close_socket(listenfd);
-		listenfd = -1;
-		return false;
-	}
 
 	thread = std::thread(&DebugServer::acceptLoop, this);
 	return true;
@@ -121,7 +59,7 @@ bool DebugServer::start() {
 
 void DebugServer::acceptLoop() {
 	while (!stopping) {
-		int fd = (int)accept(listenfd, nullptr, nullptr);
+		int fd = Socket::accept(listenfd);
 		if (fd < 0) {
 			if (stopping) break;
 			continue;
@@ -143,7 +81,7 @@ void DebugServer::handleClient(int fd) {
 	std::string buffer;
 	char data[1024];
 	while (!stopping) {
-		ssize_t size = recv(fd, data, sizeof(data), 0);
+		int size = Socket::recv(fd, data, sizeof(data));
 		if (size <= 0) break;
 
 		buffer.append(data, size);
@@ -185,7 +123,7 @@ void DebugServer::handleClient(int fd) {
 
 	std::lock_guard<std::mutex> guard(mutex);
 	clientfd = -1;
-	close_socket(fd);
+	Socket::close(fd);
 	queue.clear();
 }
 
@@ -225,7 +163,7 @@ void DebugServer::sendRaw(const std::string &data) {
 	if (fd < 0) return;
 	size_t offset = 0;
 	while (offset < data.size()) {
-		ssize_t sent = send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+		int sent = Socket::send(fd, data.data() + offset, data.size() - offset);
 		if (sent <= 0) return;
 		offset += sent;
 	}

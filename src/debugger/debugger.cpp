@@ -11,6 +11,7 @@
 #include <readline/readline.h>
 #include <algorithm>
 #include <fstream>
+#include <cstdlib>
 #include <iterator>
 #include <thread>
 #include <chrono>
@@ -67,6 +68,12 @@ const char *HELP_TEXT =
 	"    state (full)\n"
 	"    print <expr>\n"
 	"    trace\n"
+	#if BREAKPOINTS
+	"    armtrap <start> <end> / armtrap off  // break before ARM code in [start, end), once\n"
+	#endif
+	#if HISTORY
+	"    armhistory (<n>)                   // last executed ARM instructions\n"
+	#endif
 	"\n"
 	"Memory state:\n"
 	"    read virt/phys <address> <length>  // ARM + PPC\n"
@@ -142,7 +149,9 @@ bool ArgParser::integer(uint32_t *value) {
 }
 
 
-Debugger::Debugger(Emulator *emulator) {
+Debugger::Debugger(Emulator *emulator) :
+	scanout(&emulator->physmem, &emulator->hardware.gpu)
+{
 	this->emulator = emulator;
 	
 	physmem = &emulator->physmem;
@@ -172,10 +181,10 @@ Debugger::Debugger(Emulator *emulator) {
 
 	runGeneration = 0;
 	
-	if (!DebugOptions::script.empty()) {
-		std::ifstream file(DebugOptions::script);
+	if (!emulator->options.script.empty()) {
+		std::ifstream file(emulator->options.script);
 		if (!file) {
-			Sys::out->write("Failed to open debugger script %s\n", DebugOptions::script);
+			Sys::out->write("Failed to open debugger script %s\n", emulator->options.script);
 		}
 		std::string line;
 		while (std::getline(file, line)) {
@@ -186,19 +195,25 @@ Debugger::Debugger(Emulator *emulator) {
 		}
 	}
 	
-	if (DebugOptions::port) {
-		server.reset(new DebugServer(DebugOptions::port));
+	if (emulator->options.debugPort) {
+		server.reset(new DebugServer(emulator->options.debugPort));
 		if (server->start()) {
-			Sys::out->write("Debug server listening on 127.0.0.1:%i\n", DebugOptions::port);
+			Sys::out->write("Debug server listening on 127.0.0.1:%i\n", emulator->options.debugPort);
 		}
 		else {
-			Sys::out->write("Failed to start the debug server on port %i\n", DebugOptions::port);
+			Sys::out->write("Failed to start the debug server on port %i\n", emulator->options.debugPort);
 			server.reset();
 		}
 	}
 }
 
 Debugger::~Debugger() {}
+
+void Debugger::update() {
+	if (emulator->options.scanoutDump) {
+		scanout.poll();
+	}
+}
 
 Ref<DebugInterface> Debugger::getInterface() {
 	if (core == 0) return arm;
@@ -230,7 +245,8 @@ bool Debugger::nextLine(const std::string &prompt, std::string *line, bool *remo
 	char *text = readline(prompt.c_str());
 	if (!text) return false;
 	*line = text;
-	History::append(text); // as before: the line is not freed
+	History::append(text);
+	free(text);
 
 	return true;
 }
@@ -356,6 +372,12 @@ void Debugger::processCommand(std::string command, ArgParser *args) {
 	else if (command == "state") state(args);
 	else if (command == "print") print(args);
 	else if (command == "trace") trace(args);
+	#if BREAKPOINTS
+	else if (command == "armtrap") armtrap(args);
+	#endif
+	#if HISTORY
+	else if (command == "armhistory") armhistory(args);
+	#endif
 	
 	else if (command == "read") read(args);
 	else if (command == "write") write(args);
@@ -1011,6 +1033,51 @@ void Debugger::trace(ArgParser *args) {
 	getInterface()->printStackTrace();
 }
 
+#if BREAKPOINTS
+void Debugger::armtrap(ArgParser *args) {
+	ARMProcessor *cpu = &emulator->arm;
+	std::string first;
+	if (!args->string(&first)) return;
+	if (first == "off") {
+		if (!args->finish()) return;
+		cpu->trapEnabled = false;
+		Sys::out->write("ARM trap disabled.\n");
+		return;
+	}
+
+	ArgParser parser(arm->getContext(), {"armtrap", first});
+	uint32_t start, end;
+	if (!parser.integer(&start)) return;
+	if (!args->integer(&end)) return;
+	if (!args->finish()) return;
+
+	cpu->trapStart = start;
+	cpu->trapEnd = end;
+	cpu->trapEnabled = true;
+	Sys::out->write("ARM trap set: [0x%08X, 0x%08X)\n", start, end);
+}
+#endif
+
+#if HISTORY
+void Debugger::armhistory(ArgParser *args) {
+	uint32_t count = 64;
+	if (!args->eof() && !args->integer(&count)) return;
+	if (!args->finish()) return;
+
+	ARMProcessor *cpu = &emulator->arm;
+	if (count > ARMProcessor::HISTORY_SIZE) count = ARMProcessor::HISTORY_SIZE;
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t index = (cpu->historyPos + ARMProcessor::HISTORY_SIZE - count + i) % ARMProcessor::HISTORY_SIZE;
+		uint32_t pc = cpu->historyPC[index];
+		uint32_t cpsr = cpu->historyCPSR[index];
+		Sys::out->write(
+			"%4i: %08X %s cpsr=%08X\n", (int)(count - i), pc & ~1u, (pc & 1) ? "T" : "A", cpsr
+		);
+	}
+}
+#endif
+
 void Debugger::read(ArgParser *args) {
 	std::string mode;
 	uint32_t address, length;
@@ -1150,7 +1217,7 @@ void Debugger::screenshot(ArgParser *args) {
 	}
 
 	std::string message;
-	emulator->hardware.gpu.screenshot(screen == "tv" ? 0 : 1, path, &message);
+	scanout.screenshot(screen == "tv" ? 0 : 1, path, &message);
 	Sys::out->write("%s\n", message);
 }
 

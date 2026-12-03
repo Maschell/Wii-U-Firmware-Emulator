@@ -19,10 +19,14 @@ public:
 	virtual bool write(uint64_t offset, const uint8_t *data, uint32_t size);
 	virtual void flush() {}
 
-	// Only used for sd cards (sdio0): card detect / write protect pins
-	virtual bool isPresent() { return false; }
-	virtual bool isWriteProtected() { return true; }
-	virtual bool isInRange(uint64_t offset, uint32_t size) { return true; }
+	// Card detect and write protect pins of the slot
+	virtual bool is_present() { return false; }
+	virtual bool is_write_protected() { return true; }
+	
+	virtual bool is_in_range(uint64_t offset, uint32_t size) { return true; }
+	
+	// SD configuration register (ACMD51), only SD memory cards have one
+	virtual bool get_scr(uint8_t *scr) { return false; }
 
 	union CardSpecificData {
 		struct {
@@ -89,10 +93,6 @@ public:
 
 class SDIOController {
 public:
-	enum Type {
-		TYPE_SD, TYPE_MLC, TYPE_UNK, TYPE_WIFI
-	};
-	
 	enum Register {
 		SDIO_DMA_ADDRESS = 0,
 		SDIO_BLOCK_SIZE = 4,
@@ -152,7 +152,8 @@ public:
 		STATE_DIS = 8
 	};
 	
-	SDIOController(PhysicalMemory *physmem, Type type);
+	// The controller owns the card
+	SDIOController(PhysicalMemory *physmem, SDIOCard *card);
 	~SDIOController();
 	
 	void reset();
@@ -170,20 +171,20 @@ private:
 	uint8_t read_register(int function, int address);
 	void write_register(int function, int address, uint8_t value);
 	
-	// Data transfers of the sd card (sdio0) via SDMA
+	// Block transfers via SDMA
 	void read_blocks(uint32_t count);
 	void write_blocks(uint32_t count);
 	void send_data(const uint8_t *data, uint32_t size);
 	uint32_t transfer_blocks();
 	uint32_t card_status();
-	bool is_sd_card();
+	uint32_t present_state();
+	bool has_data();
 	
 	uint32_t card_errors; // error bits for the next R1 response
 	uint32_t predefined_count; // CMD23
 	
 	PhysicalMemory *physmem;
 	SDIOCard *card;
-	Type type;
 	
 	State state;
 	bool app_cmd;

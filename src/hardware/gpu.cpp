@@ -1,17 +1,18 @@
 
 #include "hardware/gpu.h"
+#include "hardware/clock.h"
 #include "physicalmemory.h"
 
 #include "common/exceptions.h"
 #include "common/endian.h"
+#include "common/logger.h"
+#include "common/stringutils.h"
 
 #include <cstring>
-#include "common/platform.h"
 
 
-static const std::chrono::microseconds VSYNC_INTERVAL(16667); // 60 Hz
-static const std::chrono::seconds SCANOUT_DUMP_INTERVAL(1);
-static const uint32_t SCANOUT_DUMP_LIMIT = 200; // per screen and run
+// Vertical blank of both displays at 60 Hz
+static const uint64_t VSYNC_TICKS = EmulatedClock::FREQUENCY / 60;
 
 
 DCController::DCController(const char *name) {
@@ -40,21 +41,14 @@ void DCController::reset() {
 	lut_autofill = 0;
 }
 
-Scanout::Surface DCController::surface() {
-	bool tv = name[0] == 'T';
-	Scanout::Surface s;
+DCController::Surface DCController::surface() {
+	Surface s;
 	s.address = grph_primary_surface_addr & ~0xFF;
 	s.enabled = grph_primary_surface_addr & 1;
 	s.pitch = grph_pitch & 0x3FFF;
 	s.control = grph_control;
 	s.width = grph_x_end & 0x3FFF;
 	s.height = grph_y_end & 0x3FFF;
-	s.fallback_size = false;
-	if (!s.width || !s.height) {
-		s.width = tv ? 1280 : 854;
-		s.height = tv ? 720 : 480;
-		s.fallback_size = true;
-	}
 	return s;
 }
 
@@ -94,17 +88,16 @@ void DCController::write(uint32_t addr, uint32_t value) {
 	else if (addr == D1GRPH_CONTROL) {
 		if (value != grph_control) {
 			// Bit fields after radeon r600 [R]: depth 0-1, format 8-10, array mode 20-23
-			Logger::info(
-				"DC %s: D1GRPH_CONTROL = 0x%08X (depth %i, format %i, array mode %i = %s)",
-				name, value, value & 3, (value >> 8) & 7, Scanout::arrayMode(value),
-				Scanout::isLinear(value) ? "linear" : "tiled"
+			Logger::debug(
+				"DC %s: D1GRPH_CONTROL = 0x%08X (depth %i, format %i, array mode %i)",
+				name, value, value & 3, (value >> 8) & 7, (value >> 20) & 0xF
 			);
 		}
 		grph_control = value;
 	}
 	else if (addr == D1GRPH_SWAP_CNTL) {
 		if (value != grph_swap_cntl) {
-			Logger::info("DC %s: D1GRPH_SWAP_CNTL = 0x%08X (not applied to the scanout dump)", name, value);
+			Logger::debug("DC %s: D1GRPH_SWAP_CNTL = 0x%08X", name, value);
 		}
 		grph_swap_cntl = value;
 	}
@@ -150,14 +143,13 @@ void DCController::write(uint32_t addr, uint32_t value) {
 //    GX2QueryGetOcclusionResult, TCL retire timestamp (tcl 0x0200f820),
 //    COND_EXEC (gx2 0x02052fc4), INDIRECT_BUFFER (gx2 0x02053860),
 //  - the public AMD R6xx/R7xx PM4 packet descriptions,
-//  - laut decaf (latte_pm4_commands.h, pm4_processor.cpp): register class
+//  - [R] decaf (latte_pm4_commands.h, pm4_processor.cpp): register class
 //    bases, CONTEXT_CONTROL bits, LOAD_* / shadow handling, COPY_DW,
 //    STRMOUT_BUFFER_UPDATE and SET_ALL_CONTEXTS layouts.
 
 static const uint32_t PM4_REG_FILE_SIZE = 0x40000; // bytes of register space
 static const uint32_t PM4_CONTEXT_START = 0x28000; // below: config / MMIO
 static const uint32_t PM4_MAX_IB_DEPTH = 8;
-static const std::chrono::seconds PM4_STALL_TIMEOUT(5);
 
 // Byte offset of register 0 of each class, in the order of RegClass
 static const uint32_t PM4_CLASS_BASE[] = {
@@ -202,8 +194,9 @@ void PM4Processor::Parser::reset() {
 }
 
 
-PM4Processor::PM4Processor(PhysicalMemory *physmem) {
+PM4Processor::PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock) {
 	this->physmem = physmem;
+	this->clock = clock;
 
 	reset();
 }
@@ -222,7 +215,7 @@ void PM4Processor::reset() {
 		strmout_filled[i] = 0;
 	}
 
-	stall_logged = false;
+	warned.clear();
 	cur_opcode = 0;
 	retired = 0;
 }
@@ -256,7 +249,6 @@ bool PM4Processor::run() {
 			if (!execute(parser)) return false;
 			parser.args.clear();
 			parser.state = STATE_NEXT;
-			stall_logged = false;
 			continue;
 		}
 
@@ -305,30 +297,13 @@ void PM4Processor::feed(Parser &parser, uint32_t value) {
 			}
 			else {
 				parser.state = STATE_STALLED;
-				stall_start = std::chrono::steady_clock::now();
-				stall_logged = false;
 			}
 		}
 	}
 }
 
-// Called while a packet waits. After PM4_STALL_TIMEOUT the wait is given up
-// so that a condition the emulator can not satisfy yet does not hang the
-// command processor forever (the real GPU would hang; the driver would then
-// detect a GPU hang).
-bool PM4Processor::stall_expired(const char *what, uint32_t addr) {
-	if (std::chrono::steady_clock::now() - stall_start < PM4_STALL_TIMEOUT) {
-		return false;
-	}
-	if (!stall_logged) {
-		Logger::warning("PM4: %s at 0x%08X still not satisfied after %i s, continuing", what, addr, (int)PM4_STALL_TIMEOUT.count());
-		stall_logged = true;
-	}
-	return true;
-}
-
 void PM4Processor::call_ib(uint32_t addr, uint32_t size) {
-	Logger::info("GPU: pm4 indirect buffer 0x%08X, %i dwords (depth %i)", addr & ~3, (int)(size & 0xFFFFF), (int)ibs.size() + 1);
+	Logger::trace("GPU: pm4 indirect buffer 0x%08X, %i dwords (depth %i)", addr & ~3, (int)(size & 0xFFFFF), (int)ibs.size() + 1);
 	if (ibs.size() >= PM4_MAX_IB_DEPTH) {
 		Logger::warning("PM4: indirect buffers nested too deep, ignoring 0x%08X", addr);
 		return;
@@ -353,10 +328,10 @@ uint32_t PM4Processor::read32(uint32_t addr, int swap) {
 void PM4Processor::log_write(uint32_t addr, int size, uint64_t value, int swap) {
 	if (PM4_SET_CONFIG_REG <= cur_opcode && cur_opcode <= PM4_SET_ALL_CONTEXTS) return;
 	if (size == 8) {
-		Logger::info("GPU write: pm4 0x%02X%s -> [0x%08X] = 0x%08X%08X (64 bit, swap %i)", cur_opcode, ibs.empty() ? "" : " (ib)", addr, (uint32_t)(value >> 32), (uint32_t)value, swap);
+		Logger::trace("GPU write: pm4 0x%02X%s -> [0x%08X] = 0x%08X%08X (64 bit, swap %i)", cur_opcode, ibs.empty() ? "" : " (ib)", addr, (uint32_t)(value >> 32), (uint32_t)value, swap);
 	}
 	else {
-		Logger::info("GPU write: pm4 0x%02X%s -> [0x%08X] = 0x%08X (32 bit, swap %i)", cur_opcode, ibs.empty() ? "" : " (ib)", addr, (uint32_t)value, swap);
+		Logger::trace("GPU write: pm4 0x%02X%s -> [0x%08X] = 0x%08X (32 bit, swap %i)", cur_opcode, ibs.empty() ? "" : " (ib)", addr, (uint32_t)value, swap);
 	}
 }
 
@@ -391,9 +366,7 @@ void PM4Processor::write64(uint32_t addr, uint64_t value, int swap) {
 // GPU time against the CPU time itself (GX2GPUTimeToCPUTime), so only a
 // monotonic counter is needed. The 27 MHz rate is an assumption [V].
 uint64_t PM4Processor::gpu_clock() {
-	auto now = std::chrono::steady_clock::now().time_since_epoch();
-	uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
-	return ns / 1000 * 27;
+	return clock->now() * 27000000 / EmulatedClock::FREQUENCY;
 }
 
 uint32_t PM4Processor::get_reg(uint32_t offset) {
@@ -428,7 +401,7 @@ void PM4Processor::set_regs(RegClass cls, uint32_t index, const uint32_t *values
 	// Register shadowing (CONTEXT_CONTROL SHADOW_ENABLE): a copy of every
 	// register that is set goes to the shadow memory of its class, which
 	// a later LOAD_* packet loads again (GX2 context states). The shadow
-	// memory is not byte swapped (laut decaf).
+	// memory is not byte swapped ([R] decaf).
 	if ((shadow_enable & (1 << cls)) && shadow_base[cls]) {
 		for (size_t i = 0; i < count; i++) {
 			write32(shadow_base[cls] + (index + i) * 4, values[i], 0);
@@ -439,7 +412,7 @@ void PM4Processor::set_regs(RegClass cls, uint32_t index, const uint32_t *values
 // LOAD_*: address lo, address hi, then pairs of (first dword, dword count)
 // relative to the class base. The address becomes the shadow address.
 void PM4Processor::load_regs(RegClass cls, const std::vector<uint32_t> &args) {
-	if (!(load_control & (1 << cls))) return; // laut decaf: LOAD_CONTROL gates the load
+	if (!(load_control & (1 << cls))) return; // [R] decaf: LOAD_CONTROL gates the load
 
 	uint32_t addr = args.at(1) & ~3;
 	shadow_base[cls] = addr;
@@ -523,7 +496,7 @@ bool PM4Processor::execute(Parser &parser) {
 			call_ib(args.at(1), args.at(3));
 			return true;
 
-		// STRMOUT_BUFFER_UPDATE (laut decaf): control, dst lo, dst hi,
+		// STRMOUT_BUFFER_UPDATE ([R] decaf): control, dst lo, dst hi,
 		// src lo, src hi. control: STORE_BUFFER_FILLED_SIZE (0),
 		// OFFSET_SOURCE (2-1: packet, VGT filled size, memory, none),
 		// SELECT_BUFFER (9-8). Without stream out rendering the filled size
@@ -548,8 +521,6 @@ bool PM4Processor::execute(Parser &parser) {
 		// address hi (7-0). Built by GX2SetSemaphore. The semaphore is a 64
 		// bit counter in GPU byte order: little endian, like every GPU memory
 		// access without a swap mode (the address has no swap bits set) [V].
-		// Before, it was kept big endian; then the signals of the payload's
-		// display list (0x1B800008) increased the wrong bytes.
 		case PM4_MEM_SEMAPHORE: {
 			uint32_t addr = args.at(1);
 			int swap = addr & 3;
@@ -561,7 +532,7 @@ bool PM4Processor::execute(Parser &parser) {
 			}
 			else if (sel == 7) {
 				if (value == 0) {
-					if (!stall_expired("MEM_SEMAPHORE wait", addr)) return false;
+					return false; // waits until the semaphore is signaled
 				}
 				else {
 					write64(addr, value - 1, swap);
@@ -573,7 +544,7 @@ bool PM4Processor::execute(Parser &parser) {
 			return true;
 		}
 		
-		// COPY_DW (laut decaf): select (bit 0 src, bit 1 dst: 0 = register,
+		// COPY_DW ([R] decaf): select (bit 0 src, bit 1 dst: 0 = register,
 		// 1 = memory), src lo, src hi, dst lo, dst hi. Registers are given
 		// as dword index.
 		case PM4_COPY_DW: {
@@ -599,7 +570,7 @@ bool PM4Processor::execute(Parser &parser) {
 			if (control & 0x10) value = read32(addr & ~3, addr & 3);
 			else value = get_reg(addr << 2);
 			if (!pm4_compare(control & 7, value & mask, reference)) {
-				return stall_expired("WAIT_REG_MEM", addr & ~3);
+				return false;
 			}
 			return true;
 		}
@@ -697,7 +668,7 @@ bool PM4Processor::execute(Parser &parser) {
 			return true;
 		}
 
-		// SET_ALL_CONTEXTS (laut decaf): context register index, value.
+		// SET_ALL_CONTEXTS ([R] decaf): context register index, value.
 		// Built by GX2SetShaderModeEx / GX2SetComputeShader.
 		case PM4_SET_ALL_CONTEXTS:
 			if (args.size() > 2) {
@@ -715,8 +686,8 @@ bool PM4Processor::execute(Parser &parser) {
 }
 
 
-CPController::CPController(PhysicalMemory *physmem) :
-	pm4(physmem)
+CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock) :
+	pm4(physmem, clock)
 {
 	this->physmem = physmem;
 }
@@ -876,7 +847,7 @@ void DMAProcessor::execute() {
 		int dwords = args[0] & 0xFFFF;
 		uint32_t dst = args[1];
 		uint32_t src = args[2];
-		Logger::info("GPU write: dma copy 0x%08X -> 0x%08X, %i dwords", src, dst, dwords);
+		Logger::trace("GPU write: dma copy 0x%08X -> 0x%08X, %i dwords", src, dst, dwords);
 		for (int i = 0; i < dwords; i++) {
 			uint32_t value = physmem->read<uint32_t>(src + i * 4);
 			physmem->write<uint32_t>(dst + i * 4, value);
@@ -885,7 +856,7 @@ void DMAProcessor::execute() {
 	else if (opcode == DMA_PACKET_FENCE) {
 		uint32_t addr = args[1];
 		uint32_t value = args[3];
-		Logger::info("GPU write: dma fence -> [0x%08X] = 0x%08X", addr, value);
+		Logger::trace("GPU write: dma fence -> [0x%08X] = 0x%08X", addr, value);
 		physmem->write<uint32_t>(addr, value);
 	}
 	else if (opcode == DMA_PACKET_TRAP) trap = true;
@@ -893,7 +864,7 @@ void DMAProcessor::execute() {
 		int dwords = args[0] & 0xFFFF;
 		uint32_t addr = args[1];
 		uint32_t value = Endian::swap32(args[2]);
-		Logger::info("GPU write: dma fill [0x%08X], %i dwords = 0x%08X", addr, dwords, args[2]);
+		Logger::trace("GPU write: dma fill [0x%08X], %i dwords = 0x%08X", addr, dwords, args[2]);
 		for (int i = 0; i < dwords; i++) {
 			physmem->write(addr + i * 4, value);
 		}
@@ -1041,13 +1012,14 @@ HDPHandle *HDPController::find_handle(uint32_t addr) {
 }
 
 
-GPUController::GPUController(PhysicalMemory *physmem) :
+GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock) :
 	dc0("TV"),
 	dc1("DRC"),
-	cp(physmem),
+	cp(physmem, clock),
 	dma(physmem)
 {
 	this->physmem = physmem;
+	this->clock = clock;
 }
 
 void GPUController::reset() {
@@ -1070,18 +1042,7 @@ void GPUController::reset() {
 	ih_wrapped = false;
 	ih_dropped = 0;
 
-	vsync_counter = 0;
-	next_vsync = std::chrono::steady_clock::now() + VSYNC_INTERVAL;
-
-	shadow_regs.clear();
-	shadow_read_logged.clear();
-
-	for (int i = 0; i < 2; i++) {
-		last_dump[i] = std::chrono::steady_clock::time_point();
-		last_dump_hash[i] = 0;
-		dump_count[i] = 0;
-		dump_error[i].clear();
-	}
+	next_vsync = VSYNC_TICKS;
 
 	rlc_ucode_addr = 0;
 	
@@ -1154,19 +1115,10 @@ void GPUController::trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, u
 void GPUController::update() {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 
-	// Vertical blank at 60 Hz wall clock time. update() is called very
-	// often (every 100 ARM instructions and in a loop while the ARM waits
-	// for an interrupt), so the clock is only checked every 64 calls.
-	if ((++vsync_counter & 63) == 0) {
-		auto now = std::chrono::steady_clock::now();
-		if (now >= next_vsync) {
-			if (dc0.crtc_interrupt_control & 0x01000000) trigger_irq(2, 3, 0, 0);
-			if (dc1.crtc_interrupt_control & 0x01000000) trigger_irq(6, 3, 0, 0);
-			next_vsync += VSYNC_INTERVAL;
-			if (next_vsync < now) {
-				next_vsync = now + VSYNC_INTERVAL;
-			}
-		}
+	if (clock->now() >= next_vsync) {
+		if (dc0.crtc_interrupt_control & 0x01000000) trigger_irq(2, 3, 0, 0);
+		if (dc1.crtc_interrupt_control & 0x01000000) trigger_irq(6, 3, 0, 0);
+		next_vsync += VSYNC_TICKS;
 	}
 
 	if (dma.check_interrupts()) {
@@ -1223,13 +1175,8 @@ uint32_t GPUController::read(uint32_t addr) {
 	if (GPU_HDP_START <= addr && addr < GPU_HDP_END) return hdp.read(addr);
 	if (GPU_TILING_START <= addr && addr < GPU_TILING_END) return hdp.read(addr);
 
-	// Unknown registers read back the last value that was written, so
-	// read-modify-write sequences in the drivers keep their other bits.
-	if (shadow_read_logged.insert(addr).second) {
-		Logger::warning("Unknown gpu read: 0x%X (returning last written value, logged once)", addr);
-	}
-	auto it = shadow_regs.find(addr);
-	return it != shadow_regs.end() ? it->second : 0;
+	Logger::warning("Unknown gpu read: 0x%X", addr);
+	return 0;
 }
 
 void GPUController::write(uint32_t addr, uint32_t value) {
@@ -1291,108 +1238,20 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 		}
 	}
 	
-	else if (GPU_DC0_START <= addr && addr < GPU_DC0_END) {
-		uint32_t old = dc0.read(DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS);
-		dc0.write(addr - GPU_DC0_START, value);
-		if (addr - GPU_DC0_START == DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS && value != old) on_flip(0);
-	}
-	else if (GPU_DC1_START <= addr && addr < GPU_DC1_END) {
-		uint32_t old = dc1.read(DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS);
-		dc1.write(addr - GPU_DC1_START, value);
-		if (addr - GPU_DC1_START == DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS && value != old) on_flip(1);
-	}
+	else if (GPU_DC0_START <= addr && addr < GPU_DC0_END) dc0.write(addr - GPU_DC0_START, value);
+	else if (GPU_DC1_START <= addr && addr < GPU_DC1_END) dc1.write(addr - GPU_DC1_START, value);
 	else if (GPU_CP_START <= addr && addr < GPU_CP_END) cp.write(addr, value);
 	else if (GPU_DMA_START <= addr && addr < GPU_DMA_END) dma.write(addr, value);
 	else if (GPU_HDP_START <= addr && addr < GPU_HDP_END) hdp.write(addr, value);
 	else if (GPU_TILING_START <= addr && addr < GPU_TILING_END) hdp.write(addr, value);
 	
 	else {
-		shadow_regs[addr] = value;
 		Logger::warning("Unknown gpu write: 0x%X (0x%08X)", addr, value);
 	}
 }
 
 
-bool GPUController::screenshot(int screen, const std::string &path, std::string *message) {
+DCController::Surface GPUController::scanout_surface(int screen) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
-	
-	DCController *dc = screen == 0 ? &dc0 : &dc1;
-	Scanout::Surface s = dc->surface();
-	bool tiled = !Scanout::isLinear(s.control);
-	
-	std::vector<uint8_t> rgb;
-	std::string stats, error;
-	if (!Scanout::capture(physmem, s, true, &rgb, &stats, &error)) {
-		*message = StringUtils::format(
-			"%s: %s (address 0x%08X, pitch %i, control 0x%08X)",
-			dc->name, error, s.address, s.pitch, s.control
-		);
-		return false;
-	}
-	if (!Scanout::writePNG(path, s.width, s.height, rgb)) {
-		*message = StringUtils::format("%s: failed to write %s", dc->name, path);
-		return false;
-	}
-	*message = StringUtils::format(
-		"%s: %ix%i%s, pitch %i, address 0x%08X%s, control 0x%08X, %s -> %s%s",
-		dc->name, s.width, s.height, s.fallback_size ? " (OSScreen fallback, X_END/Y_END not set)" : "",
-		s.pitch, s.address, s.enabled ? "" : " (disabled)", s.control, stats, path,
-		tiled ? StringUtils::format(" (tiled, nicht unterstuetzt: raw dump, array mode %i)", Scanout::arrayMode(s.control)) : ""
-	);
-	return true;
-}
-
-void GPUController::on_flip(int screen) {
-	if (dump_count[screen] >= SCANOUT_DUMP_LIMIT) return;
-	
-	auto now = std::chrono::steady_clock::now();
-	if (now - last_dump[screen] < SCANOUT_DUMP_INTERVAL) return;
-	
-	DCController *dc = screen == 0 ? &dc0 : &dc1;
-	Scanout::Surface s = dc->surface();
-	bool tiled = !Scanout::isLinear(s.control);
-	
-	// Tiled surfaces (GX2) are not detiled yet. They are dumped raw, as if
-	// they were linear, so the pixel values can still be inspected.
-	std::vector<uint8_t> rgb;
-	std::string stats, error;
-	if (!Scanout::capture(physmem, s, true, &rgb, &stats, &error)) {
-		if (error != dump_error[screen]) {
-			Logger::warning("Scanout %s: %s (address 0x%08X)", dc->name, error, s.address);
-			dump_error[screen] = error;
-		}
-		last_dump[screen] = now;
-		return;
-	}
-	if (tiled) {
-		error = StringUtils::format("tiled, nicht unterstuetzt (array mode %i), raw dump", Scanout::arrayMode(s.control));
-		if (error != dump_error[screen]) {
-			Logger::warning("Scanout %s: %s", dc->name, error);
-			dump_error[screen] = error;
-		}
-	}
-	else {
-		dump_error[screen].clear();
-	}
-	
-	uint64_t hash = 0xCBF29CE484222325ull;
-	for (uint8_t c : rgb) {
-		hash = (hash ^ c) * 0x100000001B3ull;
-	}
-	if (hash == last_dump_hash[screen]) return;
-	
-	platform_mkdir("logs/scanout");
-	std::string path = StringUtils::format(
-		"logs/scanout/%s_%03i%s.png", screen == 0 ? "tv" : "drc", dump_count[screen], tiled ? "_tiled_raw" : ""
-	);
-	if (Scanout::writePNG(path, s.width, s.height, rgb)) {
-		Logger::info(
-			"Scanout %s: %ix%i%s, pitch %i, address 0x%08X, control 0x%08X, %s -> %s",
-			dc->name, s.width, s.height, s.fallback_size ? " (fallback size)" : "",
-			s.pitch, s.address, s.control, stats, path
-		);
-		dump_count[screen]++;
-		last_dump_hash[screen] = hash;
-	}
-	last_dump[screen] = now;
+	return screen == 0 ? dc0.surface() : dc1.surface();
 }

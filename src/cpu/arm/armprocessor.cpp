@@ -7,6 +7,9 @@
 
 #include "common/exceptions.h"
 #include "common/logger.h"
+#include "common/sys.h"
+
+#include <cstring>
 
 
 ARMProcessor::ARMProcessor(Emulator *emulator) :
@@ -19,6 +22,17 @@ ARMProcessor::ARMProcessor(Emulator *emulator) :
 	
 	console.init("logs/iosu.txt");
 	syslog.init("logs/syslog.txt");
+	
+	#if HISTORY
+	memset(historyPC, 0, sizeof(historyPC));
+	memset(historyCPSR, 0, sizeof(historyCPSR));
+	historyPos = 0;
+	#endif
+	
+	#if BREAKPOINTS
+	trapEnabled = false;
+	trapStart = trapEnd = 0;
+	#endif
 }
 
 void ARMProcessor::reset() {
@@ -36,6 +50,21 @@ void ARMProcessor::reset() {
 
 void ARMProcessor::step() {
 	uint32_t pc = core.regs[ARMCore::PC];
+	
+	#if BREAKPOINTS
+	if (trapEnabled && trapStart <= pc && pc < trapEnd) {
+		Sys::out->write("ARM trap: pc=0x%08X in [0x%08X, 0x%08X)\n", pc, trapStart, trapEnd);
+		trapEnabled = false; // once; set it again with "armtrap"
+		requestBreak();
+		return;
+	}
+	#endif
+	
+	#if HISTORY
+	historyPC[historyPos] = pc | (core.isThumb() ? 1 : 0);
+	historyCPSR[historyPos] = core.cpsr;
+	historyPos = (historyPos + 1) % HISTORY_SIZE;
+	#endif
 	
 	bool supervisor = core.getMode() != ARMCore::User;
 	if (mmu.translate(&pc, MemoryAccess::Instruction, supervisor)) {

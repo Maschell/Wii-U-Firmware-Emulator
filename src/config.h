@@ -7,3 +7,4 @@
 #define BREAKPOINTS 1
 #define SYSLOG 1
 #define DSPDMA 1
+#define HISTORY 1

@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include "hardware/clock.h"
 #include "hardware/aes.h"
 #include "hardware/ahci.h"
 #include "hardware/ahmn.h"
@@ -43,6 +44,8 @@ public:
 	bool check_interrupts_arm();
 	bool check_interrupts_ppc(int core);
 
+	EmulatedClock clock;
+	
 	LatteController latte;
 	PIController pi;
 	

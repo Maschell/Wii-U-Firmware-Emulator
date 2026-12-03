@@ -363,9 +363,12 @@ void ARMThumbGenerator::generateBranchExchange(ARMThumbInstr instr) {
 		generator.storeMem32(RDI, REG(LR), RAX);
 	}
 	
+	// To ARM state the target is word-aligned: bit 1 is ignored, so "bx pc"
+	// at a halfword-aligned address continues at (pc + 4) & ~3 (ARM ARM BX).
 	generator.bitTestResetReg32(RDX, 0);
-	generator.jumpIfCarry(8);
-	generator.bitTestResetMem32(RDI, CPSR, 5);
+	generator.jumpIfCarry(12);
+	generator.bitTestResetMem32(RDI, CPSR, 5); // 8 bytes
+	generator.bitTestResetReg32(RDX, 1); // 4 bytes
 	generator.storeMem32(RDI, REG(PC), RDX);
 	generator.ret();
 }

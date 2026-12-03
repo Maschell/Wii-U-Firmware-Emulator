@@ -3,12 +3,12 @@
 
 #include "common/fileutils.h"
 #include "common/sys.h"
+#include "common/stringutils.h"
 
 #include <thread>
 #include <chrono>
 
 #include <csignal>
-#include <cstdio>
 #include <string>
 
 
@@ -23,19 +23,18 @@ void signal_handler(int signal) {
 }
 
 
-Emulator::Emulator() :
+Emulator::Emulator(const Options &options) :
+	options(options),
 	physmem(&hardware),
 	hardware(this),
 	debugger(this),
 	arm(this),
 	ppc {
-		{this, &reservation, 0},
-		{this, &reservation, 1},
-		{this, &reservation, 2}
+		{this, &reservation, &ppcControl, 0},
+		{this, &reservation, &ppcControl, 1},
+		{this, &reservation, &ppcControl, 2}
 	},
-	dsp(this),
-	autorun(false),
-	statusInterval(0)
+	dsp(this)
 {
 	reset();
 }
@@ -49,6 +48,7 @@ void Emulator::reset() {
 	arm.enable();
 	
 	reservation.reset();
+	ppcControl.reset();
 	for (int i = 0; i < 3; i++) {
 		ppc[i].disable();
 		ppc[i].reset();
@@ -62,12 +62,12 @@ void Emulator::run() {
 	
 	::signal(SIGINT, signal_handler);
 	
-	if (!autorun) {
+	if (!options.autorun) {
 		debugger.show(0);
 	}
 	
 	auto startTime = std::chrono::steady_clock::now();
-	auto nextStatus = startTime + std::chrono::seconds(statusInterval);
+	auto nextStatus = startTime + std::chrono::seconds(options.statusInterval);
 	
 	while (running) {
 		keyboard_interrupt = false;
@@ -81,13 +81,14 @@ void Emulator::run() {
 		
 		while (core == -1 && !keyboard_interrupt) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			debugger.update();
 			
-			if (statusInterval > 0) {
+			if (options.statusInterval > 0) {
 				auto now = std::chrono::steady_clock::now();
 				if (now >= nextStatus) {
 					std::chrono::duration<double> elapsed = now - startTime;
 					printStatus(elapsed.count());
-					nextStatus = now + std::chrono::seconds(statusInterval);
+					nextStatus = now + std::chrono::seconds(options.statusInterval);
 				}
 			}
 		}
@@ -119,31 +120,24 @@ void Emulator::quit() {
 	running = false;
 }
 
-void Emulator::setAutorun(bool autorun) {
-	this->autorun = autorun;
-}
-
-void Emulator::setStatusInterval(int seconds) {
-	statusInterval = seconds;
-}
-
 void Emulator::printStatus(double seconds) {
 	// The processors keep running while this is printed, so the values are
 	// only a snapshot for progress logging.
-	char line[512];
-	int pos = snprintf(line, sizeof(line), "[status %7.1fs] arm %s pc=%08X",
-		seconds, arm.isEnabled() ? "on " : "off", arm.core.regs[ARMCore::PC]);
+	std::string line = StringUtils::format(
+		"[status %5is] arm %s pc=%08X", (int)seconds,
+		std::string(arm.isEnabled() ? "on " : "off"), arm.core.regs[ARMCore::PC]
+	);
 	#if STATS
-	pos += snprintf(line + pos, sizeof(line) - pos, " instrs=%llu",
-		(unsigned long long)arm.armInstrs);
+	line += StringUtils::format(" instrs=%i", arm.armInstrs);
 	#endif
 	for (int i = 0; i < 3; i++) {
-		pos += snprintf(line + pos, sizeof(line) - pos, " | ppc%i %s pc=%08X",
-			i, ppc[i].isEnabled() ? "on " : "off", ppc[i].core.pc);
+		line += StringUtils::format(
+			" | ppc%i %s pc=%08X", i,
+			std::string(ppc[i].isEnabled() ? "on " : "off"), ppc[i].core.pc
+		);
 		#if STATS
-		pos += snprintf(line + pos, sizeof(line) - pos, " instrs=%llu",
-			(unsigned long long)ppc[i].instrsExecuted);
+		line += StringUtils::format(" instrs=%i", ppc[i].instrsExecuted);
 		#endif
 	}
-	Sys::out->write("%s\n", std::string(line));
+	Sys::out->write("%s\n", line);
 }

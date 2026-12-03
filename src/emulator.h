@@ -2,19 +2,21 @@
 #pragma once
 
 #include "cpu/ppc/ppcreservation.h"
+#include "cpu/ppc/ppcsystemcontrol.h"
 #include "cpu/ppc/ppcprocessor.h"
 #include "cpu/arm/armprocessor.h"
 #include "cpu/dsp.h"
 
 #include "debugger/debugger.h"
 
+#include "options.h"
 #include "physicalmemory.h"
 #include "hardware.h"
 
 
 class Emulator {
 public:
-	Emulator();
+	Emulator(const Options &options);
 	
 	void run();
 	void pause();
@@ -22,12 +24,12 @@ public:
 	void reset();
 	void quit();
 	
-	void setAutorun(bool autorun);
-	void setStatusInterval(int seconds);
+	Options options;
 	
 	PhysicalMemory physmem;
 	
 	PPCReservation reservation;
+	PPCSystemControl ppcControl;
 	PPCProcessor ppc[3];
 	ARMProcessor arm;
 	DSPInterpreter dsp;
@@ -39,9 +41,6 @@ private:
 	int core;
 	
 	bool running;
-	
-	bool autorun;
-	int statusInterval;
 	
 	void printStatus(double seconds);
 };

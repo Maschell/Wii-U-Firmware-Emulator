@@ -195,7 +195,7 @@ void PPCDebugger::printStateDetailed() {
 		cpu->core.sprs[PPCCore::HID0], cpu->core.sprs[PPCCore::HID1],
 		cpu->core.sprs[PPCCore::HID2], cpu->core.sprs[PPCCore::HID4],
 		cpu->core.sprs[PPCCore::HID5], cpu->core.sprs[PPCCore::PCSR],
-		PPCProcessor::readSCR(), cpu->core.sprs[PPCCore::CAR],
+		cpu->control->read(), cpu->core.sprs[PPCCore::CAR],
 		cpu->core.sprs[PPCCore::BCR], cpu->core.sprs[PPCCore::PIR],
 		cpu->core.sprs[PPCCore::PVR], cpu->core.sprs[PPCCore::WPAR],
 		cpu->core.sprs[PPCCore::WPSAR]

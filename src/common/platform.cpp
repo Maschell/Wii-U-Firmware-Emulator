@@ -1,9 +1,11 @@
 #include "common/platform.h"
 
 #include <cerrno>
+#include <cstdlib>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <sys/stat.h>
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -86,6 +88,38 @@ void exec_free(void *ptr, size_t size) {
 
 int platform_mkdir(const char *path) {
 	return mkdir(path, 0755);
+}
+
+#endif
+
+
+#ifdef _WIN32
+
+std::string platform_data_dir() {
+	const char *appdata = getenv("APPDATA");
+	return appdata ? appdata : ".";
+}
+
+bool platform_file_size(const char *path, uint64_t *size) {
+	struct _stat64 st;
+	if (_stat64(path, &st) < 0) return false;
+	*size = st.st_size;
+	return true;
+}
+
+#else
+
+std::string platform_data_dir() {
+	const char *xdg_data = getenv("XDG_DATA_HOME");
+	if (xdg_data && xdg_data[0] == '/') return xdg_data;
+	return std::string(getenv("HOME")) + "/.local/share";
+}
+
+bool platform_file_size(const char *path, uint64_t *size) {
+	struct stat st;
+	if (stat(path, &st) < 0) return false;
+	*size = st.st_size;
+	return true;
 }
 
 #endif

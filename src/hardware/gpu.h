@@ -4,17 +4,13 @@
 #include <vector>
 #include <deque>
 #include <mutex>
-#include <chrono>
-#include <unordered_map>
 #include <unordered_set>
-#include <string>
-
-#include "hardware/scanout.h"
 
 #include <cstdint>
 
 
 class PhysicalMemory;
+class EmulatedClock;
 
 
 // Display controller
@@ -28,15 +24,15 @@ public:
 		// Deep flip queue
 		D1GRPH_ENABLE = 0x100,
 		D1GRPH_CONTROL = 0x104,
-		// radeon D1GRPH_SWAP_CNTL 0x610C [R]. Read-modify-written by the system
-		// (reads 0x10C, writes 0x220 in the snap3 run); meaning unchecked.
+		// radeon D1GRPH_SWAP_CNTL 0x610C [R]; read-modify-written by the
+		// system, meaning not checked
 		D1GRPH_SWAP_CNTL = 0x10C,
 		D1GRPH_PRIMARY_SURFACE_ADDRESS = 0x110,
 		// rv770d.h: D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH 0x6914, D2 0x6114 [R].
-		// OSScreen writes 0 here before each flip (osscreen.md setScanoutAddr).
+		// OSScreen writes 0 here before each flip [RE: osscreen.md]
 		D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH = 0x114,
 		D1GRPH_SECONDARY_SURFACE_ADDRESS = 0x118,
-		// WiiUPluginLoaderBackend source/utils/dc.h, indices 0x1848/0x184D/0x184E
+		// [R] WiiUPluginLoaderBackend source/utils/dc.h (0x1848, 0x184D, 0x184E)
 		D1GRPH_PITCH = 0x120,
 		D1GRPH_X_END = 0x134,
 		D1GRPH_Y_END = 0x138,
@@ -47,12 +43,22 @@ public:
 		D1OVL_ENABLE = 0x180,
 		D1OVL_CONTROL1 = 0x184,
 		D1OVL_SURFACE_ADDRESS = 0x190,
-		D1OVL_PITCH = 0x198, // dc.h index 0x1866
+		D1OVL_PITCH = 0x198, // [R] dc.h 0x1866
 
 		DC_LUT_PWL_DATA = 0x490,
 		DC_LUT_AUTOFILL = 0x4A0
 	};
 
+	// Primary graphics surface that is scanned out
+	struct Surface {
+		uint32_t address;
+		uint32_t pitch; // in pixels
+		uint32_t width;
+		uint32_t height;
+		uint32_t control; // D1GRPH_CONTROL
+		bool enabled;
+	};
+	
 	DCController(const char *name);
 
 	void reset();
@@ -60,10 +66,7 @@ public:
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
 
-	// Current scanout surface. Width/height come from X_END/Y_END; if they
-	// were never written, the OSScreen fallback is used (TV 1280x720,
-	// DRC 854x480, osscreen.md [RE]).
-	Scanout::Surface surface();
+	Surface surface();
 
 	uint32_t crtc_interrupt_control;
 
@@ -99,11 +102,11 @@ private:
 //
 // GPU registers set by packets are kept in a local register file. Writes to
 // the config register space (offset < 0x28000) are also forwarded to the MMIO
-// registers, like before, because some of them have side effects (scratch
+// registers, because some of them have side effects (scratch
 // registers, WAIT_UNTIL, ...).
 class PM4Processor {
 public:
-	PM4Processor(PhysicalMemory *physmem);
+	PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock);
 
 	void reset();
 
@@ -210,7 +213,6 @@ private:
 
 	void feed(Parser &parser, uint32_t value);
 	bool execute(Parser &parser); // false: the packet has to wait
-	bool stall_expired(const char *what, uint32_t addr);
 
 	void call_ib(uint32_t addr, uint32_t size);
 	void set_regs(RegClass cls, uint32_t index, const uint32_t *values, size_t count);
@@ -231,6 +233,7 @@ private:
 	int cur_opcode;
 
 	PhysicalMemory *physmem;
+	EmulatedClock *clock;
 
 	Parser ring;
 	std::deque<IndirectBuffer> ibs;
@@ -240,9 +243,6 @@ private:
 	uint32_t shadow_enable;
 	uint32_t shadow_base[CLASS_COUNT];
 	uint32_t strmout_filled[4];
-
-	std::chrono::steady_clock::time_point stall_start;
-	bool stall_logged;
 
 	std::unordered_set<uint32_t> warned;
 
@@ -272,7 +272,7 @@ public:
 		CP_ME_RAM_DATA = 0xC20C160
 	};
 	
-	CPController(PhysicalMemory *physmem);
+	CPController(PhysicalMemory *physmem, EmulatedClock *clock);
 	
 	void reset();
 	void process();
@@ -500,7 +500,7 @@ public:
 		GPU_TILING_END = 0xD2000000
 	};
 	
-	GPUController(PhysicalMemory *physmem);
+	GPUController(PhysicalMemory *physmem, EmulatedClock *clock);
 	
 	void reset();
 	void update();
@@ -510,14 +510,14 @@ public:
 	
 	bool check_interrupts();
 
-	// screen 0 = TV (DC0), 1 = DRC (DC1). Writes a PNG of the current
-	// scanout surface. Returns false and sets *message on failure.
-	bool screenshot(int screen, const std::string &path, std::string *message);
+	// Scanout surface of screen 0 (TV, DC0) or 1 (DRC, DC1)
+	DCController::Surface scanout_surface(int screen);
 
 private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);
 
 	PhysicalMemory *physmem;
+	EmulatedClock *clock;
 	
 	DCController dc0;
 	DCController dc1;
@@ -543,20 +543,7 @@ private:
 	bool ih_wrapped;
 	uint64_t ih_dropped;
 
-	uint32_t vsync_counter;
-	std::chrono::steady_clock::time_point next_vsync;
-
-	// Automatic dump into logs/scanout/ whenever a screen flips (new scanout
-	// address), at most once per second per screen and only if the picture
-	// changed since the last dump.
-	void on_flip(int screen);
-	std::chrono::steady_clock::time_point last_dump[2];
-	uint64_t last_dump_hash[2];
-	uint32_t dump_count[2];
-	std::string dump_error[2];
-
-	std::unordered_map<uint32_t, uint32_t> shadow_regs;
-	std::unordered_set<uint32_t> shadow_read_logged;
+	uint64_t next_vsync; // emulated clock ticks
 
 	uint32_t rlc_ucode_addr;
 	uint32_t rlc_ucode_data[0x400];

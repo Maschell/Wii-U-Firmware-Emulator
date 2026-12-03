@@ -91,7 +91,23 @@ public:
 	uint64_t dataReads;
 	uint64_t dataWrites;
 	#endif
+
+	#if HISTORY
+	// Last executed instructions (debugger "armhistory"): virtual pc
+	// (bit 0 set for Thumb) and cpsr, oldest entry at historyPos.
+	static const int HISTORY_SIZE = 1024;
+	uint32_t historyPC[HISTORY_SIZE];
+	uint32_t historyCPSR[HISTORY_SIZE];
+	uint32_t historyPos;
+	#endif
 	
+	#if BREAKPOINTS
+	// Debugger "armtrap": break before an instruction whose virtual
+	// address is in [trapStart, trapEnd), once.
+	bool trapEnabled;
+	uint32_t trapStart, trapEnd;
+	#endif
+
 private:
 	void stepThumb();
 	void stepARM();

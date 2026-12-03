@@ -8,8 +8,6 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
-#include <mutex>
-#include <set>
 
 
 /********** HELPER FUNCTIONS **********/
@@ -538,7 +536,7 @@ void PPCInstr_mftb(PPCInstruction *instr, PPCProcessor *cpu) {
 void PPCInstr_mfspr(PPCInstruction *instr, PPCProcessor *cpu) {
 	PPCCore::SPR spr = convertSpr(instr->spr());
 	if (spr == PPCCore::SCR) {
-		cpu->core.regs[instr->rD()] = PPCProcessor::readSCR();
+		cpu->core.regs[instr->rD()] = cpu->control->read();
 		return;
 	}
 	cpu->core.regs[instr->rD()] = cpu->core.sprs[spr];
@@ -552,20 +550,11 @@ void PPCInstr_mtspr(PPCInstruction *instr, PPCProcessor *cpu) {
 	// a translation of the old mapping.
 	if (PPCCore::IBAT0U <= spr && spr <= PPCCore::DBAT4U + 7) {
 		cpu->mmu.cache.invalidate();
-		// Logged once per core, register and value (the kernel rewrites
-		// some BATs on every context switch).
-		static std::mutex logged_lock;
-		static std::set<uint64_t> logged;
-		uint64_t key = ((uint64_t)cpu->core.sprs[PPCCore::PIR] << 48) | ((uint64_t)instr->spr() << 32) | cpu->core.regs[instr->rS()];
-		std::lock_guard<std::mutex> guard(logged_lock);
-		if (logged.insert(key).second) Logger::info(
-			"PPC core %i: mtspr %i = 0x%08X (BAT, logged once per value)",
-			cpu->core.sprs[PPCCore::PIR], instr->spr(), cpu->core.regs[instr->rS()]
-		);
+		cpu->logBATWrite(instr->spr(), cpu->core.regs[instr->rS()]);
 	}
 
 	if (spr == PPCCore::SCR) {
-		PPCProcessor::writeSCR(cpu->core.regs[instr->rS()]);
+		cpu->control->write(cpu->core.regs[instr->rS()]);
 	}
 
 	if (spr == PPCCore::DMAL) {

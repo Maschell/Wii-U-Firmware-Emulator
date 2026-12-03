@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #ifdef _WIN32
 #include <io.h>
@@ -44,6 +45,14 @@ void exec_free(void *ptr, size_t size);
 #endif
 
 int platform_mkdir(const char *path);
+
+// Directory for per-user data (APPDATA on Windows, XDG_DATA_HOME or
+// ~/.local/share elsewhere), without a trailing slash.
+std::string platform_data_dir();
+
+// Size of a file in bytes (64 bit, the dumps are larger than 4 GiB).
+// Returns false if the file does not exist.
+bool platform_file_size(const char *path, uint64_t *size);
 
 
 #ifdef _WIN32

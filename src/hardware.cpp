@@ -1,10 +1,23 @@
 
 #include "hardware.h"
 #include "emulator.h"
+#include "hardware/sdimage.h"
 
 #include "common/logger.h"
 #include "common/buffer.h"
 #include "common/fileutils.h"
+
+
+static SDIOCard *create_sd_card(const Options &options) {
+	if (options.sdImage.empty()) {
+		return new DummyCard();
+	}
+	
+	SDImageCard::Mode mode = SDImageCard::MODE_OVERLAY;
+	if (options.sdMode == Options::SD_READONLY) mode = SDImageCard::MODE_READONLY;
+	else if (options.sdMode == Options::SD_WRITE_THROUGH) mode = SDImageCard::MODE_WRITE_THROUGH;
+	return new SDImageCard(options.sdImage, mode);
+}
 
 
 Hardware::Hardware(Emulator *emulator) :
@@ -15,20 +28,22 @@ Hardware::Hardware(Emulator *emulator) :
 	aes(&emulator->physmem),
 	sha(&emulator->physmem),
 	nand(&emulator->physmem),
-	gpu(&emulator->physmem),
+	gpu(&emulator->physmem, &clock),
 	
 	ohci00(&emulator->physmem, 0),
 	ohci01(&emulator->physmem, 1),
 	ohci1(&emulator->physmem, 2),
 	ohci2(&emulator->physmem, 3),
 	
-	sdio0(&emulator->physmem, SDIOController::TYPE_SD),
-	sdio1(&emulator->physmem, SDIOController::TYPE_WIFI),
-	sdio2(&emulator->physmem, SDIOController::TYPE_MLC),
-	sdio3(&emulator->physmem, SDIOController::TYPE_UNK)
+	sdio0(&emulator->physmem, create_sd_card(emulator->options)),
+	sdio1(&emulator->physmem, new DummyCard()),
+	sdio2(&emulator->physmem, new MLCCard()),
+	sdio3(&emulator->physmem, new DummyCard())
 	{}
 
 void Hardware::reset() {
+	clock.reset();
+	
 	latte.reset();
 	pi.reset();
 	
@@ -147,6 +162,8 @@ void Hardware::write(uint32_t addr, uint16_t value) {
 }
 
 void Hardware::update() {
+	clock.tick();
+	
 	ai.update();
 	dsp.update();
 	gpu.update();

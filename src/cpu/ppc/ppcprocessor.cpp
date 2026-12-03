@@ -7,30 +7,14 @@
 #include "common/logger.h"
 
 
-std::atomic<uint32_t> PPCProcessor::scr;
-std::atomic<uint32_t> PPCProcessor::iciRequests[3];
-
-uint32_t PPCProcessor::readSCR() {
-	return scr;
-}
-
-void PPCProcessor::writeSCR(uint32_t value) {
-	uint32_t old = scr.exchange(value);
-	uint32_t raised = value & ~old & 0x1C0000;
-	for (int i = 0; i < 3; i++) {
-		if (raised & (0x100000 >> i)) {
-			iciRequests[i]++;
-		}
-	}
-}
-
-PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, int index) :
+PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, int index) :
 	Processor(emulator, index + 1, true),
 	mmu(&emulator->physmem, &core),
 	jit(&emulator->physmem, this)
 {
 	this->reservation = reservation;
-	
+	this->control = control;
+
 	wg = &emulator->hardware.pi.wg[index];
 	
 	printer.init("PPC");
@@ -54,9 +38,7 @@ void PPCProcessor::reset() {
 	
 	timer = 0;
 
-	scr = 0;
-	iciRequests[index - 1] = 0;
-	iciHandled = 0;
+	batsLogged.clear();
 }
 
 bool PPCProcessor::loadReserved(uint32_t addr, uint32_t *value) {
@@ -195,9 +177,16 @@ void PPCProcessor::checkInterrupts() {
 		core.triggerException(PPCCore::ExternalInterrupt);
 	}
 
-	uint32_t requests = iciRequests[index - 1];
-	if (requests != iciHandled) {
-		iciHandled = requests;
+	if (control->checkInterrupt(index - 1)) {
 		core.triggerException(PPCCore::ICI);
+	}
+}
+
+void PPCProcessor::logBATWrite(int spr, uint32_t value) {
+	// The kernel rewrites some BATs on every context switch, so every
+	// register/value pair is only logged once.
+	uint64_t key = ((uint64_t)spr << 32) | value;
+	if (batsLogged.insert(key).second) {
+		Logger::debug("PPC core %i: BAT write: spr %i = 0x%08X", index - 1, spr, value);
 	}
 }

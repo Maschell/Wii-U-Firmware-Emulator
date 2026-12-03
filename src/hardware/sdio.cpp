@@ -1,12 +1,12 @@
 
 #include "hardware/sdio.h"
-#include "hardware/sdimage.h"
 #include "common/logger.h"
 #include "common/memorymappedfile.h"
+#include "common/exceptions.h"
+#include "common/platform.h"
 #include "physicalmemory.h"
 #include "hardware.h"
 
-#include <cstdio>
 #include <cstring>
 
 SDIOCard::SDIOCard() : csd() {
@@ -40,26 +40,16 @@ SDIOCard::SDIOCard() : csd() {
 SDIOCard::~SDIOCard() {}
 
 MLCCard::MLCCard() {
-	FILE* f = fopen("files/mlc.bin", "rb");
-	if (!f) {
+	if (!platform_file_size("files/mlc.bin", &size)) {
 		runtime_error("Failed to open \"files/mlc.bin\"");
 	}
-	// 64-bit seek/tell: the dump is larger than 4 GiB (and long is 32 bits on Windows)
-#ifdef _WIN32
-	_fseeki64(f, 0, SEEK_END);
-	size = _ftelli64(f);
-#else
-	fseeko(f, 0, SEEK_END);
-	size = ftello(f);
-#endif
-	fclose(f);
 
 	is_32gb = size >= 0x1DB800000;
 
 	csd.csize_lo = is_32gb ? 0xFFFF : 0x3FFF;
 
 	// 32GB consoles use different eMMC chips with slightly different sizes,
-	// so map the dump as it is instead of assuming a fixed size.
+	// so the dump is mapped with its real size.
 	data = memory_mapped_file_open("files/mlc.bin", size);
 }
 
@@ -69,6 +59,9 @@ MLCCard::~MLCCard() {
 
 Buffer MLCCard::read(uint64_t offset, uint32_t length) {
 	if (offset >= size || length > size - offset) {
+		// [HACK] The eMMC would report OUT_OF_RANGE. The current dump is
+		// incomplete, so reads past its end return zeros until a complete
+		// dump is available.
 		Logger::warning("MLC read beyond end of dump: offset 0x%X, size 0x%X", offset, length);
 		Buffer buffer(length);
 		memset(buffer.get(), 0, length);
@@ -97,26 +90,21 @@ uint8_t SDIOCardInfo[] = {
 	0x22, 0x04, 0x00, 0xFF, 0xFF, 0x32, 0xFF, 0x00
 };
 
-SDIOController::SDIOController(PhysicalMemory *physmem, Type type) {
+// R1 card status error bits
+static const uint32_t R1_OUT_OF_RANGE = 1u << 31;
+static const uint32_t R1_BLOCK_LEN_ERROR = 1 << 29;
+static const uint32_t R1_WP_VIOLATION = 1 << 26;
+static const uint32_t R1_ILLEGAL_COMMAND = 1 << 22;
+
+
+SDIOController::SDIOController(PhysicalMemory *physmem, SDIOCard *card) {
 	this->physmem = physmem;
-	this->type = type;
-	
-	if (type == TYPE_MLC) card = new MLCCard();
-	else if (type == TYPE_SD && !SDOptions::image.empty()) {
-		card = new SDImageCard(SDOptions::image, SDOptions::mode);
-	}
-	else {
-		card = new DummyCard();
-	}
+	this->card = card;
 }
 
 SDIOController::~SDIOController() {
 	card->flush();
 	delete card;
-}
-
-bool SDIOController::is_sd_card() {
-	return type == TYPE_SD && card->isPresent();
 }
 
 void SDIOController::reset() {
@@ -134,10 +122,10 @@ void SDIOController::reset() {
 	int_enable = 0;
 	int_signal = 0;
 	capabilities = 0;
-	
+
 	state = STATE_IDLE;
 	app_cmd = false;
-	
+
 	bus_width = 0;
 	cd_disable = 0;
 
@@ -146,29 +134,21 @@ void SDIOController::reset() {
 }
 
 uint32_t SDIOController::read(uint32_t addr) {
-	if (is_sd_card()) {
-		switch (addr) {
-			// Present state: card inserted, stable, card detect pin,
-			// DAT/CMD lines high; bit 19 = write protect pin (1 = writable)
-			case SDIO_STATE: return 0x01F70000 | (card->isWriteProtected() ? 0 : 0x80000);
-			case SDIO_INT_ENABLE: return int_enable;
-			case SDIO_INT_SIGNAL: return int_signal;
-		}
-	}
-
 	switch (addr) {
 		case SDIO_COMMAND: return (command << 16) | transfer_mode;
 		case SDIO_RESPONSE0: return result0;
 		case SDIO_RESPONSE1: return result1;
 		case SDIO_RESPONSE2: return result2;
 		case SDIO_RESPONSE3: return result3;
-		case SDIO_STATE: return 0;
+		case SDIO_STATE: return present_state();
 		case SDIO_CONTROL: return control;
 		case SDIO_CLOCK_CONTROL: return clock_control | (timeout_control << 16);
 		case SDIO_INT_STATUS: return int_status;
+		case SDIO_INT_ENABLE: return int_enable;
+		case SDIO_INT_SIGNAL: return int_signal;
 		case SDIO_CAPABILITIES_HI: return capabilities >> 32;
 	}
-	
+
 	Logger::warning("Unknown sdio read: 0x%X", addr);
 	return 0;
 }
@@ -183,12 +163,12 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 	else if (addr == SDIO_COMMAND) {
 		transfer_mode = value & 0xFFFF;
 		command = value >> 16;
-		
+
 		result0 = 0;
 		result1 = 0;
 		result2 = 0;
 		result3 = 0;
-		
+
 		int index = (command >> 8) & 0x3F;
 		if (app_cmd) {
 			process_app_command(index);
@@ -197,7 +177,7 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 		else {
 			process_command(index);
 		}
-		
+
 		int_status |= 3;
 	}
 	else if (addr == SDIO_CONTROL) control = value;
@@ -207,7 +187,7 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 			clock_control |= 2;
 		}
 		timeout_control = (value >> 16) & 0xFF;
-		
+
 		int software_reset = (value >> 24) & 0xFF;
 		if (software_reset & 1) {
 			reset();
@@ -225,52 +205,48 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 	}
 }
 
-// R1 card status error bits
-static const uint32_t R1_OUT_OF_RANGE = 1u << 31;
-static const uint32_t R1_BLOCK_LEN_ERROR = 1 << 29;
-static const uint32_t R1_WP_VIOLATION = 1 << 26;
+// Present state register (SD host controller spec): card inserted, stable,
+// card detect pin, DAT/CMD lines high; bit 19 is the write protect pin
+// (1 = writable).
+uint32_t SDIOController::present_state() {
+	if (!card->is_present()) return 0;
+	return 0x01F70000 | (card->is_write_protected() ? 0 : 0x80000);
+}
 
-static const int SD_LOGGED_TRANSFERS = 20;
-static int sd_transfer_count = 0;
-
+// R1 card status: error bits of the last command, current state,
+// READY_FOR_DATA
 uint32_t SDIOController::card_status() {
-	uint32_t status = card_errors | (state << 9) | 0x100; // READY_FOR_DATA
+	uint32_t status = card_errors | (state << 9) | 0x100;
 	card_errors = 0;
 	return status;
 }
 
+// Number of blocks of a multiple block transfer: the count set by CMD23,
+// otherwise the block count register.
 uint32_t SDIOController::transfer_blocks() {
 	if (predefined_count) {
 		uint32_t count = predefined_count;
 		predefined_count = 0;
 		return count;
 	}
-	if (transfer_mode & 2) return block_count; // block count enable
-	return 1;
-}
-
-static void log_sd_transfer(const char *type, uint32_t argument, uint32_t count, uint32_t dma_addr, uint16_t block_size) {
-	if (sd_transfer_count < SD_LOGGED_TRANSFERS) {
-		Logger::warning(
-			"SD %s: block 0x%X, count %i, dma 0x%08X, block size %i, sdma boundary %i",
-			std::string(type), argument, count, dma_addr, block_size & 0xFFF, (block_size >> 12) & 7
-		);
-		if (++sd_transfer_count == SD_LOGGED_TRANSFERS) {
-			Logger::warning("SD: further transfers are not logged");
-		}
+	if (!(transfer_mode & 2)) {
+		// Without block count enable the transfer only ends with CMD12,
+		// which can not be modeled with one SDMA copy.
+		Logger::warning("SDIO: multiple block transfer without block count enable, using the block count register");
 	}
+	return block_count;
 }
 
 void SDIOController::read_blocks(uint32_t count) {
-	log_sd_transfer("read", argument, count, dma_addr, block_size);
-	uint64_t offset = (uint64_t)argument << 9; // SDHC: block addressing
-	uint32_t length = count * 512;
-	if ((block_size & 0xFFF) != 512) {
-		Logger::warning("SD read with unsupported block size %i", block_size & 0xFFF);
+	Logger::trace("SDIO read: block 0x%X, count %i, dma 0x%08X", argument, count, dma_addr);
+	uint64_t offset = (uint64_t)argument << 9;
+	uint32_t length = count * block_size;
+	if (block_size != 512) {
+		Logger::warning("SDIO read with unsupported block size %i", block_size);
 		card_errors |= R1_BLOCK_LEN_ERROR;
 	}
-	else if (!card->isInRange(offset, length)) {
-		Logger::warning("SD read out of range: block 0x%X, count %i", argument, count);
+	else if (!card->is_in_range(offset, length)) {
+		Logger::warning("SDIO read out of range: block 0x%X, count %i", argument, count);
 		card_errors |= R1_OUT_OF_RANGE;
 	}
 	else {
@@ -280,18 +256,18 @@ void SDIOController::read_blocks(uint32_t count) {
 }
 
 void SDIOController::write_blocks(uint32_t count) {
-	log_sd_transfer("write", argument, count, dma_addr, block_size);
+	Logger::trace("SDIO write: block 0x%X, count %i, dma 0x%08X", argument, count, dma_addr);
 	uint64_t offset = (uint64_t)argument << 9;
-	uint32_t length = count * 512;
-	if ((block_size & 0xFFF) != 512) {
-		Logger::warning("SD write with unsupported block size %i", block_size & 0xFFF);
+	uint32_t length = count * block_size;
+	if (block_size != 512) {
+		Logger::warning("SDIO write with unsupported block size %i", block_size);
 		card_errors |= R1_BLOCK_LEN_ERROR;
 	}
-	else if (card->isWriteProtected()) {
+	else if (card->is_write_protected()) {
 		card_errors |= R1_WP_VIOLATION;
 	}
-	else if (!card->isInRange(offset, length)) {
-		Logger::warning("SD write out of range: block 0x%X, count %i", argument, count);
+	else if (!card->is_in_range(offset, length)) {
+		Logger::warning("SDIO write out of range: block 0x%X, count %i", argument, count);
 		card_errors |= R1_OUT_OF_RANGE;
 	}
 	else {
@@ -310,39 +286,42 @@ void SDIOController::send_data(const uint8_t *data, uint32_t size) {
 	physmem->write(dma_addr, data, size);
 }
 
-void SDIOController::process_app_command(int command) {
-	if (is_sd_card()) {
-		bool data = this->command & 0x20;
-		if (command == SEND_SCR) {
-			// SD spec 2.0, SDHC security, 1 and 4 bit bus
-			uint8_t scr[8] = {0x02, 0x35, 0, 0, 0, 0, 0, 0};
-			if (data) send_data(scr, sizeof(scr));
-			result0 = card_status() | 0x20;
-			return;
-		}
-		if (command == SD_STATUS) {
-			uint8_t status[64] = {};
-			status[0] = bus_width == 2 ? 0x80 : 0; // DAT_BUS_WIDTH
-			if (data) send_data(status, sizeof(status));
-			result0 = card_status() | 0x20;
-			return;
-		}
-		if (command == SET_CLR_CARD_DETECT) {
-			result0 = card_status() | 0x20;
-			return;
-		}
-	}
+bool SDIOController::has_data() {
+	return command & 0x20;
+}
 
+void SDIOController::process_app_command(int command) {
 	if (command == SET_BUS_WIDTH) {
 		bus_width = argument & 3;
-		result0 = (state << 9) | 0x120;
+		result0 = card_status() | 0x20;
 	}
-	else if (command == SD_STATUS) result0 = (state << 9) | 0x120;
+	else if (command == SD_STATUS) {
+		if (has_data()) {
+			uint8_t status[64] = {};
+			status[0] = bus_width == 2 ? 0x80 : 0; // DAT_BUS_WIDTH
+			send_data(status, sizeof(status));
+		}
+		result0 = card_status() | 0x20;
+	}
 	else if (command == SD_SEND_OP_COND) {
 		result0 = 0x300000;
 		if (argument & result0) {
 			result0 |= 0xC0000000;
 		}
+	}
+	else if (command == SET_CLR_CARD_DETECT) {
+		result0 = card_status() | 0x20;
+	}
+	else if (command == SEND_SCR) {
+		uint8_t scr[8];
+		if (!card->get_scr(scr)) {
+			Logger::warning("SDIO: SEND_SCR to a card without SCR");
+			card_errors |= R1_ILLEGAL_COMMAND;
+		}
+		else if (has_data()) {
+			send_data(scr, sizeof(scr));
+		}
+		result0 = card_status() | 0x20;
 	}
 	else {
 		Logger::warning("Unknown sdio app command: %i", command);
@@ -350,61 +329,6 @@ void SDIOController::process_app_command(int command) {
 }
 
 void SDIOController::process_command(int command) {
-	if (is_sd_card()) {
-		bool data = this->command & 0x20;
-		switch (command) {
-			case READ_SINGLE_BLOCK:
-				read_blocks(1);
-				return;
-			case READ_MULTIPLE_BLOCK:
-				read_blocks(transfer_blocks());
-				return;
-			case WRITE_BLOCK:
-				write_blocks(1);
-				return;
-			case WRITE_MULTIPLE_BLOCK:
-				write_blocks(transfer_blocks());
-				return;
-			case SET_BLOCK_COUNT:
-				predefined_count = argument & 0xFFFF;
-				result0 = card_status();
-				return;
-			case STOP_TRANSMISSION:
-				card->flush();
-				result0 = card_status();
-				return;
-			case SEND_STATUS:
-				state = STATE_TRAN;
-				result0 = card_status();
-				return;
-			case SWITCH_FUNC:
-				if (data) {
-					// Switch function status: group 1 supports default and
-					// high speed, all other groups only the default function
-					uint8_t status[64] = {
-						0x00, 0x64, 0x80, 0x01, 0x80, 0x01, 0x80, 0x01,
-						0x80, 0x01, 0x80, 0x01, 0x80, 0x03
-					};
-					uint32_t selection = 0;
-					for (int group = 0; group < 6; group++) {
-						int function = (argument >> (group * 4)) & 0xF;
-						if (function == 0xF) function = 0;
-						else if (function != 0 && !(group == 0 && function == 1)) {
-							function = 0xF;
-						}
-						selection |= function << (group * 4);
-					}
-					status[14] = selection >> 16;
-					status[15] = selection >> 8;
-					status[16] = selection;
-					status[17] = 1; // data structure version
-					send_data(status, sizeof(status));
-				}
-				result0 = card_status();
-				return;
-		}
-	}
-
 	if (command == GO_IDLE_STATE) {
 		state = STATE_IDLE;
 	}
@@ -413,10 +337,34 @@ void SDIOController::process_command(int command) {
 	else if (command == IO_SEND_OP_COND) {
 		int_status |= 0x8000;
 	}
-	else if (command == SWITCH_FUNC) {}
+	else if (command == SWITCH_FUNC) {
+		if (has_data()) {
+			// Switch function status: group 1 supports default and high
+			// speed, all other groups only the default function
+			uint8_t status[64] = {
+				0x00, 0x64, 0x80, 0x01, 0x80, 0x01, 0x80, 0x01,
+				0x80, 0x01, 0x80, 0x01, 0x80, 0x03
+			};
+			uint32_t selection = 0;
+			for (int group = 0; group < 6; group++) {
+				int function = (argument >> (group * 4)) & 0xF;
+				if (function == 0xF) function = 0;
+				else if (function != 0 && !(group == 0 && function == 1)) {
+					function = 0xF;
+				}
+				selection |= function << (group * 4);
+			}
+			status[14] = selection >> 16;
+			status[15] = selection >> 8;
+			status[16] = selection;
+			status[17] = 1; // data structure version
+			send_data(status, sizeof(status));
+			result0 = card_status();
+		}
+	}
 	else if (command == SELECT_CARD) {
 		state = STATE_STBY;
-		result0 = (state << 9) | 0x100;
+		result0 = card_status();
 	}
 	else if (command == SEND_IF_COND) result0 = argument & 0xFFF;
 	else if (command == SEND_CSD) {
@@ -425,17 +373,25 @@ void SDIOController::process_command(int command) {
 		result1 = (card->csd.data[2] >> 8) | (card->csd.data[1] << 24);
 		result0 = (card->csd.data[3] >> 8) | (card->csd.data[2] << 24);
 	}
+	else if (command == STOP_TRANSMISSION) {
+		card->flush();
+		result0 = card_status();
+	}
 	else if (command == SEND_STATUS) {
 		state = STATE_TRAN;
-		result0 = (state << 9) | 0x100;
+		result0 = card_status();
 	}
 	else if (command == SET_BLOCKLEN) {
-		result0 = (state << 9) | 0x100;
+		result0 = card_status();
 	}
-	else if (command == READ_MULTIPLE_BLOCK) {
-		Buffer data = card->read((uint64_t)argument << 9, block_count * block_size);
-		physmem->write(dma_addr, data);
+	else if (command == READ_SINGLE_BLOCK) read_blocks(1);
+	else if (command == READ_MULTIPLE_BLOCK) read_blocks(transfer_blocks());
+	else if (command == SET_BLOCK_COUNT) {
+		predefined_count = argument & 0xFFFF;
+		result0 = card_status();
 	}
+	else if (command == WRITE_BLOCK) write_blocks(1);
+	else if (command == WRITE_MULTIPLE_BLOCK) write_blocks(transfer_blocks());
 	else if (command == IO_RW_DIRECT) {
 		int function = (argument >> 28) & 7;
 		int address = (argument >> 9) & 0x1FFFF;

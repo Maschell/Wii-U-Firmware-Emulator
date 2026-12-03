@@ -6,6 +6,7 @@
 #include "physicalmemory.h"
 #include "config.h"
 
+#include "common/exceptions.h"
 #include "common/platform.h"
 
 #include <cstring>
@@ -127,7 +128,7 @@ private:
 		
 		char *jit = (char *)exec_alloc(size);
 		if (!jit) {
-			abort(); // out of memory for generated code
+			runtime_error("Failed to allocate memory for generated code");
 		}
 		memcpy(jit, buffer, size);
 		return jit;

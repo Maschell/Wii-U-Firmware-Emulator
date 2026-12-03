@@ -12,19 +12,6 @@
 #include <vector>
 
 
-// Command line options of the debugger. consume() removes them from argv,
-// so the remaining options can be parsed by main().
-//   --script <file>     run the debugger commands in <file> first
-//   --debug-port <port> accept debugger commands over TCP (127.0.0.1 only)
-class DebugOptions {
-public:
-	static int consume(int argc, const char *argv[]);
-
-	static std::string script;
-	static int port;
-};
-
-
 // Writes to two streams, used to capture the output of a command.
 class TeeOutput : public OutputTextStream {
 public:
