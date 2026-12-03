@@ -7,13 +7,17 @@
 #include "common/logger.h"
 
 
-PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, int index) :
+PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, PPCSnoop *snoop, int index) :
 	Processor(emulator, index + 1, true),
 	mmu(&emulator->physmem, &core),
-	jit(&emulator->physmem, this)
+	// checkCode: the instruction cache is not snooped,
+	// so code written as data without icbi runs once the old lines are gone.
+	// Aroma patches kernel code that way (KernelCopyData with the MMU off).
+	jit(&emulator->physmem, this, true)
 {
 	this->reservation = reservation;
 	this->control = control;
+	this->snoop = snoop;
 
 	wg = &emulator->hardware.pi.wg[index];
 	
@@ -113,7 +117,33 @@ void PPCProcessor::copy(uint32_t dst, uint32_t src, uint32_t length) {
 	physmem->write(dst, data);
 }
 
+void PPCProcessor::invalidateCode(uint32_t addr) {
+	jit.invalidateBlock(addr);
+	snoop->icbi(index - 1, addr);
+}
+
+void PPCProcessor::invalidateTranslations() {
+	mmu.cache.invalidate();
+	snoop->tlbie(index - 1);
+}
+
+void PPCProcessor::applySnoop() {
+	std::set<uint32_t> pages;
+	bool tlb;
+	snoop->take(index - 1, &pages, &tlb);
+	for (uint32_t page : pages) {
+		jit.invalidateBlock(page);
+	}
+	if (tlb) {
+		mmu.cache.invalidate();
+	}
+}
+
 void PPCProcessor::step() {
+	if (snoop->pending(index - 1)) {
+		applySnoop();
+	}
+
 	uint32_t addr = core.pc;
 	
 	bool supervisor = !(core.msr & 0x4000);

@@ -30,9 +30,9 @@ Emulator::Emulator(const Options &options) :
 	debugger(this),
 	arm(this),
 	ppc {
-		{this, &reservation, &ppcControl, 0},
-		{this, &reservation, &ppcControl, 1},
-		{this, &reservation, &ppcControl, 2}
+		{this, &reservation, &ppcControl, &ppcSnoop, 0},
+		{this, &reservation, &ppcControl, &ppcSnoop, 1},
+		{this, &reservation, &ppcControl, &ppcSnoop, 2}
 	},
 	dsp(this)
 {
@@ -49,6 +49,7 @@ void Emulator::reset() {
 	
 	reservation.reset();
 	ppcControl.reset();
+	ppcSnoop.reset();
 	for (int i = 0; i < 3; i++) {
 		ppc[i].disable();
 		ppc[i].reset();

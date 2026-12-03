@@ -5,6 +5,7 @@
 #include "cpu/ppc/ppcmetrics.h"
 #include "cpu/ppc/ppcreservation.h"
 #include "cpu/ppc/ppcsystemcontrol.h"
+#include "cpu/ppc/ppcsnoop.h"
 #include "cpu/ppc/ppccodegenerator.h"
 #include "cpu/ppc/ppcmmu.h"
 #include "cpu/processor.h"
@@ -22,7 +23,7 @@ class Emulator;
 
 class PPCProcessor : public Processor {
 public:
-	PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, int index);
+	PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, PPCSnoop *snoop, int index);
 	
 	template <class T>
 	bool read(uint32_t addr, T *value) {
@@ -87,6 +88,11 @@ public:
 	
 	void copy(uint32_t dst, uint32_t src, uint32_t size);
 	
+	// icbi / tlbie: drop the JIT code of a physical page or the cached
+	// translations on this core and, through the snoop, on the other cores
+	void invalidateCode(uint32_t addr);
+	void invalidateTranslations();
+	
 	void step();
 	void reset();
 	
@@ -94,6 +100,7 @@ public:
 	PPCMMU mmu;
 	PPCReservation *reservation;
 	PPCSystemControl *control;
+	PPCSnoop *snoop;
 	
 	JIT<PPCCodeGenerator, uint32_t> jit;
 	
@@ -109,6 +116,7 @@ private:
 	void updateTimer();
 	void checkDebugPoints();
 	void checkInterrupts();
+	void applySnoop();
 
 	std::set<uint64_t> batsLogged;
 

@@ -74,7 +74,7 @@ void PPCInstr_mtsr(PPCInstruction *instr, PPCProcessor *cpu) {
 }
 
 void PPCInstr_tlbie(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->mmu.cache.invalidate();
+	cpu->invalidateTranslations();
 }
 
 void PPCInstr_rfi(PPCInstruction *instr, PPCProcessor *cpu) {
@@ -98,14 +98,22 @@ void PPCInstr_icbi(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = instr->rA() ? cpu->core.regs[instr->rA()] : 0;
 	addr += cpu->core.regs[instr->rB()];
 	
-	bool supervisor = !(cpu->core.msr & 0x4000);
-	if (cpu->mmu.translate(&addr, MemoryAccess::DataRead, supervisor)) {
-		cpu->jit.invalidateBlock(addr);
-	}
-	else {
-		cpu->core.sprs[PPCCore::DAR] = addr;
-		cpu->core.sprs[PPCCore::DSISR] = 0x40000000;
-		cpu->core.triggerException(PPCCore::DSI);
+	// The Espresso does not translate the address of icbi, so it never
+	// raises an exception: user code
+	// may invalidate kernel code that it patched through a syscall. The
+	// cache drops all ways of the set picked by the address, whatever page
+	// the lines came from. The JIT keeps whole physical pages instead, so it
+	// drops every page the address is mapped to for instruction fetches and
+	// data accesses, in user and supervisor mode. Kernel code, for example,
+	// is only mapped by an IBAT.
+	MemoryAccess types[] = {MemoryAccess::Instruction, MemoryAccess::DataRead};
+	for (MemoryAccess type : types) {
+		for (int supervisor = 0; supervisor < 2; supervisor++) {
+			uint32_t phys = addr;
+			if (cpu->mmu.translate(&phys, type, supervisor)) {
+				cpu->invalidateCode(phys);
+			}
+		}
 	}
 }
 

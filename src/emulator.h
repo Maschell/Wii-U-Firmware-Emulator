@@ -3,6 +3,7 @@
 
 #include "cpu/ppc/ppcreservation.h"
 #include "cpu/ppc/ppcsystemcontrol.h"
+#include "cpu/ppc/ppcsnoop.h"
 #include "cpu/ppc/ppcprocessor.h"
 #include "cpu/arm/armprocessor.h"
 #include "cpu/dsp.h"
@@ -30,6 +31,7 @@ public:
 	
 	PPCReservation reservation;
 	PPCSystemControl ppcControl;
+	PPCSnoop ppcSnoop;
 	PPCProcessor ppc[3];
 	ARMProcessor arm;
 	DSPInterpreter dsp;
