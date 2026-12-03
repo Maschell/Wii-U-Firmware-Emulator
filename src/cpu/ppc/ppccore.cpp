@@ -78,7 +78,9 @@ void PPCCore::triggerException(ExceptionType type) {
 		sprs[SRR1] = (msr & 0xFF73) | 2;
 		msr &= ~0x4EF70;
 		
-		if (type == DSI) {
+		// SRR0 points to the instruction that caused the exception (the pc
+		// was already advanced when it executed).
+		if (type == DSI || type == FloatingPointUnavailable) {
 			sprs[SRR0] -= 4;
 		}
 		

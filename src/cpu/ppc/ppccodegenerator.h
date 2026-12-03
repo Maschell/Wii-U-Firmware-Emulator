@@ -47,13 +47,8 @@ private:
 	void generateLwbrx(PPCInstruction instr);
 	void generateStwbrx(PPCInstruction instr);
 	
-	void generateLfsx(PPCInstruction instr);
-	void generateLfdx(PPCInstruction instr);
 	
-	void generateStfsx(PPCInstruction instr);
-	void generateStfdx(PPCInstruction instr);
 	
-	void generateStfiwx(PPCInstruction instr);
 	
 	template <class T> void generateLoad(PPCInstruction instr);
 	template <class T> void generateLoadu(PPCInstruction instr);

@@ -1,6 +1,8 @@
 
 #pragma once
 
+#include <cstring>
+
 #include "common/bits.h"
 #include "config.h"
 
@@ -11,20 +13,22 @@
 
 class PPCCore {
 public:
-	union FPR {
-		struct {
-			float ps1;
-			float ps0;
-		};
-		struct {
-			int32_t iw1;
-			int32_t iw0;
-		};
-		struct {
-			uint32_t uw1;
-			uint32_t uw0;
-		};
-		double dbl;
+	// ps0 is the double precision value of the register, ps1 the second
+	// value for paired singles (both kept as double, like Gekko/Espresso).
+	struct FPR {
+		double ps0;
+		double ps1;
+
+		uint64_t bits0() const {
+			uint64_t bits;
+			memcpy(&bits, &ps0, 8);
+			return bits;
+		}
+		void setBits0(uint64_t bits) {
+			memcpy(&ps0, &bits, 8);
+		}
+		uint32_t hi() const { return bits0() >> 32; }
+		uint32_t lo() const { return (uint32_t)bits0(); }
 	};
 	
 	enum SPR {
@@ -88,6 +92,7 @@ public:
 		DSI = 3,
 		ISI,
 		ExternalInterrupt,
+		FloatingPointUnavailable = 8,
 		Decrementer = 9,
 		SystemCall = 12,
 		ICI = 23

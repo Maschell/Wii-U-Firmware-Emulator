@@ -67,7 +67,9 @@ struct PPCInstruction {
 		}
 		return val;
 	}
-	inline bool ps_i() { return (value >> 12) & 7; }
+	inline int ps_i() { return (value >> 12) & 7; }
+	inline int psx_w() { return (value >> 10) & 1; }
+	inline int psx_i() { return (value >> 7) & 7; }
 	
 	void execute(PPCProcessor *cpu);
 };

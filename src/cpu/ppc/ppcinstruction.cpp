@@ -3,8 +3,13 @@
 #include "ppcprocessor.h"
 
 #include "common/exceptions.h"
+#include "common/logger.h"
 
+#include <climits>
 #include <cmath>
+#include <cstring>
+#include <mutex>
+#include <set>
 
 
 /********** HELPER FUNCTIONS **********/
@@ -67,6 +72,7 @@ void PPCInstr_mfsr(PPCInstruction *instr, PPCProcessor *cpu) {
 
 void PPCInstr_mtsr(PPCInstruction *instr, PPCProcessor *cpu) {
 	cpu->core.sr[instr->sr()] = cpu->core.regs[instr->rS()];
+	cpu->mmu.cache.invalidate();
 }
 
 void PPCInstr_tlbie(PPCInstruction *instr, PPCProcessor *cpu) {
@@ -250,6 +256,18 @@ void PPCInstr_orc(PPCInstruction *instr, PPCProcessor *cpu) {
 	cpu->core.regs[instr->rA()] = result;
 }
 
+void PPCInstr_eqv(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t result = ~(cpu->core.regs[instr->rS()] ^ cpu->core.regs[instr->rB()]);
+	if (instr->rc()) updateConditions(&cpu->core, result);
+	cpu->core.regs[instr->rA()] = result;
+}
+
+void PPCInstr_nand(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t result = ~(cpu->core.regs[instr->rS()] & cpu->core.regs[instr->rB()]);
+	if (instr->rc()) updateConditions(&cpu->core, result);
+	cpu->core.regs[instr->rA()] = result;
+}
+
 void PPCInstr_and(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t result = cpu->core.regs[instr->rS()] & cpu->core.regs[instr->rB()];
 	if (instr->rc()) updateConditions(&cpu->core, result);
@@ -368,6 +386,13 @@ void PPCInstr_subfe(PPCInstruction *instr, PPCProcessor *cpu) {
 	cpu->core.regs[instr->rD()] = (uint32_t)result;
 }
 
+void PPCInstr_subfme(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint64_t result = (uint64_t)(uint32_t)~cpu->core.regs[instr->rA()] + cpu->core.getCarry() + 0xFFFFFFFF;
+	cpu->core.setCarry(result >> 32);
+	if (instr->rc()) updateConditions(&cpu->core, (uint32_t)result);
+	cpu->core.regs[instr->rD()] = (uint32_t)result;
+}
+
 void PPCInstr_subfze(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint64_t result = (uint64_t)(uint32_t)~cpu->core.regs[instr->rA()] + cpu->core.getCarry();
 	cpu->core.setCarry(result >> 32);
@@ -408,50 +433,50 @@ void PPCInstr_cmp(PPCInstruction *instr, PPCProcessor *cpu) {
 }
 
 void PPCInstr_crnor(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		!cpu->core.cr.get(1 << instr->crbA()) && !cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		!cpu->core.cr.get(0x80000000u >> instr->crbA()) && !cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
 void PPCInstr_crandc(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		cpu->core.cr.get(1 << instr->crbA()) && !cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		cpu->core.cr.get(0x80000000u >> instr->crbA()) && !cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
 void PPCInstr_crxor(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		cpu->core.cr.get(1 << instr->crbA()) != cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		cpu->core.cr.get(0x80000000u >> instr->crbA()) != cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
 void PPCInstr_crnand(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		!cpu->core.cr.get(1 << instr->crbA()) || !cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		!cpu->core.cr.get(0x80000000u >> instr->crbA()) || !cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
 void PPCInstr_crand(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		cpu->core.cr.get(1 << instr->crbA()) && cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		cpu->core.cr.get(0x80000000u >> instr->crbA()) && cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
 void PPCInstr_creqv(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		cpu->core.cr.get(1 << instr->crbA()) == cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		cpu->core.cr.get(0x80000000u >> instr->crbA()) == cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
 void PPCInstr_crorc(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		cpu->core.cr.get(1 << instr->crbA()) || !cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		cpu->core.cr.get(0x80000000u >> instr->crbA()) || !cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
 void PPCInstr_cror(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.cr.set(1 << instr->crbD(),
-		cpu->core.cr.get(1 << instr->crbA()) || cpu->core.cr.get(1 << instr->crbB())
+	cpu->core.cr.set(0x80000000u >> instr->crbD(),
+		cpu->core.cr.get(0x80000000u >> instr->crbA()) || cpu->core.cr.get(0x80000000u >> instr->crbB())
 	);
 }
 
@@ -523,6 +548,22 @@ void PPCInstr_mtspr(PPCInstruction *instr, PPCProcessor *cpu) {
 	PPCCore::SPR spr = convertSpr(instr->spr());
 	cpu->core.sprs[spr] = cpu->core.regs[instr->rS()];
 
+	// BAT registers (IBAT0-7, DBAT0-7): the translation cache may still hold
+	// a translation of the old mapping.
+	if (PPCCore::IBAT0U <= spr && spr <= PPCCore::DBAT4U + 7) {
+		cpu->mmu.cache.invalidate();
+		// Logged once per core, register and value (the kernel rewrites
+		// some BATs on every context switch).
+		static std::mutex logged_lock;
+		static std::set<uint64_t> logged;
+		uint64_t key = ((uint64_t)cpu->core.sprs[PPCCore::PIR] << 48) | ((uint64_t)instr->spr() << 32) | cpu->core.regs[instr->rS()];
+		std::lock_guard<std::mutex> guard(logged_lock);
+		if (logged.insert(key).second) Logger::info(
+			"PPC core %i: mtspr %i = 0x%08X (BAT, logged once per value)",
+			cpu->core.sprs[PPCCore::PIR], instr->spr(), cpu->core.regs[instr->rS()]
+		);
+	}
+
 	if (spr == PPCCore::SCR) {
 		PPCProcessor::writeSCR(cpu->core.regs[instr->rS()]);
 	}
@@ -593,6 +634,20 @@ void PPCInstr_storeu(PPCInstruction *instr, PPCProcessor *cpu) {
 	if (cpu->write<T>(addr, cpu->core.regs[instr->rS()])) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
+}
+
+void PPCInstr_lhbrx(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	uint16_t value;
+	if (cpu->read<uint16_t>(addr, &value)) {
+		cpu->core.regs[instr->rD()] = (uint16_t)((value >> 8) | (value << 8));
+	}
+}
+
+void PPCInstr_sthbrx(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	uint16_t value = cpu->core.regs[instr->rS()];
+	cpu->write<uint16_t>(addr, (uint16_t)((value >> 8) | (value << 8)));
 }
 
 template <class T>
@@ -686,230 +741,312 @@ void PPCInstr_stwcx(PPCInstruction *instr, PPCProcessor *cpu) {
 
 /********** FLOATING POINT INSTRUCTIONS **********/
 
+// Register model (Espresso/Gekko): every FPR holds two values, ps0 and ps1.
+// ps0 is the double precision value used by all normal floating point
+// instructions, ps1 is only used by the paired single instructions. Single
+// precision results and lfs fill ps0 and ps1 (HID2[PSE], as Cafe OS runs).
+
+static uint32_t floatToBits(float value) {
+	uint32_t bits;
+	memcpy(&bits, &value, 4);
+	return bits;
+}
+
+static float bitsToFloat(uint32_t bits) {
+	float value;
+	memcpy(&value, &bits, 4);
+	return value;
+}
+
+static double bitsToDouble(uint64_t bits) {
+	double value;
+	memcpy(&value, &bits, 8);
+	return value;
+}
+
+static double roundSingle(double value) {
+	return (double)(float)value;
+}
+
+static void setPS(PPCProcessor *cpu, int reg, double ps0, double ps1) {
+	cpu->core.fprs[reg].ps0 = ps0;
+	cpu->core.fprs[reg].ps1 = ps1;
+}
+
+// Updates FPSCR[FPRF] from a result (class and sign bits, FPSCR bits 15-19).
+static void updateFPRF(PPCProcessor *cpu, double value) {
+	uint32_t fprf;
+	switch (std::fpclassify(value)) {
+		case FP_NAN: fprf = 0x11; break;
+		case FP_INFINITE: fprf = std::signbit(value) ? 0x09 : 0x05; break;
+		case FP_ZERO: fprf = std::signbit(value) ? 0x12 : 0x02; break;
+		case FP_SUBNORMAL: fprf = std::signbit(value) ? 0x18 : 0x14; break;
+		default: fprf = std::signbit(value) ? 0x08 : 0x04; break;
+	}
+	cpu->core.fpscr = (cpu->core.fpscr & ~0x1F000) | (fprf << 12);
+}
+
+static void updateCR1(PPCInstruction *instr, PPCProcessor *cpu) {
+	if (instr->rc()) {
+		cpu->core.cr = (cpu->core.cr & ~0x0F000000) | ((cpu->core.fpscr >> 4) & 0x0F000000);
+	}
+}
+
+static void setDouble(PPCInstruction *instr, PPCProcessor *cpu, double result) {
+	cpu->core.fprs[instr->rD()].ps0 = result;
+	updateFPRF(cpu, result);
+	updateCR1(instr, cpu);
+}
+
+static void setSingle(PPCInstruction *instr, PPCProcessor *cpu, double result) {
+	result = roundSingle(result);
+	setPS(cpu, instr->rD(), result, result);
+	updateFPRF(cpu, result);
+	updateCR1(instr, cpu);
+}
+
+#define FA cpu->core.fprs[instr->rA()].ps0
+#define FB cpu->core.fprs[instr->rB()].ps0
+#define FC cpu->core.fprs[instr->rC()].ps0
+
+static bool loadSingle(PPCProcessor *cpu, uint32_t addr, int reg) {
+	uint32_t bits;
+	if (!cpu->read<uint32_t>(addr, &bits)) return false;
+	double value = bitsToFloat(bits);
+	setPS(cpu, reg, value, value);
+	return true;
+}
+
+static bool loadDouble(PPCProcessor *cpu, uint32_t addr, int reg) {
+	uint64_t bits;
+	if (!cpu->read<uint64_t>(addr, &bits)) return false;
+	cpu->core.fprs[reg].ps0 = bitsToDouble(bits);
+	return true;
+}
+
+static bool storeSingle(PPCProcessor *cpu, uint32_t addr, int reg) {
+	return cpu->write<uint32_t>(addr, floatToBits((float)cpu->core.fprs[reg].ps0));
+}
+
+static bool storeDouble(PPCProcessor *cpu, uint32_t addr, int reg) {
+	return cpu->write<uint64_t>(addr, cpu->core.fprs[reg].bits0());
+}
+
 void PPCInstr_lfs(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + instr->d();
-	cpu->read<float>(addr, &cpu->core.fprs[instr->rD()].ps0);
+	loadSingle(cpu, addr, instr->rD());
 }
 
 void PPCInstr_lfd(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + instr->d();
-	cpu->read<double>(addr, &cpu->core.fprs[instr->rD()].dbl);
+	loadDouble(cpu, addr, instr->rD());
 }
 
 void PPCInstr_lfsu(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + instr->d();
-	if (cpu->read<float>(addr, &cpu->core.fprs[instr->rD()].ps0)) {
+	if (loadSingle(cpu, addr, instr->rD())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
 void PPCInstr_lfdu(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + instr->d();
-	if (cpu->read<double>(addr, &cpu->core.fprs[instr->rD()].dbl)) {
+	if (loadDouble(cpu, addr, instr->rD())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
 void PPCInstr_lfsx(PPCInstruction *instr, PPCProcessor *cpu) {
-	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	cpu->read<float>(addr, &cpu->core.fprs[instr->rD()].ps0);
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	loadSingle(cpu, addr, instr->rD());
 }
 
 void PPCInstr_lfdx(PPCInstruction *instr, PPCProcessor *cpu) {
-	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	cpu->read<double>(addr, &cpu->core.fprs[instr->rD()].dbl);
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	loadDouble(cpu, addr, instr->rD());
 }
 
 void PPCInstr_lfsux(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	if (cpu->read<float>(addr, &cpu->core.fprs[instr->rD()].ps0)) {
+	if (loadSingle(cpu, addr, instr->rD())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
 void PPCInstr_lfdux(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	if (cpu->read<double>(addr, &cpu->core.fprs[instr->rD()].dbl)) {
+	if (loadDouble(cpu, addr, instr->rD())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
 void PPCInstr_stfs(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + instr->d();
-	cpu->write<float>(addr, cpu->core.fprs[instr->rS()].ps0);
+	storeSingle(cpu, addr, instr->rS());
 }
 
 void PPCInstr_stfd(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + instr->d();
-	cpu->write<double>(addr, cpu->core.fprs[instr->rS()].dbl);
+	storeDouble(cpu, addr, instr->rS());
 }
 
 void PPCInstr_stfsu(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + instr->d();
-	if (cpu->write<float>(addr, cpu->core.fprs[instr->rS()].ps0)) {
+	if (storeSingle(cpu, addr, instr->rS())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
 void PPCInstr_stfdu(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + instr->d();
-	if (cpu->write<double>(addr, cpu->core.fprs[instr->rS()].dbl)) {
+	if (storeDouble(cpu, addr, instr->rS())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
 void PPCInstr_stfsx(PPCInstruction *instr, PPCProcessor *cpu) {
-	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	cpu->write<float>(addr, cpu->core.fprs[instr->rS()].ps0);
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	storeSingle(cpu, addr, instr->rS());
 }
 
 void PPCInstr_stfdx(PPCInstruction *instr, PPCProcessor *cpu) {
-	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	cpu->write<double>(addr, cpu->core.fprs[instr->rS()].dbl);
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	storeDouble(cpu, addr, instr->rS());
 }
 
 void PPCInstr_stfsux(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	if (cpu->write<float>(addr, cpu->core.fprs[instr->rS()].ps0)) {
+	if (storeSingle(cpu, addr, instr->rS())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
 void PPCInstr_stfdux(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
-	if (cpu->write<double>(addr, cpu->core.fprs[instr->rS()].dbl)) {
+	if (storeDouble(cpu, addr, instr->rS())) {
 		cpu->core.regs[instr->rA()] = addr;
 	}
 }
 
+void PPCInstr_stfiwx(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	cpu->write<uint32_t>(addr, (uint32_t)cpu->core.fprs[instr->rS()].bits0());
+}
+
 void PPCInstr_fmr(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rB()].ps0;
-}
-
-void PPCInstr_fres(PPCInstruction *instr, PPCProcessor *cpu) {
-	float result = 1 / cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps0 = result;
-	cpu->core.fprs[instr->rD()].ps1 = result;
-}
-
-void PPCInstr_frsp(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = (float)cpu->core.fprs[instr->rB()].dbl;
-}
-
-void PPCInstr_fctiwz(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].iw1 = (int32_t)cpu->core.fprs[instr->rB()].ps0;
+	cpu->core.fprs[instr->rD()].ps0 = FB;
+	updateCR1(instr, cpu);
 }
 
 void PPCInstr_fneg(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = -cpu->core.fprs[instr->rB()].dbl;
+	cpu->core.fprs[instr->rD()].ps0 = -FB;
+	updateCR1(instr, cpu);
 }
 
 void PPCInstr_fabs(PPCInstruction *instr, PPCProcessor *cpu) {
-	float value = cpu->core.fprs[instr->rB()].ps0;
-	if (value < 0) value = -value;
-	cpu->core.fprs[instr->rD()].ps0 = value;
+	cpu->core.fprs[instr->rD()].ps0 = std::fabs(FB);
+	updateCR1(instr, cpu);
 }
 
-void PPCInstr_fmul(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rA()].dbl * cpu->core.fprs[instr->rC()].dbl;
+void PPCInstr_fnabs(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.fprs[instr->rD()].ps0 = -std::fabs(FB);
+	updateCR1(instr, cpu);
 }
 
-void PPCInstr_fmuls(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0;
-}
-
-void PPCInstr_fmadd(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rA()].dbl *
-		cpu->core.fprs[instr->rC()].dbl + cpu->core.fprs[instr->rB()].dbl;
-}
-
-void PPCInstr_fmadds(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 *
-		cpu->core.fprs[instr->rC()].ps0 + cpu->core.fprs[instr->rB()].ps0;
-}
-
-void PPCInstr_fmsub(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rA()].dbl * 
-		cpu->core.fprs[instr->rC()].dbl - cpu->core.fprs[instr->rB()].dbl;
-}
-
-void PPCInstr_fmsubs(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * 
-		cpu->core.fprs[instr->rC()].ps0 - cpu->core.fprs[instr->rB()].ps0;
-}
-
-void PPCInstr_fnmadd(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = -(cpu->core.fprs[instr->rA()].dbl *
-		cpu->core.fprs[instr->rC()].dbl + cpu->core.fprs[instr->rB()].dbl);
-}
-
-void PPCInstr_fnmadds(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = -(cpu->core.fprs[instr->rA()].ps0 *
-		cpu->core.fprs[instr->rC()].ps0 + cpu->core.fprs[instr->rB()].ps0);
-}
-
-void PPCInstr_fnmsub(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = -(cpu->core.fprs[instr->rA()].dbl * 
-		cpu->core.fprs[instr->rC()].dbl - cpu->core.fprs[instr->rB()].dbl);
-}
-
-void PPCInstr_fnmsubs(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = -(cpu->core.fprs[instr->rA()].ps0 * 
-		cpu->core.fprs[instr->rC()].ps0 - cpu->core.fprs[instr->rB()].ps0);
-}
-
-void PPCInstr_fdiv(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rA()].dbl / cpu->core.fprs[instr->rB()].dbl;
-}
-
-void PPCInstr_fdivs(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 / cpu->core.fprs[instr->rB()].ps0;
-}
-
-void PPCInstr_fadd(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rA()].dbl + cpu->core.fprs[instr->rB()].dbl;
-}
-
-void PPCInstr_fadds(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 + cpu->core.fprs[instr->rB()].ps0;
-}
-
-void PPCInstr_fsub(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rA()].dbl - cpu->core.fprs[instr->rB()].dbl;
-}
-
-void PPCInstr_fsubs(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 - cpu->core.fprs[instr->rB()].ps0;
-}
-
-void PPCInstr_fsel(PPCInstruction *instr, PPCProcessor *cpu) {
-	if (cpu->core.fprs[instr->rA()].dbl >= 0) {
-		cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rC()].dbl;
-	}
-	else {
-		cpu->core.fprs[instr->rD()].dbl = cpu->core.fprs[instr->rB()].dbl;
-	}
+void PPCInstr_fres(PPCInstruction *instr, PPCProcessor *cpu) {
+	setSingle(instr, cpu, 1.0 / FB);
 }
 
 void PPCInstr_frsqrte(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = sqrt(cpu->core.fprs[instr->rB()].ps0);
+	setDouble(instr, cpu, 1.0 / std::sqrt(FB));
+}
+
+void PPCInstr_frsp(PPCInstruction *instr, PPCProcessor *cpu) {
+	setSingle(instr, cpu, FB);
+}
+
+// fctiw/fctiwz: the result is in the low word of the register, the high word
+// is undefined (0xFFF80000 on the 750 family).
+static void convertToInt(PPCInstruction *instr, PPCProcessor *cpu, int rn) {
+	double value = FB;
+	int32_t result;
+	if (std::isnan(value)) {
+		result = INT32_MIN;
+	}
+	else {
+		if (rn == 0) value = std::nearbyint(value); // host default: nearest even
+		else if (rn == 1) value = std::trunc(value);
+		else if (rn == 2) value = std::ceil(value);
+		else value = std::floor(value);
+
+		if (value > 2147483647.0) result = INT32_MAX;
+		else if (value < -2147483648.0) result = INT32_MIN;
+		else result = (int32_t)value;
+	}
+	cpu->core.fprs[instr->rD()].setBits0(0xFFF8000000000000ull | (uint32_t)result);
+	updateCR1(instr, cpu);
+}
+
+void PPCInstr_fctiw(PPCInstruction *instr, PPCProcessor *cpu) {
+	convertToInt(instr, cpu, cpu->core.fpscr & 3);
+}
+
+void PPCInstr_fctiwz(PPCInstruction *instr, PPCProcessor *cpu) {
+	convertToInt(instr, cpu, 1);
+}
+
+void PPCInstr_fmul(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, FA * FC); }
+void PPCInstr_fmuls(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, FA * FC); }
+void PPCInstr_fdiv(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, FA / FB); }
+void PPCInstr_fdivs(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, FA / FB); }
+void PPCInstr_fadd(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, FA + FB); }
+void PPCInstr_fadds(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, FA + FB); }
+void PPCInstr_fsub(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, FA - FB); }
+void PPCInstr_fsubs(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, FA - FB); }
+
+// The multiply-add instructions are fused (one rounding).
+void PPCInstr_fmadd(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, std::fma(FA, FC, FB)); }
+void PPCInstr_fmadds(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, std::fma(FA, FC, FB)); }
+void PPCInstr_fmsub(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, std::fma(FA, FC, -FB)); }
+void PPCInstr_fmsubs(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, std::fma(FA, FC, -FB)); }
+void PPCInstr_fnmadd(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, -std::fma(FA, FC, FB)); }
+void PPCInstr_fnmadds(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, -std::fma(FA, FC, FB)); }
+void PPCInstr_fnmsub(PPCInstruction *instr, PPCProcessor *cpu) { setDouble(instr, cpu, -std::fma(FA, FC, -FB)); }
+void PPCInstr_fnmsubs(PPCInstruction *instr, PPCProcessor *cpu) { setSingle(instr, cpu, -std::fma(FA, FC, -FB)); }
+
+void PPCInstr_fsel(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.fprs[instr->rD()].ps0 = FA >= 0.0 ? FC : FB;
+	updateCR1(instr, cpu);
+}
+
+static void compareFloat(PPCProcessor *cpu, int crf, double left, double right) {
+	uint32_t c;
+	if (std::isnan(left) || std::isnan(right)) c = 1;
+	else if (left < right) c = 8;
+	else if (left > right) c = 4;
+	else c = 2;
+
+	int shift = 28 - 4 * crf;
+	cpu->core.cr = (cpu->core.cr & ~(0xF << shift)) | (c << shift);
+	cpu->core.fpscr = (cpu->core.fpscr & ~0xF000) | (c << 12);
 }
 
 void PPCInstr_fcmpu(PPCInstruction *instr, PPCProcessor *cpu) {
-	float left = cpu->core.fprs[instr->rA()].ps0;
-	float right = cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.cr.set(PPCCore::LT >> (4 * instr->crfD()), left < right);
-	cpu->core.cr.set(PPCCore::GT >> (4 * instr->crfD()), left > right);
-	cpu->core.cr.set(PPCCore::EQ >> (4 * instr->crfD()), left == right);
+	compareFloat(cpu, instr->crfD(), FA, FB);
+}
+
+void PPCInstr_fcmpo(PPCInstruction *instr, PPCProcessor *cpu) {
+	compareFloat(cpu, instr->crfD(), FA, FB);
 }
 
 void PPCInstr_mffs(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].iw1 = cpu->core.fpscr;
+	cpu->core.fprs[instr->rD()].setBits0(0xFFF8000000000000ull | cpu->core.fpscr);
+	updateCR1(instr, cpu);
 }
 
 void PPCInstr_mtfsf(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint8_t fm = (instr->value >> 17) & 0xFF;
-	
+
 	uint32_t mask = 0;
 	for (int i = 0; i < 8; i++) {
 		mask <<= 4;
@@ -918,49 +1055,114 @@ void PPCInstr_mtfsf(PPCInstruction *instr, PPCProcessor *cpu) {
 		}
 		fm <<= 1;
 	}
-	
+
 	cpu->core.fpscr &= ~mask;
-	cpu->core.fpscr |= cpu->core.fprs[instr->rD()].iw1 & mask;
+	cpu->core.fpscr |= (uint32_t)cpu->core.fprs[instr->rB()].bits0() & mask;
+	updateCR1(instr, cpu);
+}
+
+void PPCInstr_mtfsfi(PPCInstruction *instr, PPCProcessor *cpu) {
+	int shift = 28 - 4 * instr->crfD();
+	uint32_t imm = (instr->value >> 12) & 0xF;
+	cpu->core.fpscr = (cpu->core.fpscr & ~(0xF << shift)) | (imm << shift);
+	updateCR1(instr, cpu);
+}
+
+void PPCInstr_mtfsb0(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.fpscr &= ~(0x80000000 >> instr->crbD());
+	updateCR1(instr, cpu);
+}
+
+void PPCInstr_mtfsb1(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.fpscr |= 0x80000000 >> instr->crbD();
+	updateCR1(instr, cpu);
+}
+
+void PPCInstr_mcrfs(PPCInstruction *instr, PPCProcessor *cpu) {
+	int src = 28 - 4 * ((instr->value >> 18) & 7);
+	int dst = 28 - 4 * instr->crfD();
+	uint32_t field = (cpu->core.fpscr >> src) & 0xF;
+	cpu->core.cr = (cpu->core.cr & ~(0xF << dst)) | (field << dst);
+	// The exception bits that were copied are cleared (not FEX/VX).
+	cpu->core.fpscr &= ~((field << src) & 0x9FF80700);
 }
 
 /********** PAIRED SINGLE INSTRUCTIONS **********/
 
-void psqLoad(PPCProcessor *cpu, uint32_t addr, int rD, int i, int w) {
-	uint32_t config = cpu->core.sprs[PPCCore::GQR0 + i];
-	int scale = (config >> 24) & 0x3F;
-	int type = (config >> 16) & 7;
-	if (type & 4) { //Dequantize
-		runtime_error("Dequantization not supported");
-	}
-	
-	if (w) {
-		if (cpu->read<float>(addr, &cpu->core.fprs[i].ps0)) {
-			cpu->core.fprs[i].ps1 = 1.0;
-		}
-	}
-	else {
-		if (cpu->read<float>(addr, &cpu->core.fprs[i].ps0)) {
-			cpu->read<float>(addr+4, &cpu->core.fprs[i].ps1);
-		}
-	}
+static int gqrScale(uint32_t scale) {
+	return scale & 0x20 ? (int)scale - 64 : (int)scale;
 }
 
-void psqStore(PPCProcessor *cpu, uint32_t addr, int rS, int i, int w) {
-	uint32_t config = cpu->core.sprs[PPCCore::GQR0 + i];
-	int scale = (config >> 8) & 0x3F;
-	int type = config & 7;
-	if (type & 4) { //Quantize
-		runtime_error("Quantization not supported");
+static int quantizedSize(int type) {
+	if (type == 4 || type == 6) return 1;
+	if (type == 5 || type == 7) return 2;
+	return 4;
+}
+
+static bool loadQuantized(PPCProcessor *cpu, uint32_t addr, int type, int scale, double *value) {
+	if (type == 4 || type == 6) {
+		uint8_t raw;
+		if (!cpu->read<uint8_t>(addr, &raw)) return false;
+		*value = std::ldexp(type == 4 ? (double)raw : (double)(int8_t)raw, -scale);
 	}
-	
-	if (w) {
-		cpu->write<float>(addr, cpu->core.fprs[i].ps0);
+	else if (type == 5 || type == 7) {
+		uint16_t raw;
+		if (!cpu->read<uint16_t>(addr, &raw)) return false;
+		*value = std::ldexp(type == 5 ? (double)raw : (double)(int16_t)raw, -scale);
 	}
 	else {
-		if (cpu->write<float>(addr, cpu->core.fprs[i].ps0)) {
-			cpu->write<float>(addr+4, cpu->core.fprs[i].ps1);
-		}
+		uint32_t raw;
+		if (!cpu->read<uint32_t>(addr, &raw)) return false;
+		*value = bitsToFloat(raw);
 	}
+	return true;
+}
+
+static bool storeQuantized(PPCProcessor *cpu, uint32_t addr, int type, int scale, double value) {
+	if (type == 0 || type > 7 || type < 4) {
+		return cpu->write<uint32_t>(addr, floatToBits((float)value));
+	}
+
+	double scaled = std::ldexp(value, scale);
+	double min, max;
+	if (type == 4) { min = 0; max = 255; }
+	else if (type == 5) { min = 0; max = 65535; }
+	else if (type == 6) { min = -128; max = 127; }
+	else { min = -32768; max = 32767; }
+
+	if (std::isnan(scaled)) scaled = 0;
+	if (scaled < min) scaled = min;
+	if (scaled > max) scaled = max;
+
+	int32_t converted = (int32_t)scaled;
+	if (type == 4 || type == 6) return cpu->write<uint8_t>(addr, (uint8_t)converted);
+	return cpu->write<uint16_t>(addr, (uint16_t)converted);
+}
+
+static bool psqLoad(PPCProcessor *cpu, uint32_t addr, int rD, int i, int w) {
+	uint32_t config = cpu->core.sprs[PPCCore::GQR0 + i];
+	int scale = gqrScale((config >> 24) & 0x3F);
+	int type = (config >> 16) & 7;
+
+	double ps0, ps1 = 1.0;
+	if (!loadQuantized(cpu, addr, type, scale, &ps0)) return false;
+	if (!w) {
+		if (!loadQuantized(cpu, addr + quantizedSize(type), type, scale, &ps1)) return false;
+	}
+	setPS(cpu, rD, ps0, ps1);
+	return true;
+}
+
+static bool psqStore(PPCProcessor *cpu, uint32_t addr, int rS, int i, int w) {
+	uint32_t config = cpu->core.sprs[PPCCore::GQR0 + i];
+	int scale = gqrScale((config >> 8) & 0x3F);
+	int type = config & 7;
+
+	if (!storeQuantized(cpu, addr, type, scale, cpu->core.fprs[rS].ps0)) return false;
+	if (!w) {
+		return storeQuantized(cpu, addr + quantizedSize(type), type, scale, cpu->core.fprs[rS].ps1);
+	}
+	return true;
 }
 
 void PPCInstr_psq_l(PPCInstruction *instr, PPCProcessor *cpu) {
@@ -968,134 +1170,138 @@ void PPCInstr_psq_l(PPCInstruction *instr, PPCProcessor *cpu) {
 	psqLoad(cpu, addr, instr->rD(), instr->ps_i(), instr->ps_w());
 }
 
+void PPCInstr_psq_lu(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = cpu->core.regs[instr->rA()] + instr->ps_d();
+	if (psqLoad(cpu, addr, instr->rD(), instr->ps_i(), instr->ps_w())) {
+		cpu->core.regs[instr->rA()] = addr;
+	}
+}
+
 void PPCInstr_psq_st(PPCInstruction *instr, PPCProcessor *cpu) {
 	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + instr->ps_d();
 	psqStore(cpu, addr, instr->rS(), instr->ps_i(), instr->ps_w());
 }
 
-void PPCInstr_ps_mr(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rB()].ps1;
+void PPCInstr_psq_stu(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = cpu->core.regs[instr->rA()] + instr->ps_d();
+	if (psqStore(cpu, addr, instr->rS(), instr->ps_i(), instr->ps_w())) {
+		cpu->core.regs[instr->rA()] = addr;
+	}
 }
 
-void PPCInstr_ps_neg(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = -cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = -cpu->core.fprs[instr->rB()].ps1;
+void PPCInstr_psq_lx(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	psqLoad(cpu, addr, instr->rD(), instr->psx_i(), instr->psx_w());
 }
 
-void PPCInstr_ps_abs(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = fabsf(cpu->core.fprs[instr->rB()].ps0);
-	cpu->core.fprs[instr->rD()].ps1 = fabsf(cpu->core.fprs[instr->rB()].ps1);
+void PPCInstr_psq_lux(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
+	if (psqLoad(cpu, addr, instr->rD(), instr->psx_i(), instr->psx_w())) {
+		cpu->core.regs[instr->rA()] = addr;
+	}
 }
 
-void PPCInstr_ps_nabs(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = -fabsf(cpu->core.fprs[instr->rB()].ps0);
-	cpu->core.fprs[instr->rD()].ps1 = -fabsf(cpu->core.fprs[instr->rB()].ps1);
+void PPCInstr_psq_stx(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	psqStore(cpu, addr, instr->rS(), instr->psx_i(), instr->psx_w());
 }
 
-void PPCInstr_ps_merge00(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rB()].ps0;
+void PPCInstr_psq_stux(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = cpu->core.regs[instr->rA()] + cpu->core.regs[instr->rB()];
+	if (psqStore(cpu, addr, instr->rS(), instr->psx_i(), instr->psx_w())) {
+		cpu->core.regs[instr->rA()] = addr;
+	}
 }
 
-void PPCInstr_ps_merge01(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rB()].ps1;
+#define PA0 cpu->core.fprs[instr->rA()].ps0
+#define PA1 cpu->core.fprs[instr->rA()].ps1
+#define PB0 cpu->core.fprs[instr->rB()].ps0
+#define PB1 cpu->core.fprs[instr->rB()].ps1
+#define PC0 cpu->core.fprs[instr->rC()].ps0
+#define PC1 cpu->core.fprs[instr->rC()].ps1
+
+// Paired single results are rounded to single precision.
+static void setPaired(PPCInstruction *instr, PPCProcessor *cpu, double ps0, double ps1) {
+	ps0 = roundSingle(ps0);
+	ps1 = roundSingle(ps1);
+	setPS(cpu, instr->rD(), ps0, ps1);
+	updateFPRF(cpu, ps0);
+	updateCR1(instr, cpu);
 }
 
-void PPCInstr_ps_merge10(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps1;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rB()].ps0;
+// Moves and merges copy the values without rounding.
+static void movePaired(PPCInstruction *instr, PPCProcessor *cpu, double ps0, double ps1) {
+	setPS(cpu, instr->rD(), ps0, ps1);
+	updateCR1(instr, cpu);
 }
 
-void PPCInstr_ps_merge11(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps1;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rB()].ps1;
+void PPCInstr_ps_mr(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, PB0, PB1); }
+void PPCInstr_ps_neg(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, -PB0, -PB1); }
+void PPCInstr_ps_abs(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, std::fabs(PB0), std::fabs(PB1)); }
+void PPCInstr_ps_nabs(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, -std::fabs(PB0), -std::fabs(PB1)); }
+void PPCInstr_ps_merge00(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, PA0, PB0); }
+void PPCInstr_ps_merge01(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, PA0, PB1); }
+void PPCInstr_ps_merge10(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, PA1, PB0); }
+void PPCInstr_ps_merge11(PPCInstruction *instr, PPCProcessor *cpu) { movePaired(instr, cpu, PA1, PB1); }
+
+void PPCInstr_ps_add(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PA0 + PB0, PA1 + PB1); }
+void PPCInstr_ps_sub(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PA0 - PB0, PA1 - PB1); }
+void PPCInstr_ps_mul(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PA0 * PC0, PA1 * PC1); }
+void PPCInstr_ps_div(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PA0 / PB0, PA1 / PB1); }
+void PPCInstr_ps_res(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, 1.0 / PB0, 1.0 / PB1); }
+void PPCInstr_ps_rsqrte(PPCInstruction *instr, PPCProcessor *cpu) {
+	setPaired(instr, cpu, 1.0 / std::sqrt(PB0), 1.0 / std::sqrt(PB1));
+}
+void PPCInstr_ps_sel(PPCInstruction *instr, PPCProcessor *cpu) {
+	movePaired(instr, cpu, PA0 >= 0.0 ? PC0 : PB0, PA1 >= 0.0 ? PC1 : PB1);
 }
 
-void PPCInstr_ps_add(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 + cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 + cpu->core.fprs[instr->rB()].ps1;
-}
+void PPCInstr_ps_madd(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, std::fma(PA0, PC0, PB0), std::fma(PA1, PC1, PB1)); }
+void PPCInstr_ps_msub(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, std::fma(PA0, PC0, -PB0), std::fma(PA1, PC1, -PB1)); }
+void PPCInstr_ps_nmadd(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, -std::fma(PA0, PC0, PB0), -std::fma(PA1, PC1, PB1)); }
+void PPCInstr_ps_nmsub(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, -std::fma(PA0, PC0, -PB0), -std::fma(PA1, PC1, -PB1)); }
 
-void PPCInstr_ps_sub(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 - cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 - cpu->core.fprs[instr->rB()].ps1;
-}
+void PPCInstr_ps_sum0(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PA0 + PB1, PC1); }
+void PPCInstr_ps_sum1(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PC0, PA0 + PB1); }
+void PPCInstr_ps_muls0(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PA0 * PC0, PA1 * PC0); }
+void PPCInstr_ps_muls1(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, PA0 * PC1, PA1 * PC1); }
+void PPCInstr_ps_madds0(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, std::fma(PA0, PC0, PB0), std::fma(PA1, PC0, PB1)); }
+void PPCInstr_ps_madds1(PPCInstruction *instr, PPCProcessor *cpu) { setPaired(instr, cpu, std::fma(PA0, PC1, PB0), std::fma(PA1, PC1, PB1)); }
 
-void PPCInstr_ps_mul(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps1;
-}
+void PPCInstr_ps_cmpu0(PPCInstruction *instr, PPCProcessor *cpu) { compareFloat(cpu, instr->crfD(), PA0, PB0); }
+void PPCInstr_ps_cmpo0(PPCInstruction *instr, PPCProcessor *cpu) { compareFloat(cpu, instr->crfD(), PA0, PB0); }
+void PPCInstr_ps_cmpu1(PPCInstruction *instr, PPCProcessor *cpu) { compareFloat(cpu, instr->crfD(), PA1, PB1); }
+void PPCInstr_ps_cmpo1(PPCInstruction *instr, PPCProcessor *cpu) { compareFloat(cpu, instr->crfD(), PA1, PB1); }
 
-void PPCInstr_ps_div(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 / cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 / cpu->core.fprs[instr->rB()].ps1;
-}
-
-void PPCInstr_ps_madd(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0 + cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps1 + cpu->core.fprs[instr->rB()].ps1;
-}
-
-void PPCInstr_ps_msub(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0 - cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps1 - cpu->core.fprs[instr->rB()].ps1;
-}
-
-void PPCInstr_ps_nmadd(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = -(cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0 + cpu->core.fprs[instr->rB()].ps0);
-	cpu->core.fprs[instr->rD()].ps1 = -(cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps1 + cpu->core.fprs[instr->rB()].ps1);
-}
-
-void PPCInstr_ps_nmsub(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = -(cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0 - cpu->core.fprs[instr->rB()].ps0);
-	cpu->core.fprs[instr->rD()].ps1 = -(cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps1 - cpu->core.fprs[instr->rB()].ps1);
-}
-
-void PPCInstr_ps_sum0(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 + cpu->core.fprs[instr->rB()].ps1;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rC()].ps1;
-}
-
-void PPCInstr_ps_sum1(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rC()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps0 + cpu->core.fprs[instr->rB()].ps1;
-}
-
-void PPCInstr_ps_muls0(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps0;
-}
-
-void PPCInstr_ps_muls1(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps1;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps1;
-}
-
-void PPCInstr_ps_madds0(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps0 + cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps0 + cpu->core.fprs[instr->rB()].ps1;
-}
-
-void PPCInstr_ps_madds1(PPCInstruction *instr, PPCProcessor *cpu) {
-	cpu->core.fprs[instr->rD()].ps0 = cpu->core.fprs[instr->rA()].ps0 * cpu->core.fprs[instr->rC()].ps1 + cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.fprs[instr->rD()].ps1 = cpu->core.fprs[instr->rA()].ps1 * cpu->core.fprs[instr->rC()].ps1 + cpu->core.fprs[instr->rB()].ps1;
-}
-
-void PPCInstr_ps_cmpo0(PPCInstruction *instr, PPCProcessor *cpu) {
-	float left = cpu->core.fprs[instr->rA()].ps0;
-	float right = cpu->core.fprs[instr->rB()].ps0;
-	cpu->core.cr.set(PPCCore::LT >> (4 * instr->crfD()), left < right);
-	cpu->core.cr.set(PPCCore::GT >> (4 * instr->crfD()), left > right);
-	cpu->core.cr.set(PPCCore::EQ >> (4 * instr->crfD()), left == right);
+// All instructions that use the floating point registers raise a floating
+// point unavailable exception while MSR[FP] is clear. Cafe OS saves and
+// restores the FPU state of a thread lazily from this exception.
+static bool isFloatingPoint(PPCInstruction *instr) {
+	int type = instr->opcode();
+	if (type == 4) return instr->opcode2() != 1014; // all paired singles except dcbz_l
+	if (type >= 48 && type <= 61) return type != 58; // lf*, stf*, psq_*, opcode 59
+	if (type == 63) return true;
+	if (type == 31) {
+		int xo = instr->opcode2();
+		return xo == 535 || xo == 567 || xo == 599 || xo == 631 || xo == 663 ||
+			xo == 695 || xo == 727 || xo == 759 || xo == 983;
+	}
+	return false;
 }
 
 void PPCInstruction::execute(PPCProcessor *cpu) {
+	if (!(cpu->core.msr & 0x2000) && isFloatingPoint(this)) {
+		cpu->core.triggerException(PPCCore::FloatingPointUnavailable);
+		return;
+	}
+
 	int type = opcode();
 	if (type == 4) {
 		int type = opcode2();
-		if (type == 18) PPCInstr_ps_div(this, cpu);
+		if (type == 0) PPCInstr_ps_cmpu0(this, cpu);
+		else if (type == 64) PPCInstr_ps_cmpu1(this, cpu);
+		else if (type == 96) PPCInstr_ps_cmpo1(this, cpu);
+		else if (type == 18) PPCInstr_ps_div(this, cpu);
 		else if (type == 20) PPCInstr_ps_sub(this, cpu);
 		else if (type == 21) PPCInstr_ps_add(this, cpu);
 		else if (type == 32) PPCInstr_ps_cmpo0(this, cpu);
@@ -1107,6 +1313,10 @@ void PPCInstruction::execute(PPCProcessor *cpu) {
 		else if (type == 560) PPCInstr_ps_merge01(this, cpu);
 		else if (type == 592) PPCInstr_ps_merge10(this, cpu);
 		else if (type == 624) PPCInstr_ps_merge11(this, cpu);
+		else if (((value >> 1) & 0x3F) == 6) PPCInstr_psq_lx(this, cpu);
+		else if (((value >> 1) & 0x3F) == 7) PPCInstr_psq_stx(this, cpu);
+		else if (((value >> 1) & 0x3F) == 38) PPCInstr_psq_lux(this, cpu);
+		else if (((value >> 1) & 0x3F) == 39) PPCInstr_psq_stux(this, cpu);
 		else {
 			int type = opcode3();
 			if (type == 10) PPCInstr_ps_sum0(this, cpu);
@@ -1115,6 +1325,9 @@ void PPCInstruction::execute(PPCProcessor *cpu) {
 			else if (type == 13) PPCInstr_ps_muls1(this, cpu);
 			else if (type == 14) PPCInstr_ps_madds0(this, cpu);
 			else if (type == 15) PPCInstr_ps_madds1(this, cpu);
+			else if (type == 23) PPCInstr_ps_sel(this, cpu);
+			else if (type == 24) PPCInstr_ps_res(this, cpu);
+			else if (type == 26) PPCInstr_ps_rsqrte(this, cpu);
 			else if (type == 25) PPCInstr_ps_mul(this, cpu);
 			else if (type == 28) PPCInstr_ps_msub(this, cpu);
 			else if (type == 29) PPCInstr_ps_madd(this, cpu);
@@ -1175,6 +1388,16 @@ void PPCInstruction::execute(PPCProcessor *cpu) {
 		else if (type == 183) PPCInstr_storeux<uint32_t>(this, cpu);
 		else if (type == 200) PPCInstr_subfze(this, cpu);
 		else if (type == 202) PPCInstr_addze(this, cpu);
+		else if (type == 232) PPCInstr_subfme(this, cpu);
+		else if (type == 284) PPCInstr_eqv(this, cpu);
+		else if (type == 476) PPCInstr_nand(this, cpu);
+		else if (type == 535) PPCInstr_lfsx(this, cpu);
+		else if (type == 599) PPCInstr_lfdx(this, cpu);
+		else if (type == 663) PPCInstr_stfsx(this, cpu);
+		else if (type == 727) PPCInstr_stfdx(this, cpu);
+		else if (type == 790) PPCInstr_lhbrx(this, cpu);
+		else if (type == 918) PPCInstr_sthbrx(this, cpu);
+		else if (type == 983) PPCInstr_stfiwx(this, cpu);
 		else if (type == 210) PPCInstr_mtsr(this, cpu);
 		else if (type == 215) PPCInstr_storex<uint8_t>(this, cpu);
 		else if (type == 234) PPCInstr_addme(this, cpu);
@@ -1227,6 +1450,7 @@ void PPCInstruction::execute(PPCProcessor *cpu) {
 	else if (type == 54) PPCInstr_stfd(this, cpu);
 	else if (type == 55) PPCInstr_stfdu(this, cpu);
 	else if (type == 56) PPCInstr_psq_l(this, cpu);
+	else if (type == 57) PPCInstr_psq_lu(this, cpu);
 	else if (type == 59) {
 		int type = opcode3();
 		if (type == 18) PPCInstr_fdivs(this, cpu);
@@ -1240,11 +1464,19 @@ void PPCInstruction::execute(PPCProcessor *cpu) {
 		else if (type == 31) PPCInstr_fnmadds(this, cpu);
 	}
 	else if (type == 60) PPCInstr_psq_st(this, cpu);
+	else if (type == 61) PPCInstr_psq_stu(this, cpu);
 	else if (type == 63) {
 		int type = opcode2();
 		if (type == 0) PPCInstr_fcmpu(this, cpu);
 		else if (type == 12) PPCInstr_frsp(this, cpu);
+		else if (type == 14) PPCInstr_fctiw(this, cpu);
 		else if (type == 15) PPCInstr_fctiwz(this, cpu);
+		else if (type == 32) PPCInstr_fcmpo(this, cpu);
+		else if (type == 38) PPCInstr_mtfsb1(this, cpu);
+		else if (type == 64) PPCInstr_mcrfs(this, cpu);
+		else if (type == 70) PPCInstr_mtfsb0(this, cpu);
+		else if (type == 134) PPCInstr_mtfsfi(this, cpu);
+		else if (type == 136) PPCInstr_fnabs(this, cpu);
 		else if (type == 18) PPCInstr_fdiv(this, cpu);
 		else if (type == 20) PPCInstr_fsub(this, cpu);
 		else if (type == 21) PPCInstr_fadd(this, cpu);
