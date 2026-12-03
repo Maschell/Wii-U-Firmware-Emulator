@@ -1,7 +1,18 @@
-
 CXX ?= g++
 
 FLAGS = -std=c++14 -O2 -g -flto -Wno-invalid-offsetof
+
+LIBS = -lreadline -lhistory -lcrypto
+
+ifeq ($(OS),Windows_NT)
+# Native Windows build with MSYS2 UCRT64 (see README, "Windows").
+# - 64-bit off_t/stat for the large NAND/MLC/SD files
+# - no red zone: the JIT helpers use the System V ABI (JIT_ABI), and Windows
+#   may write below RSP
+# - static, so main.exe runs without the MSYS2 DLLs in PATH
+FLAGS += -D_FILE_OFFSET_BITS=64 -D__USE_MINGW_ANSI_STDIO=1 -mno-red-zone
+LIBS += -ltermcap -lws2_32 -lcrypt32 -static
+endif
 
 LDFLAGS = $(FLAGS) -pthread
 SRCFLAGS = $(FLAGS) -Isrc -MMD
@@ -11,7 +22,7 @@ SRC += $(shell find src/ -type f -name "*.c")
 OBJS = $(patsubst src/%,build/%.o,$(SRC))
 
 main: $(OBJS)
-	$(CXX) -o $@ $(LDFLAGS) $(OBJS) -lreadline -lhistory -lcrypto
+	$(CXX) -o $@ $(LDFLAGS) $(OBJS) $(LIBS)
 
 build/%.o: src/%
 	@mkdir -p $(dir $@)
@@ -19,6 +30,6 @@ build/%.o: src/%
 
 clean:
 	rm -rf build
-	rm -f main
-	
+	rm -f main main.exe
+
 -include $(OBJS:.o=.d)

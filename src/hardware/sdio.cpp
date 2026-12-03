@@ -6,9 +6,7 @@
 #include "physicalmemory.h"
 #include "hardware.h"
 
-#include <sys/mman.h>
-#include <unistd.h>
-#include <fcntl.h>
+#include <cstdio>
 #include <cstring>
 
 SDIOCard::SDIOCard() : csd() {
@@ -42,12 +40,18 @@ SDIOCard::SDIOCard() : csd() {
 SDIOCard::~SDIOCard() {}
 
 MLCCard::MLCCard() {
-	FILE* f = fopen64("files/mlc.bin", "rb");
+	FILE* f = fopen("files/mlc.bin", "rb");
 	if (!f) {
 		runtime_error("Failed to open \"files/mlc.bin\"");
 	}
-	fseek(f, 0, SEEK_END);
-	size = ftello64(f);
+	// 64-bit seek/tell: the dump is larger than 4 GiB (and long is 32 bits on Windows)
+#ifdef _WIN32
+	_fseeki64(f, 0, SEEK_END);
+	size = _ftelli64(f);
+#else
+	fseeko(f, 0, SEEK_END);
+	size = ftello(f);
+#endif
 	fclose(f);
 
 	is_32gb = size >= 0x1DB800000;

@@ -5,9 +5,8 @@
 
 #include "physicalmemory.h"
 
-#include <sys/mman.h>
-#include <unistd.h>
-#include <fcntl.h>
+#include "common/memorymappedfile.h"
+#include "common/exceptions.h"
 
 #include <cstring>
 
@@ -145,26 +144,9 @@ bool NANDBank::check_interrupts() {
 
 
 NANDController::NANDController(PhysicalMemory *physmem) {
-	int fdslc = open("files/slc.bin", O_RDWR);
-	if (fdslc < 0) {
-		runtime_error("Failed to open slc.bin");
-	}
-	
-	int fdcmpt = open("files/slccmpt.bin", O_RDWR);
-	if (fdcmpt < 0) {
-		runtime_error("Failed to open slccmpt.bin");
-	}
-	
-	slc = (uint8_t *)mmap(
-		NULL, 0x21000000, PROT_READ | PROT_WRITE, MAP_SHARED, fdslc, 0
-	);
-	slccmpt = (uint8_t *)mmap(
-		NULL, 0x21000000, PROT_READ | PROT_WRITE, MAP_SHARED, fdcmpt, 0
-	);
-	
-	close(fdslc);
-	close(fdcmpt);
-	
+	slc = memory_mapped_file_open("files/slc.bin", 0x21000000);
+	slccmpt = memory_mapped_file_open("files/slccmpt.bin", 0x21000000);
+
 	main.prepare(physmem, slc, slccmpt);
 	for (int i = 0; i < 8; i++) {
 		banks[i].prepare(physmem, slc, slccmpt);
@@ -172,8 +154,8 @@ NANDController::NANDController(PhysicalMemory *physmem) {
 }
 
 NANDController::~NANDController() {
-	munmap(slc, 0x21000000);
-	munmap(slccmpt, 0x21000000);
+	memory_mapped_file_close(slc, 0x21000000);
+	memory_mapped_file_close(slccmpt, 0x21000000);
 }
 
 void NANDController::reset() {

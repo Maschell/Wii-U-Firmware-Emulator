@@ -5,7 +5,7 @@
 
 #include "common/exceptions.h"
 
-#include <sys/mman.h>
+#include "common/platform.h"
 
 #include <cstring>
 
@@ -15,7 +15,7 @@
 #define GPR(exp) offsetof(ARMProcessor, core.regs) + 4 * (exp)
 
 
-static void executeInstr(ARMProcessor *cpu, ARMInstruction instr) {
+static JIT_ABI void executeInstr(ARMProcessor *cpu, ARMInstruction instr) {
 	#if STATS
 	cpu->jit.instrsExecuted--;
 	#endif
@@ -23,27 +23,27 @@ static void executeInstr(ARMProcessor *cpu, ARMInstruction instr) {
 	instr.execute(cpu);
 }
 
-static void throwInstr(ARMInstruction instr) {
+static JIT_ABI void throwInstr(ARMInstruction instr) {
 	runtime_error("ARM instruction: 0x%08X", instr.value);
 }
 
-static void undefinedException(ARMProcessor *cpu) {
+static JIT_ABI void undefinedException(ARMProcessor *cpu) {
 	cpu->core.triggerException(ARMCore::UndefinedInstruction);
 }
 
-static void softwareInterrupt(ARMProcessor *cpu) {
+static JIT_ABI void softwareInterrupt(ARMProcessor *cpu) {
 	cpu->core.triggerException(ARMCore::SoftwareInterrupt);
 }
 
-static void writeModeRegs(ARMProcessor *cpu) {
+static JIT_ABI void writeModeRegs(ARMProcessor *cpu) {
 	cpu->core.writeModeRegs();
 }
 
-static void readModeRegs(ARMProcessor *cpu) {
+static JIT_ABI void readModeRegs(ARMProcessor *cpu) {
 	cpu->core.readModeRegs();
 }
 
-static void changeMode(ARMProcessor *cpu) {
+static JIT_ABI void changeMode(ARMProcessor *cpu) {
 	cpu->core.writeModeRegs();
 	cpu->core.cpsr = cpu->core.spsr;
 	cpu->core.readModeRegs();
@@ -55,7 +55,7 @@ static void updateFlags(ARMProcessor *cpu, uint32_t result) {
 }
 
 template <class T>
-static bool loadMemory(ARMProcessor *cpu, uint32_t addr, uint32_t *ptr) {
+static JIT_ABI bool loadMemory(ARMProcessor *cpu, uint32_t addr, uint32_t *ptr) {
 	T value;
 	if (!cpu->read<T>(addr, &value)) {
 		return false;
@@ -65,7 +65,7 @@ static bool loadMemory(ARMProcessor *cpu, uint32_t addr, uint32_t *ptr) {
 }
 
 template <class T>
-static bool storeMemory(ARMProcessor *cpu, uint32_t addr, uint32_t value) {
+static JIT_ABI bool storeMemory(ARMProcessor *cpu, uint32_t addr, uint32_t value) {
 	return cpu->write<T>(addr, value);
 }
 

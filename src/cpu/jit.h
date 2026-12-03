@@ -6,7 +6,7 @@
 #include "physicalmemory.h"
 #include "config.h"
 
-#include <sys/mman.h>
+#include "common/platform.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -16,7 +16,7 @@
 template <class TGenerator, class TValue>
 class JIT {
 public:
-	typedef void *(*JITEntryFunc)(Processor *cpu);
+	typedef void *(*JITEntryFunc)(Processor *cpu) JIT_ABI;
 	
 	// checkCode: before an instruction runs, compare it with the word it was
 	// translated from and translate its page again if the word changed. Code
@@ -46,7 +46,7 @@ public:
 	void invalidateBlock(uint32_t addr) {
 		int index = addr >> 12;
 		if (table[index]) {
-			munmap(table[index], sizes[index]);
+			exec_free(table[index], sizes[index]);
 			table[index] = nullptr;
 			delete[] words[index];
 			words[index] = nullptr;
@@ -60,7 +60,7 @@ public:
 	void invalidate() {
 		for (int i = 0; i < 0x100000; i++) {
 			if (table[i]) {
-				munmap(table[i], sizes[i]);
+				exec_free(table[i], sizes[i]);
 				table[i] = nullptr;
 				delete[] words[i];
 				words[i] = nullptr;
@@ -125,10 +125,10 @@ private:
 		
 		sizes[pc >> 12] = size;
 		
-		char *jit = (char *)mmap(
-			NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-			MAP_ANONYMOUS | MAP_SHARED, -1, 0
-		);
+		char *jit = (char *)exec_alloc(size);
+		if (!jit) {
+			abort(); // out of memory for generated code
+		}
 		memcpy(jit, buffer, size);
 		return jit;
 	}

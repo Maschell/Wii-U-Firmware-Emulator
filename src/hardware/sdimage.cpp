@@ -3,9 +3,9 @@
 #include "common/exceptions.h"
 #include "common/logger.h"
 
+#include "common/platform.h"
+
 #include <sys/stat.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <cerrno>
 #include <cstring>
 
@@ -100,7 +100,7 @@ SDImageCard::SDImageCard(const std::string &path, SDOptions::Mode mode) {
 
 	// The image itself is only opened for writing in write-through mode
 	int flags = mode == SDOptions::MODE_WRITE_THROUGH ? O_RDWR : O_RDONLY;
-	image_fd = open(path.c_str(), flags);
+	image_fd = open(path.c_str(), flags | O_BINARY);
 	if (image_fd < 0) {
 		runtime_error("Failed to open SD image \"%s\": %s", path, std::string(strerror(errno)));
 	}
@@ -140,7 +140,7 @@ SDImageCard::~SDImageCard() {
 
 void SDImageCard::openOverlay() {
 	std::string overlay = path + ".overlay";
-	overlay_fd = open(overlay.c_str(), O_RDWR | O_CREAT, 0644);
+	overlay_fd = open(overlay.c_str(), O_RDWR | O_CREAT | O_BINARY, 0644);
 	if (overlay_fd < 0) {
 		runtime_error("Failed to open SD overlay \"%s\": %s", overlay, std::string(strerror(errno)));
 	}

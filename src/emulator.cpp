@@ -17,6 +17,8 @@ bool keyboard_interrupt;
 void signal_handler(int signal) {
 	if (signal == SIGINT) {
 		keyboard_interrupt = true;
+		// The Windows CRT resets the handler to SIG_DFL before calling it
+		::signal(SIGINT, signal_handler);
 	}
 }
 

@@ -8,7 +8,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #else
-#include <Windows.h>
+#include <windows.h>
 #endif
 
 uint8_t *memory_mapped_file_open(const char *filename, size_t size) {
@@ -18,14 +18,14 @@ uint8_t *memory_mapped_file_open(const char *filename, size_t size) {
 		runtime_error("Failed to open %s", filename);
 	}
 	void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (!ptr) {
+	if (ptr == MAP_FAILED) {
 		runtime_error("Failed to mmap %s", filename);
 	}
 	close(fd);
 	return (uint8_t *)ptr;
 #else
 	HANDLE file = CreateFileA(filename, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, NULL);
-	if (!file) {
+	if (file == INVALID_HANDLE_VALUE) {
 		runtime_error("Failed to open file %s", filename);
 	}
 	HANDLE mapping = CreateFileMappingA(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);

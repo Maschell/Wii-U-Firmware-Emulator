@@ -54,14 +54,16 @@ for arg in "$@"; do
 	i=$((i + 1))
 done
 
-hostdir=$(cd "$stage"; pwd -W 2>/dev/null || pwd) # Windows path under Git Bash
-MSYS_NO_PATHCONV=1 docker run --rm -v "$hostdir:/stage" -w /stage \
-	-e SIZE="$size" -e LIST="$list" ubuntu:24.04 bash -c '
+# Builds sd.img in the current directory from files/ ($SIZE, $LIST).
+# The MBR (one FAT32-LBA partition, type 0x0C, from sector 2048 to the
+# end) is written by hand, so no sfdisk is needed.
+build='
 set -eu
-apt-get update -qq >/dev/null
-apt-get install -y -qq dosfstools mtools fdisk >/dev/null
 truncate -s ${SIZE}M sd.img
-echo "2048,,c" | sfdisk -q sd.img
+le32() { printf "%b" "$(printf "\\\\x%02x\\\\x%02x\\\\x%02x\\\\x%02x" $(($1 & 255)) $((($1 >> 8) & 255)) $((($1 >> 16) & 255)) $((($1 >> 24) & 255)))"; }
+{ printf "\\x00\\xfe\\xff\\xff\\x0c\\xfe\\xff\\xff"; le32 2048; le32 $((SIZE * 2048 - 2048)); } |
+	dd of=sd.img bs=1 seek=446 conv=notrunc status=none
+printf "\\x55\\xaa" | dd of=sd.img bs=1 seek=510 conv=notrunc status=none
 mkfs.vfat -F 32 -n WIIUSD --offset 2048 sd.img $(( (SIZE - 1) * 1024 )) >/dev/null
 export MTOOLS_SKIP_CHECK=1
 for entry in $LIST; do
@@ -78,6 +80,18 @@ for entry in $LIST; do
 done
 mdir -/ -i sd.img@@1M ::/
 '
+
+if command -v mkfs.vfat >/dev/null && command -v mcopy >/dev/null; then
+	# Native, e.g. MSYS2 with dosfstools and mingw-w64-ucrt-x86_64-mtools
+	(cd "$stage" && SIZE="$size" LIST="$list" bash -c "$build")
+else
+	hostdir=$(cd "$stage"; pwd -W 2>/dev/null || pwd) # Windows path under Git Bash
+	MSYS_NO_PATHCONV=1 docker run --rm -v "$hostdir:/stage" -w /stage \
+		-e SIZE="$size" -e LIST="$list" ubuntu:24.04 bash -c "
+apt-get update -qq >/dev/null
+apt-get install -y -qq dosfstools mtools >/dev/null
+$build"
+fi
 
 mkdir -p "$(dirname "$image")"
 mv "$stage/sd.img" "$image"

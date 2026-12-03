@@ -3,10 +3,32 @@
 #include "common/sys.h"
 #include "common/stringutils.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+// Winsock socket handles fit into an int in practice; the server keeps
+// them as int like on Linux.
+#define SHUT_RDWR SD_BOTH
+#define MSG_NOSIGNAL 0
+static int close_socket(int fd) { return closesocket((SOCKET)fd); }
+static int open_socket() {
+	static bool initialized = false;
+	if (!initialized) {
+		WSADATA data;
+		if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return -1;
+		initialized = true;
+	}
+	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	return s == INVALID_SOCKET ? -1 : (int)s;
+}
+#else
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+static int close_socket(int fd) { return close(fd); }
+static int open_socket() { return socket(AF_INET, SOCK_STREAM, 0); }
+#endif
 
 #include <cstring>
 #include <cstdlib>
@@ -62,7 +84,7 @@ DebugServer::~DebugServer() {
 	stopping = true;
 	if (listenfd >= 0) {
 		shutdown(listenfd, SHUT_RDWR);
-		close(listenfd);
+		close_socket(listenfd);
 	}
 	int fd = clientfd.exchange(-1);
 	if (fd >= 0) {
@@ -75,11 +97,11 @@ DebugServer::~DebugServer() {
 }
 
 bool DebugServer::start() {
-	listenfd = socket(AF_INET, SOCK_STREAM, 0);
+	listenfd = open_socket();
 	if (listenfd < 0) return false;
 
 	int one = 1;
-	setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
 
 	sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -88,7 +110,7 @@ bool DebugServer::start() {
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // 127.0.0.1 only
 
 	if (bind(listenfd, (sockaddr *)&addr, sizeof(addr)) < 0 || listen(listenfd, 1) < 0) {
-		close(listenfd);
+		close_socket(listenfd);
 		listenfd = -1;
 		return false;
 	}
@@ -99,7 +121,7 @@ bool DebugServer::start() {
 
 void DebugServer::acceptLoop() {
 	while (!stopping) {
-		int fd = accept(listenfd, nullptr, nullptr);
+		int fd = (int)accept(listenfd, nullptr, nullptr);
 		if (fd < 0) {
 			if (stopping) break;
 			continue;
@@ -163,7 +185,7 @@ void DebugServer::handleClient(int fd) {
 
 	std::lock_guard<std::mutex> guard(mutex);
 	clientfd = -1;
-	close(fd);
+	close_socket(fd);
 	queue.clear();
 }
 

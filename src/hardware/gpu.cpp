@@ -6,7 +6,7 @@
 #include "common/endian.h"
 
 #include <cstring>
-#include <sys/stat.h>
+#include "common/platform.h"
 
 
 static const std::chrono::microseconds VSYNC_INTERVAL(16667); // 60 Hz
@@ -1381,7 +1381,7 @@ void GPUController::on_flip(int screen) {
 	}
 	if (hash == last_dump_hash[screen]) return;
 	
-	mkdir("logs/scanout", 0755);
+	platform_mkdir("logs/scanout");
 	std::string path = StringUtils::format(
 		"logs/scanout/%s_%03i%s.png", screen == 0 ? "tv" : "drc", dump_count[screen], tiled ? "_tiled_raw" : ""
 	);

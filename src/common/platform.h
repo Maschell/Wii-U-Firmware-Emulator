@@ -1,0 +1,54 @@
+#pragma once
+
+// Platform layer: the few things that differ between Linux and native
+// Windows (MinGW-w64, UCRT64).
+
+#include <cstddef>
+#include <cstdint>
+
+#ifdef _WIN32
+#include <io.h>
+#include <direct.h>
+#include <fcntl.h>
+#else
+#include <unistd.h>
+#include <fcntl.h>
+#endif
+
+
+// The JIT emits x86-64 code for the System V calling convention: the CPU
+// object comes in RDI, arguments in RDI/RSI/RDX/RCX, RDI and RSI may be
+// clobbered by a callee, no shadow space. On Windows the default is the
+// Microsoft convention (RCX/RDX/R8/R9, 32 bytes shadow space, RDI/RSI and
+// XMM6-15 callee-saved). Every C++ function that generated code calls or
+// jumps to, and the function pointer type that calls into generated code,
+// is therefore declared with JIT_ABI. GCC then generates the System V entry
+// and handles the transition to the Microsoft convention itself (saving
+// RDI/RSI/XMM6-15 around calls into the JIT, shadow space for calls from a
+// helper into normal code).
+#if defined(_WIN32) && defined(__x86_64__)
+#define JIT_ABI __attribute__((sysv_abi))
+#else
+#define JIT_ABI
+#endif
+
+
+// Memory for generated code (read, write and execute).
+void *exec_alloc(size_t size);
+void exec_free(void *ptr, size_t size);
+
+
+// Opens a file with O_BINARY on Windows (no newline translation).
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
+int platform_mkdir(const char *path);
+
+
+#ifdef _WIN32
+// Positional read/write without moving a shared file offset (like POSIX).
+long long pread(int fd, void *buf, size_t count, uint64_t offset);
+long long pwrite(int fd, const void *buf, size_t count, uint64_t offset);
+int fsync(int fd);
+#endif

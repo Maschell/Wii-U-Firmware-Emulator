@@ -6,7 +6,7 @@
 
 #include "common/exceptions.h"
 
-#include <sys/mman.h>
+#include "common/platform.h"
 
 #include <cstring>
 
@@ -15,20 +15,20 @@
 #define GPR(exp) offsetof(ARMProcessor, core.regs) + 4 * (exp)
 
 
-static void undefinedInstr(ARMProcessor *cpu) {
+static JIT_ABI void undefinedInstr(ARMProcessor *cpu) {
 	cpu->core.triggerException(ARMCore::UndefinedInstruction);
 }
 
-static void softwareInterrupt(ARMProcessor *cpu) {
+static JIT_ABI void softwareInterrupt(ARMProcessor *cpu) {
 	cpu->core.triggerException(ARMCore::SoftwareInterrupt);
 }
 
-static void throwInstr(ARMThumbInstr instr) {
+static JIT_ABI void throwInstr(ARMThumbInstr instr) {
 	runtime_error("ARM thumb instruction: 0x%04X", instr.value);
 }
 
 template <class T>
-static bool loadMemory(ARMProcessor *cpu, uint32_t addr, uint32_t *ptr) {
+static JIT_ABI bool loadMemory(ARMProcessor *cpu, uint32_t addr, uint32_t *ptr) {
 	T value;
 	if (!cpu->read<T>(addr, &value)) {
 		return false;
@@ -38,7 +38,7 @@ static bool loadMemory(ARMProcessor *cpu, uint32_t addr, uint32_t *ptr) {
 }
 
 template <class T>
-static bool storeMemory(ARMProcessor *cpu, uint32_t addr, uint32_t value) {
+static JIT_ABI bool storeMemory(ARMProcessor *cpu, uint32_t addr, uint32_t value) {
 	return cpu->write<T>(addr, value);
 }
 

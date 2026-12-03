@@ -5,7 +5,7 @@
 
 #include "common/exceptions.h"
 
-#include <sys/mman.h>
+#include "common/platform.h"
 
 #include <cstring>
 
@@ -26,7 +26,7 @@ static uint32_t genmask(int start, int end) {
 }
 
 
-void executeInstr(PPCProcessor *cpu, PPCInstruction instr) {
+JIT_ABI void executeInstr(PPCProcessor *cpu, PPCInstruction instr) {
 	#if STATS
 	cpu->jit.instrsExecuted--;
 	#endif
@@ -34,18 +34,18 @@ void executeInstr(PPCProcessor *cpu, PPCInstruction instr) {
 	instr.execute(cpu);
 }
 
-void throwInstr(PPCProcessor *cpu, PPCInstruction instr) {
+JIT_ABI void throwInstr(PPCProcessor *cpu, PPCInstruction instr) {
 	runtime_error("PPC instruction: 0x%08X (at 0x%08X)", instr.value, cpu->core.pc);
 }
 
 #if METRICS
-void updateMetrics(PPCProcessor *cpu, PPCInstruction instr) {
+JIT_ABI void updateMetrics(PPCProcessor *cpu, PPCInstruction instr) {
 	cpu->metrics.update(instr);
 }
 #endif
 
 template <class T>
-static bool loadMemory(PPCProcessor *cpu, uint32_t addr, uint32_t *ptr) {
+static JIT_ABI bool loadMemory(PPCProcessor *cpu, uint32_t addr, uint32_t *ptr) {
 	T value;
 	if (!cpu->read<T>(addr, &value)) {
 		return false;
@@ -55,11 +55,11 @@ static bool loadMemory(PPCProcessor *cpu, uint32_t addr, uint32_t *ptr) {
 }
 
 template <class T>
-static bool storeMemory(PPCProcessor *cpu, uint32_t addr, uint32_t value) {
+static JIT_ABI bool storeMemory(PPCProcessor *cpu, uint32_t addr, uint32_t value) {
 	return cpu->write<T>(addr, value);
 }
 
-bool storeLong(PPCProcessor *cpu, uint32_t addr, uint64_t value) {
+JIT_ABI bool storeLong(PPCProcessor *cpu, uint32_t addr, uint64_t value) {
 	return cpu->write<uint64_t>(addr, value);
 }
 
