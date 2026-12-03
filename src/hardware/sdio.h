@@ -14,6 +14,16 @@ public:
 	
 	virtual Buffer read(uint64_t offset, uint32_t size) = 0;
 
+	// Writes whole 512 byte blocks; returns false if nothing was written
+	// (write protected, out of range or not supported by the card).
+	virtual bool write(uint64_t offset, const uint8_t *data, uint32_t size);
+	virtual void flush() {}
+
+	// Only used for sd cards (sdio0): card detect / write protect pins
+	virtual bool isPresent() { return false; }
+	virtual bool isWriteProtected() { return true; }
+	virtual bool isInRange(uint64_t offset, uint32_t size) { return true; }
+
 	union CardSpecificData {
 		struct {
 			uint32_t tran_speed : 8;
@@ -109,9 +119,14 @@ public:
 		SELECT_CARD = 7,
 		SEND_IF_COND = 8,
 		SEND_CSD = 9,
+		STOP_TRANSMISSION = 12,
 		SEND_STATUS = 13,
 		SET_BLOCKLEN = 16,
+		READ_SINGLE_BLOCK = 17,
 		READ_MULTIPLE_BLOCK = 18,
+		SET_BLOCK_COUNT = 23,
+		WRITE_BLOCK = 24,
+		WRITE_MULTIPLE_BLOCK = 25,
 		IO_RW_DIRECT = 52,
 		APP_CMD = 55
 	};
@@ -119,7 +134,9 @@ public:
 	enum AppCommand {
 		SET_BUS_WIDTH = 6,
 		SD_STATUS = 13,
-		SD_SEND_OP_COND = 41
+		SD_SEND_OP_COND = 41,
+		SET_CLR_CARD_DETECT = 42,
+		SEND_SCR = 51
 	};
 	
 	enum State {
@@ -151,6 +168,17 @@ private:
 	
 	uint8_t read_register(int function, int address);
 	void write_register(int function, int address, uint8_t value);
+	
+	// Data transfers of the sd card (sdio0) via SDMA
+	void read_blocks(uint32_t count);
+	void write_blocks(uint32_t count);
+	void send_data(const uint8_t *data, uint32_t size);
+	uint32_t transfer_blocks();
+	uint32_t card_status();
+	bool is_sd_card();
+	
+	uint32_t card_errors; // error bits for the next R1 response
+	uint32_t predefined_count; // CMD23
 	
 	PhysicalMemory *physmem;
 	SDIOCard *card;
