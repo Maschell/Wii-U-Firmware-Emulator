@@ -11,7 +11,7 @@ ifeq ($(OS),Windows_NT)
 #   may write below RSP
 # - static, so main.exe runs without the MSYS2 DLLs in PATH
 FLAGS += -D_FILE_OFFSET_BITS=64 -D__USE_MINGW_ANSI_STDIO=1 -mno-red-zone
-LIBS += -ltermcap -lws2_32 -lcrypt32 -static
+LIBS += -ltermcap -lws2_32 -lcrypt32 -lgdi32 -luser32 -static
 endif
 
 LDFLAGS = $(FLAGS) -pthread

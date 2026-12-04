@@ -11,6 +11,7 @@
 #include "debugger/dsp.h"
 #include "debugger/debugserver.h"
 #include "debugger/scanout.h"
+#include "debugger/livewindow.h"
 
 #include "physicalmemory.h"
 #include "config.h"
@@ -122,6 +123,7 @@ private:
 	void ipc(ArgParser *parser);
 	void hardware(ArgParser *parser);
 	void screenshot(ArgParser *parser);
+	void drawlog(ArgParser *parser);
 	void pad(ArgParser *parser);
 	void button(ArgParser *parser);
 	
@@ -145,6 +147,7 @@ private:
 	std::deque<std::string> scriptLines;      // --script
 	std::unique_ptr<DebugServer> server;      // --debug-port
 	ScanoutCapture scanout;
+	LiveWindow window;                        // --window
 	std::atomic<uint32_t> runGeneration;      // cancels stale "run <n>s" timers
 	std::vector<std::pair<Processor *, uint32_t>> tempBreakpoints; // continue-until
 };

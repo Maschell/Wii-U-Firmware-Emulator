@@ -18,6 +18,7 @@ Options::Options() {
 	dumpMode = ImageFile::MODE_OVERLAY;
 	blankStorage = false;
 	scanoutDump = false;
+	window = false;
 	rtcPowerLoss = false;
 }
 
@@ -51,6 +52,7 @@ bool Options::parse(int argc, const char *argv[]) {
 		else if (strcmp(arg, "--dumps-write-through") == 0) dumpMode = ImageFile::MODE_WRITE_THROUGH;
 		else if (strcmp(arg, "--blank-storage") == 0) blankStorage = true;
 		else if (strcmp(arg, "--scanout-dump") == 0) scanoutDump = true;
+		else if (strcmp(arg, "--window") == 0) window = true;
 		else if (strcmp(arg, "--rtc-power-loss") == 0) rtcPowerLoss = true;
 		else if (strcmp(arg, "--otp") == 0 && hasValue) {
 			otpFile = argv[++i];
@@ -126,6 +128,8 @@ void Options::printUsage(const char *program) {
 		"    --log-dir <dir>        folder for the logs and scanout dumps (default\n"
 		"                           logs, with --console <console>/logs)\n"
 		"    --scanout-dump         dump the TV/DRC scanout into <log dir>/scanout/\n"
+		"    --window               show the TV and GamePad picture in a window, the\n"
+		"                           keyboard drives the GamePad (Windows only)\n"
 		"    --rtc-power-loss       the RTC lost its battery power before this power\n"
 		"                           on (boot0 then loads boot1 from the SD card)\n"
 		"    --otp <file>           the console's OTP (default <console>/otp.bin)\n",

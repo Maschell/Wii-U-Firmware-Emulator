@@ -138,12 +138,14 @@ static void swap_bytes(uint8_t *data, uint32_t size, uint32_t endian) {
 	}
 }
 
-// Scissor register pair: x in bits 0-14, y in bits 16-30
-static void intersect(int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1, uint32_t tl, uint32_t br) {
-	*x0 = std::max(*x0, (int32_t)(tl & 0x7FFF));
-	*y0 = std::max(*y0, (int32_t)((tl >> 16) & 0x7FFF));
-	*x1 = std::min(*x1, (int32_t)(br & 0x7FFF));
-	*y1 = std::min(*y1, (int32_t)((br >> 16) & 0x7FFF));
+// Scissor register pair: x in the low, y in the high half. The screen scissor has 15 bit coordinates, the others 14 bit ones (bit 31
+// of the window, generic and viewport scissor TL is WINDOW_OFFSET_DISABLE)
+// [R: Mesa r600d.h, S_028030/S_028204/S_028240/S_028250]
+static void intersect(int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1, uint32_t tl, uint32_t br, uint32_t mask) {
+	*x0 = std::max(*x0, (int32_t)(tl & mask));
+	*y0 = std::max(*y0, (int32_t)((tl >> 16) & mask));
+	*x1 = std::min(*x1, (int32_t)(br & mask));
+	*y1 = std::min(*y1, (int32_t)((br >> 16) & mask));
 }
 
 
@@ -234,6 +236,8 @@ void GPURenderer::reset() {
 	shader.reset();
 	warned.clear();
 	draw_count = 0;
+	log_budget = DRAW_LOG_LIMIT;
+	logging = false;
 	total_pixels = 0;
 	total_time = 0;
 }
@@ -246,20 +250,27 @@ void GPURenderer::warn_once(uint32_t key, const char *message) {
 	}
 }
 
+void GPURenderer::log_draws(uint32_t count) {
+	log_budget = count;
+}
+
 void GPURenderer::log_draw(const Draw &draw) {
-	if (draw_count >= DRAW_LOG_LIMIT) return;
+	logging = log_budget > 0;
+	if (!logging) return;
+	log_budget--;
 	Logger::info(
 		"GPU draw %i: prim 0x%X, %i vertices, %i instances%s, vs 0x%08X ps 0x%08X fs 0x%08X, "
 		"cb0 base 0x%08X size 0x%08X info 0x%08X, target mask 0x%08X, color control 0x%08X, "
 		"blend 0x%08X, depth control 0x%08X info 0x%08X render 0x%08X, mode 0x%08X, vte 0x%08X, "
-		"viewport %f %f %f %f, ps inputs %i",
+		"viewport %f %f %f %f, scissor %i %i %i %i, shader mask 0x%08X, ps exports 0x%08X, ps inputs %i",
 		draw_count, regs[VGT_PRIMITIVE_TYPE / 4], draw.count, draw.instances,
 		std::string(draw.indexed ? ", indexed" : ""), vs_program, ps_program, context.fetch_program,
 		regs[CB_COLOR0_BASE / 4] << 8, regs[CB_COLOR0_SIZE / 4], regs[CB_COLOR0_INFO / 4],
 		regs[CB_TARGET_MASK / 4], regs[CB_COLOR_CONTROL / 4], regs[CB_BLEND0_CONTROL / 4],
 		regs[DB_DEPTH_CONTROL / 4], regs[DB_DEPTH_INFO / 4], regs[DB_RENDER_CONTROL / 4],
 		regs[PA_SU_SC_MODE_CNTL / 4], regs[PA_CL_VTE_CNTL / 4],
-		viewport[0], viewport[1], viewport[2], viewport[3], ps_input_count
+		viewport[0], viewport[1], viewport[2], viewport[3], scissor.x0, scissor.y0, scissor.x1, scissor.y1,
+		regs[CB_SHADER_MASK / 4], regs[SQ_PGM_EXPORTS_PS / 4], ps_input_count
 	);
 }
 
@@ -368,10 +379,10 @@ void GPURenderer::setup_state() {
 
 	// Scissor: screen, window, generic and viewport scissor together
 	int32_t x0 = 0, y0 = 0, x1 = 0x4000, y1 = 0x4000;
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_SCREEN_SCISSOR_TL / 4], regs[PA_SC_SCREEN_SCISSOR_BR / 4]);
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_WINDOW_SCISSOR_TL / 4], regs[PA_SC_WINDOW_SCISSOR_BR / 4]);
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_GENERIC_SCISSOR_TL / 4], regs[PA_SC_GENERIC_SCISSOR_BR / 4]);
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_VPORT_SCISSOR_0_TL / 4], regs[PA_SC_VPORT_SCISSOR_0_BR / 4]);
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_SCREEN_SCISSOR_TL / 4], regs[PA_SC_SCREEN_SCISSOR_BR / 4], 0x7FFF);
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_WINDOW_SCISSOR_TL / 4], regs[PA_SC_WINDOW_SCISSOR_BR / 4], 0x3FFF);
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_GENERIC_SCISSOR_TL / 4], regs[PA_SC_GENERIC_SCISSOR_BR / 4], 0x3FFF);
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_VPORT_SCISSOR_0_TL / 4], regs[PA_SC_VPORT_SCISSOR_0_BR / 4], 0x3FFF);
 	scissor.x0 = x0;
 	scissor.y0 = y0;
 	scissor.x1 = x1;
@@ -533,7 +544,7 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 					continue;
 				}
 				it = cache.emplace(index, vertex).first;
-				if (draw_count <= DRAW_LOG_LIMIT && stat_vertices.size() < 400) {
+				if (logging && stat_vertices.size() < 400) {
 					stat_vertices += StringUtils::format(" (%f %f %f)", vertex.x, vertex.y, vertex.z);
 				}
 			}
@@ -575,7 +586,7 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 		rasterize();
 	}
 
-	if (draw_count <= DRAW_LOG_LIMIT) {
+	if (logging) {
 		Logger::info(
 			"GPU draw %i: %i pixels, %i writes, first color %08X %08X %08X %08X, vertices%s",
 			draw_count - 1, stat_pixels, stat_writes, stat_color.v[0], stat_color.v[1],

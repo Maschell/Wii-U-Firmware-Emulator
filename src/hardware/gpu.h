@@ -125,6 +125,8 @@ public:
 	bool busy();
 	bool check_interrupts();
 
+	void log_draws(uint32_t count) { renderer.log_draws(count); }
+
 private:
 	enum Opcode {
 		PM4_NOP = 0x10,
@@ -299,6 +301,8 @@ public:
 	void write(uint32_t addr, uint32_t value);
 
 	bool check_interrupts();
+
+	void log_draws(uint32_t count) { pm4.log_draws(count); }
 
 private:
 	PhysicalMemory *physmem;
@@ -530,6 +534,9 @@ public:
 
 	// Surface addressing as set by GB_TILING_CONFIG
 	GPUTiling tiling_info();
+
+	// Logs the state and result of the next draws
+	void log_draws(uint32_t count);
 
 private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);

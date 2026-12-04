@@ -1315,6 +1315,10 @@ DCController::Surface GPUController::scanout_surface(int screen) {
 	return screen == 0 ? dc0.surface() : dc1.surface();
 }
 
+void GPUController::log_draws(uint32_t count) {
+	cp.log_draws(count);
+}
+
 GPUTiling GPUController::tiling_info() {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	return tiling;

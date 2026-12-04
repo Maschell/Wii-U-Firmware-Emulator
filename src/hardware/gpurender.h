@@ -48,6 +48,9 @@ public:
 
 	void draw(const uint32_t *regs, const Draw &draw);
 
+	// Logs the state and result of the next draws
+	void log_draws(uint32_t count);
+
 private:
 	void draw_triangles(const uint32_t *regs, const Draw &draw);
 	struct Vertex {
@@ -191,6 +194,8 @@ private:
 	std::mutex warn_mutex;
 
 	uint32_t draw_count;
+	uint32_t log_budget; // draws that are still logged
+	bool logging; // of the current draw
 	uint64_t total_pixels; // statistics of all draws
 	double total_time; // seconds
 

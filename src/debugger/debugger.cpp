@@ -92,6 +92,7 @@ const char *HELP_TEXT =
 	"    thread <id>\n"
 	"    hardware\n"
 	"    screenshot tv/drc <file.png>  // tiled surfaces: raw dump\n"
+	"    drawlog <count>               // log the next draws of the GPU\n"
 	"    ipc\n"
 	"\n"
 	"Input:\n"
@@ -158,7 +159,8 @@ bool ArgParser::integer(uint32_t *value) {
 
 
 Debugger::Debugger(Emulator *emulator) :
-	scanout(&emulator->physmem, &emulator->hardware.gpu, emulator->options.logFile("scanout"))
+	scanout(&emulator->physmem, &emulator->hardware.gpu, emulator->options.logFile("scanout")),
+	window(&scanout, &emulator->hardware.drh)
 {
 	this->emulator = emulator;
 	
@@ -212,6 +214,10 @@ Debugger::Debugger(Emulator *emulator) :
 			Sys::out->write("Failed to start the debug server on port %i\n", emulator->options.debugPort);
 			server.reset();
 		}
+	}
+
+	if (emulator->options.window) {
+		window.start();
 	}
 }
 
@@ -404,6 +410,7 @@ void Debugger::processCommand(std::string command, ArgParser *args) {
 	else if (command == "devices") devices(args);
 	else if (command == "hardware") hardware(args);
 	else if (command == "screenshot") screenshot(args);
+	else if (command == "drawlog") drawlog(args);
 	else if (command == "pad") pad(args);
 	else if (command == "button") button(args);
 	else if (command == "ipc") ipc(args);
@@ -1229,6 +1236,15 @@ void Debugger::screenshot(ArgParser *args) {
 	std::string message;
 	scanout.screenshot(screen == "tv" ? 0 : 1, path, &message);
 	Sys::out->write("%s\n", message);
+}
+
+void Debugger::drawlog(ArgParser *args) {
+	uint32_t count;
+	if (!args->integer(&count)) return;
+	if (!args->finish()) return;
+
+	emulator->hardware.gpu.log_draws(count);
+	Sys::out->write("Logging the next %i draws.\n", count);
 }
 
 struct PadButton {

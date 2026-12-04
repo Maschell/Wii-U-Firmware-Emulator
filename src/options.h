@@ -65,6 +65,9 @@ public:
 	// change
 	bool scanoutDump;
 
+	// Show the TV and GamePad picture in a window (--window)
+	bool window;
+
 	// The battery backed RTC lost its supply before this power on, so its
 	// registers come up in their reset state (boot0 then boots from SD)
 	bool rtcPowerLoss;
