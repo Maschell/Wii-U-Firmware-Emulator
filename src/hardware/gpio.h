@@ -1,7 +1,7 @@
 
 #pragma once
 
-#include "common/buffer.h"
+#include "common/imagefile.h"
 #include "hardware/i2c.h"
 
 #include <cstdint>
@@ -10,6 +10,8 @@
 class Hardware;
 
 
+// The EEPROM keeps its contents while the console is off, they are backed by
+// files/seeprom.bin (256 words of 16 bits).
 class SEEPROMController {
 public:
 	enum State {
@@ -19,7 +21,9 @@ public:
 		WRITE_DELAY,
 		DELAY
 	};
-	
+
+	SEEPROMController(ImageFile::Mode mode);
+
 	void reset();
 	void update();
 	void write(bool value);
@@ -36,8 +40,8 @@ private:
 	uint16_t value;
 	bool pin;
 	
-	Buffer buffer;
-	uint16_t *data;
+	ImageFile image;
+	uint16_t data[256];
 };
 
 
@@ -66,7 +70,9 @@ public:
 		PIN_DEBUG7 = 23,
 		PIN_TOUCAN = 31
 	};
-	
+
+	GPIOCommon(ImageFile::Mode seeprom_mode);
+
 	void reset();
 	
 	uint32_t read();

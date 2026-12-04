@@ -10,7 +10,8 @@ Options::Options() {
 	autorun = false;
 	statusInterval = 0;
 	debugPort = 0;
-	sdMode = SD_OVERLAY;
+	sdMode = ImageFile::MODE_OVERLAY;
+	dumpMode = ImageFile::MODE_OVERLAY;
 	scanoutDump = false;
 }
 
@@ -32,8 +33,9 @@ bool Options::parse(int argc, const char *argv[]) {
 		else if (strcmp(arg, "--sd") == 0 && hasValue) {
 			sdImage = argv[++i];
 		}
-		else if (strcmp(arg, "--sd-readonly") == 0) sdMode = SD_READONLY;
-		else if (strcmp(arg, "--sd-write-through") == 0) sdMode = SD_WRITE_THROUGH;
+		else if (strcmp(arg, "--sd-readonly") == 0) sdMode = ImageFile::MODE_READONLY;
+		else if (strcmp(arg, "--sd-write-through") == 0) sdMode = ImageFile::MODE_WRITE_THROUGH;
+		else if (strcmp(arg, "--dumps-write-through") == 0) dumpMode = ImageFile::MODE_WRITE_THROUGH;
 		else if (strcmp(arg, "--scanout-dump") == 0) scanoutDump = true;
 		else {
 			return false;
@@ -53,6 +55,9 @@ void Options::printUsage(const char *program) {
 		"                           (writes go into <image>.overlay)\n"
 		"    --sd-readonly          the SD card is write protected\n"
 		"    --sd-write-through     write directly into the SD image (dangerous)\n"
+		"    --dumps-write-through  write directly into files/slc.bin, slccmpt.bin,\n"
+		"                           mlc.bin and seeprom.bin (dangerous; by default\n"
+		"                           writes go into <dump>.overlay)\n"
 		"    --scanout-dump         dump the TV/DRC scanout into logs/scanout/\n",
 		std::string(program)
 	);

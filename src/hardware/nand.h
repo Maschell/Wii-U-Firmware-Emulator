@@ -1,6 +1,8 @@
 
 #pragma once
 
+#include "common/imagefile.h"
+
 #include <cstdint>
 
 
@@ -18,7 +20,7 @@ public:
 		NAND_ECCBUF = 0x14
 	};
 	
-	void prepare(PhysicalMemory *physmem, uint8_t *slc, uint8_t *slccmpt);
+	void prepare(PhysicalMemory *physmem, ImageFile *slc, ImageFile *slccmpt);
 	void reset();
 	
 	void set_bank(bool cmpt);
@@ -35,6 +37,7 @@ private:
 	
 	void process_ctrl(uint32_t value);
 	void process_command(int command, int length);
+	bool check_page(uint32_t length);
 	
 	bool interrupt;
 	
@@ -48,10 +51,10 @@ private:
 	uint32_t pagenum;
 	uint32_t pageoff;
 	
-	uint8_t *slc;
-	uint8_t *slccmpt;
-	
-	uint8_t *file;
+	ImageFile *slc;
+	ImageFile *slccmpt;
+
+	ImageFile *file;
 	
 	PhysicalMemory *physmem;
 };
@@ -71,8 +74,10 @@ public:
 		NAND_BANKS_END = 0xD010100
 	};
 	
-	NANDController(PhysicalMemory *physmem);
-	~NANDController();
+	// A page has 0x800 bytes of data and 0x40 bytes of spare area
+	static const uint32_t PAGE_SIZE = 0x840;
+
+	NANDController(PhysicalMemory *physmem, ImageFile::Mode mode);
 	
 	void reset();
 	
@@ -87,6 +92,6 @@ private:
 	NANDBank main;
 	NANDBank banks[8];
 	
-	uint8_t *slc;
-	uint8_t *slccmpt;
+	ImageFile slc;
+	ImageFile slccmpt;
 };

@@ -14,10 +14,7 @@ static SDIOCard *create_sd_card(const Options &options) {
 		return new DummyCard();
 	}
 	
-	SDImageCard::Mode mode = SDImageCard::MODE_OVERLAY;
-	if (options.sdMode == Options::SD_READONLY) mode = SDImageCard::MODE_READONLY;
-	else if (options.sdMode == Options::SD_WRITE_THROUGH) mode = SDImageCard::MODE_WRITE_THROUGH;
-	return new SDImageCard(options.sdImage, mode);
+	return new SDImageCard(options.sdImage, options.sdMode);
 }
 
 
@@ -28,7 +25,7 @@ Hardware::Hardware(Emulator *emulator) :
 	pi(&emulator->physmem),
 	aes(&emulator->physmem),
 	sha(&emulator->physmem),
-	nand(&emulator->physmem),
+	nand(&emulator->physmem, emulator->options.dumpMode),
 	gpu(&emulator->physmem, &clock),
 
 	odd(&clock),
@@ -47,7 +44,7 @@ Hardware::Hardware(Emulator *emulator) :
 	
 	sdio0(&emulator->physmem, create_sd_card(emulator->options)),
 	sdio1(&emulator->physmem, new BCM43362Card()),
-	sdio2(&emulator->physmem, new MLCCard()),
+	sdio2(&emulator->physmem, new MLCCard(emulator->options.dumpMode)),
 	sdio3(&emulator->physmem, new DummyCard())
 {
 	ehci2.attach(0, &drh);

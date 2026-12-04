@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/imagefile.h"
+
 #include <string>
 
 
@@ -7,10 +9,6 @@
 // emulator, which hands them to the components that need them.
 class Options {
 public:
-	enum SDMode {
-		SD_OVERLAY, SD_READONLY, SD_WRITE_THROUGH
-	};
-
 	Options();
 
 	// Returns false if the command line is invalid
@@ -33,7 +31,12 @@ public:
 	// overlay = copy-on-write into <image>.overlay, readonly = the card is
 	// write protected, write-through = writes go into the image
 	std::string sdImage;
-	SDMode sdMode;
+	ImageFile::Mode sdMode;
+
+	// How writes to the console's own storage (files/slc.bin, slccmpt.bin,
+	// mlc.bin, seeprom.bin) are handled: overlay = copy-on-write into
+	// <dump>.overlay, write-through = writes go into the dumps
+	ImageFile::Mode dumpMode;
 
 	// Dump the TV and DRC scanout surfaces into logs/scanout/ when they
 	// change

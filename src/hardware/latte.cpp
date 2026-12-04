@@ -33,6 +33,7 @@ uint32_t OTPController::read(int bank, int index) {
 LatteController::LatteController(Emulator *emulator) :
 	i2c(&smc, false),
 	i2c_ppc(&hdmi, true),
+	gpio_common(emulator->options.dumpMode),
 	gpio_latte(&hdmi),
 	gpio(&gpio_common),
 	gpio2(&gpio_latte)

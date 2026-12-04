@@ -1,9 +1,7 @@
 
 #include "hardware/sdio.h"
 #include "common/logger.h"
-#include "common/memorymappedfile.h"
 #include "common/exceptions.h"
-#include "common/platform.h"
 #include "physicalmemory.h"
 #include "hardware.h"
 
@@ -39,38 +37,47 @@ SDIOCard::SDIOCard() : csd() {
 
 SDIOCard::~SDIOCard() {}
 
-MLCCard::MLCCard() {
-	if (!platform_file_size("files/mlc.bin", &size)) {
-		runtime_error("Failed to open \"files/mlc.bin\"");
-	}
-
-	is_32gb = size >= 0x1DB800000;
+// 32GB consoles use different eMMC chips with slightly different sizes, so
+// the dump is used with its real size.
+//
+// The card does not implement flush(): the controller calls it after every
+// write command, and an fsync of the large overlay each time would slow the
+// emulation down. Written data is in the host's page cache immediately (it
+// survives a crash or kill of the emulator) and is synced on exit.
+MLCCard::MLCCard(ImageFile::Mode mode) :
+	image("files/mlc.bin", mode, 512)
+{
+	is_32gb = image.get_size() >= 0x1DB800000;
 
 	csd.csize_lo = is_32gb ? 0xFFFF : 0x3FFF;
-
-	// 32GB consoles use different eMMC chips with slightly different sizes,
-	// so the dump is mapped with its real size.
-	data = memory_mapped_file_open("files/mlc.bin", size);
-}
-
-MLCCard::~MLCCard() {
-	memory_mapped_file_close(data, size);
 }
 
 Buffer MLCCard::read(uint64_t offset, uint32_t length) {
-	if (offset >= size || length > size - offset) {
+	Buffer buffer(length);
+	if (!image.is_in_range(offset, length)) {
 		// [HACK] The eMMC would report OUT_OF_RANGE. The current dump is
 		// incomplete, so reads past its end return zeros until a complete
 		// dump is available.
 		Logger::warning("MLC read beyond end of dump: offset 0x%X, size 0x%X", offset, length);
-		Buffer buffer(length);
 		memset(buffer.get(), 0, length);
+		uint64_t size = image.get_size();
 		if (offset < size) {
-			memcpy(buffer.get(), data + offset, size - offset);
+			image.read(offset, buffer.get(), size - offset);
 		}
 		return buffer;
 	}
-	return Buffer(data + offset, length, Buffer::CreateCopy);
+	image.read(offset, buffer.get(), length);
+	return buffer;
+}
+
+bool MLCCard::write(uint64_t offset, const uint8_t *data, uint32_t length) {
+	if (!image.is_in_range(offset, length)) {
+		// Past the end of the incomplete dump (see read), nothing to write
+		// into
+		Logger::warning("MLC write beyond end of dump ignored: offset 0x%X, size 0x%X", offset, length);
+		return false;
+	}
+	return image.write(offset, data, length);
 }
 
 

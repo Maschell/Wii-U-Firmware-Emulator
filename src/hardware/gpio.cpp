@@ -1,15 +1,22 @@
 
 #include "common/logger.h"
-#include "common/fileutils.h"
+#include "common/exceptions.h"
 #include "common/endian.h"
 #include "hardware/gpio.h"
 #include "hardware.h"
 
 
+SEEPROMController::SEEPROMController(ImageFile::Mode mode) :
+	image("files/seeprom.bin", mode, sizeof(uint16_t))
+{
+	if (image.get_size() != sizeof(data)) {
+		runtime_error("files/seeprom.bin must be %i bytes", sizeof(data));
+	}
+}
+
 void SEEPROMController::reset() {
-	buffer = FileUtils::load("files/seeprom.bin");
-	data = (uint16_t *)buffer.get();
-	
+	image.read(0, data, sizeof(data));
+
 	state = LISTEN;
 	
 	cycles = 11;
@@ -92,10 +99,13 @@ void SEEPROMController::handle_command() {
 
 void SEEPROMController::handle_write() {
 	data[offset] = Endian::swap16(value);
+	image.write(offset * sizeof(uint16_t), &data[offset], sizeof(uint16_t));
 	state = WRITE_DELAY;
 	cycles = 2;
 }
 
+
+GPIOCommon::GPIOCommon(ImageFile::Mode seeprom_mode) : seeprom(seeprom_mode) {}
 
 void GPIOCommon::reset() {
 	seeprom.reset();

@@ -5,13 +5,10 @@
 
 #include "physicalmemory.h"
 
-#include "common/memorymappedfile.h"
-#include "common/exceptions.h"
-
 #include <cstring>
 
 
-void NANDBank::prepare(PhysicalMemory *physmem, uint8_t *slc, uint8_t *slccmpt) {
+void NANDBank::prepare(PhysicalMemory *physmem, ImageFile *slc, ImageFile *slccmpt) {
 	this->physmem = physmem;
 	this->slc = slc;
 	this->slccmpt = slccmpt;
@@ -94,16 +91,22 @@ void NANDBank::process_command(int command, int length) {
 	if (command == 0x00) {} // Read (1st cycle)
 	else if (command == 0x10) {} // Page program confirm
 	else if (command == 0x30) { // Read (2nd cycle)
-		uint32_t pagebase = pagenum * 0x840;
+		uint64_t pagebase = (uint64_t)pagenum * NANDController::PAGE_SIZE;
+		uint8_t page[0x840 + 0x800];
 		if (length == 0x40) {
-			physmem->write(databuf, file + pagebase + 0x800, 0x40);
+			if (!check_page(0x840)) return;
+			file->read(pagebase + 0x800, page, 0x40);
+			physmem->write(databuf, page, 0x40);
 		}
 		else if (length == 0x840) {
-			physmem->write(eccbuf, file + pagebase + 0x800, 0x40);
-			physmem->write(eccbuf ^ 0x40, file + pagebase + 0x830, 0x10);
-			
-			physmem->write(databuf, file + pagebase + pageoff, 0x800 - pageoff);
-			physmem->write(databuf + 0x800 - pageoff, file + pagebase + 0x840, pageoff);
+			if (!check_page(0x840 + pageoff)) return;
+			file->read(pagebase, page, 0x840 + pageoff);
+
+			physmem->write(eccbuf, page + 0x800, 0x40);
+			physmem->write(eccbuf ^ 0x40, page + 0x830, 0x10);
+
+			physmem->write(databuf, page + pageoff, 0x800 - pageoff);
+			physmem->write(databuf + 0x800 - pageoff, page + 0x840, pageoff);
 		}
 		else {
 			Logger::warning("Read command has invalid size: 0x%X", length);
@@ -116,13 +119,19 @@ void NANDBank::process_command(int command, int length) {
 		physmem->write(databuf, data, 0x40);
 	}
 	else if (command == 0x80) { // Page program
-		uint32_t pagebase = pagenum * 0x840;
-		physmem->read(databuf, file + pagebase + pageoff, 0x800 - pageoff);
-		physmem->read(databuf + 0x800 - pageoff, file + pagebase + 0x840, pageoff);
+		uint64_t pagebase = (uint64_t)pagenum * NANDController::PAGE_SIZE;
+		if (!check_page(0x840 + pageoff)) return;
+		uint8_t data[0x800];
+		physmem->read(databuf, data, 0x800);
+		file->write(pagebase + pageoff, data, 0x800 - pageoff);
+		file->write(pagebase + 0x840, data + 0x800 - pageoff, pageoff);
 	}
 	else if (command == 0x85) { // Copy-back program
-		uint32_t pagebase = pagenum * 0x840;
-		physmem->read(databuf, file + pagebase + 0x800, 0x40);
+		uint64_t pagebase = (uint64_t)pagenum * NANDController::PAGE_SIZE;
+		if (!check_page(0x840)) return;
+		uint8_t spare[0x40];
+		physmem->read(databuf, spare, 0x40);
+		file->write(pagebase + 0x800, spare, 0x40);
 	}
 	else if (command == 0x90) { // Read ID
 		physmem->write<uint16_t>(databuf, 0xECDC);
@@ -136,6 +145,16 @@ void NANDBank::process_command(int command, int length) {
 	}
 }
 
+// Checks that 'length' bytes from the start of the current page are inside
+// the NAND
+bool NANDBank::check_page(uint32_t length) {
+	if (!file->is_in_range((uint64_t)pagenum * NANDController::PAGE_SIZE, length)) {
+		Logger::warning("NAND access beyond the end of the flash: page 0x%X, offset 0x%X", pagenum, pageoff);
+		return false;
+	}
+	return true;
+}
+
 bool NANDBank::check_interrupts() {
 	bool ints = interrupt;
 	interrupt = false;
@@ -143,19 +162,14 @@ bool NANDBank::check_interrupts() {
 }
 
 
-NANDController::NANDController(PhysicalMemory *physmem) {
-	slc = memory_mapped_file_open("files/slc.bin", 0x21000000);
-	slccmpt = memory_mapped_file_open("files/slccmpt.bin", 0x21000000);
-
-	main.prepare(physmem, slc, slccmpt);
+NANDController::NANDController(PhysicalMemory *physmem, ImageFile::Mode mode) :
+	slc("files/slc.bin", mode, PAGE_SIZE),
+	slccmpt("files/slccmpt.bin", mode, PAGE_SIZE)
+{
+	main.prepare(physmem, &slc, &slccmpt);
 	for (int i = 0; i < 8; i++) {
-		banks[i].prepare(physmem, slc, slccmpt);
+		banks[i].prepare(physmem, &slc, &slccmpt);
 	}
-}
-
-NANDController::~NANDController() {
-	memory_mapped_file_close(slc, 0x21000000);
-	memory_mapped_file_close(slccmpt, 0x21000000);
 }
 
 void NANDController::reset() {

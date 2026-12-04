@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common/buffer.h"
+#include "common/imagefile.h"
 
 #include <vector>
 #include <cstdint>
@@ -97,17 +98,20 @@ public:
 };
 
 
+// The eMMC with the MLC file system, backed by files/mlc.bin
 class MLCCard : public SDIOCard {
 public:
-	MLCCard();
-	~MLCCard();
-	
+	MLCCard(ImageFile::Mode mode);
+
 	Buffer read(uint64_t offset, uint32_t size);
-	
+	bool write(uint64_t offset, const uint8_t *data, uint32_t size);
+
+	// Soldered to the board, there is no write protect switch
+	bool is_write_protected() { return false; }
+
 private:
 	bool is_32gb;
-	uint64_t size;
-	uint8_t *data;
+	ImageFile image;
 };
 
 
