@@ -212,6 +212,10 @@ void PPCProcessor::checkInterrupts() {
 	}
 }
 
+void PPCProcessor::resetGatherPipe() {
+	wg->clear_data();
+}
+
 void PPCProcessor::logBATWrite(int spr, uint32_t value) {
 	// The kernel rewrites some BATs on every context switch, so every
 	// register/value pair is only logged once.

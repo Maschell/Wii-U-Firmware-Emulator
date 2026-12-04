@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 
@@ -23,7 +24,10 @@ public:
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
 	
-	void write_data(uint32_t data);
+	// Bytes stored to the gather address, in memory order. Every 32 bytes
+	// are written to memory at the pointer.
+	void write_data(const void *data, size_t size);
+	void clear_data();
 	
 private:
 	PhysicalMemory *physmem;
@@ -34,7 +38,7 @@ private:
 	uint32_t ptr;
 	uint32_t threshold;
 	
-	uint32_t buffer[8];
+	uint8_t buffer[32];
 };
 
 

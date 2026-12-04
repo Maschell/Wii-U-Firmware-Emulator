@@ -565,6 +565,12 @@ void PPCInstr_mtspr(PPCInstruction *instr, PPCProcessor *cpu) {
 		cpu->control->write(cpu->core.regs[instr->rS()]);
 	}
 
+	// A write to WPAR empties the write gather pipe [R: Gekko/Broadway
+	// behavior as emulated by Dolphin, GPFifo::ResetGatherPipe]
+	if (spr == PPCCore::WPAR) {
+		cpu->resetGatherPipe();
+	}
+
 	if (spr == PPCCore::DMAL) {
 		uint32_t dmau = cpu->core.sprs[PPCCore::DMAU];
 		uint32_t dmal = cpu->core.sprs[PPCCore::DMAL];

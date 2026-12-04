@@ -67,7 +67,9 @@ public:
 		
 		if (addr == (core.sprs[PPCCore::WPAR] & ~0x1F)) {
 			if (core.sprs[PPCCore::HID2] & 0x40000000) {
-				wg->write_data(value);
+				// The pipe gathers the bytes of stores of any size
+				Endian::swap(&value);
+				wg->write_data(&value, sizeof(T));
 				return true;
 			}
 		}
@@ -87,6 +89,9 @@ public:
 	void logBATWrite(int spr, uint32_t value);
 	
 	void copy(uint32_t dst, uint32_t src, uint32_t size);
+
+	// Drops the bytes in the write gather pipe that were not written yet
+	void resetGatherPipe();
 	
 	// icbi / tlbie: drop the JIT code of a physical page or the cached
 	// translations on this core and, through the snoop, on the other cores

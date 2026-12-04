@@ -37,16 +37,20 @@ void WGController::write(uint32_t addr, uint32_t value) {
 	}
 }
 
-void WGController::write_data(uint32_t value) {
-	buffer[index++] = value;
-	if (index == 8) {
-		for (int i = 0; i < 8; i++) {
-			physmem->write<uint32_t>(ptr, buffer[i]);
-			ptr += 4;
-		}
-		index = 0;
-		if (ptr >= threshold) {
-			ptr = base;
+void WGController::clear_data() {
+	index = 0;
+}
+
+void WGController::write_data(const void *data, size_t size) {
+	for (size_t i = 0; i < size; i++) {
+		buffer[index++] = ((const uint8_t *)data)[i];
+		if (index == sizeof(buffer)) {
+			physmem->write(ptr, buffer, sizeof(buffer));
+			ptr += sizeof(buffer);
+			index = 0;
+			if (ptr >= threshold) {
+				ptr = base;
+			}
 		}
 	}
 }
