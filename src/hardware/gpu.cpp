@@ -194,7 +194,9 @@ void PM4Processor::Parser::reset() {
 }
 
 
-PM4Processor::PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock) {
+PM4Processor::PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling) :
+	renderer(physmem, tiling)
+{
 	this->physmem = physmem;
 	this->clock = clock;
 
@@ -218,6 +220,11 @@ void PM4Processor::reset() {
 	warned.clear();
 	cur_opcode = 0;
 	retired = 0;
+
+	renderer.reset();
+	index_base = 0;
+	index_type = 0;
+	num_instances = 1;
 }
 
 bool PM4Processor::check_interrupts() {
@@ -257,7 +264,11 @@ bool PM4Processor::run() {
 		IndirectBuffer &ib = ibs.back();
 		if (ib.pos >= ib.size) {
 			if (ib.parser.state != STATE_NEXT) {
-				Logger::warning("PM4: indirect buffer 0x%08X ends inside a packet", ib.addr);
+				Logger::warning(
+					"PM4: indirect buffer 0x%08X (%i dwords) ends inside a packet: header 0x%08X, %i of %i dwords",
+					ib.addr, ib.size, ib.parser.args.empty() ? 0 : ib.parser.args[0],
+					(int)ib.parser.args.size(), (int)ib.parser.argnum
+				);
 			}
 			ibs.pop_back();
 			continue;
@@ -300,6 +311,18 @@ void PM4Processor::feed(Parser &parser, uint32_t value) {
 			}
 		}
 	}
+}
+
+void PM4Processor::draw(uint32_t count, bool indexed, uint32_t index_addr, const uint32_t *immediate) {
+	GPURenderer::Draw draw;
+	draw.count = count;
+	draw.instances = num_instances;
+	draw.indexed = indexed;
+	draw.index_addr = index_addr;
+	draw.index_type = index_type & 3;
+	draw.index_swap = (index_type >> 2) & 3;
+	draw.immediate = immediate;
+	renderer.draw(regs.data(), draw);
 }
 
 void PM4Processor::call_ib(uint32_t addr, uint32_t size) {
@@ -449,22 +472,54 @@ bool PM4Processor::execute(Parser &parser) {
 		case PM4_INDIRECT_BUFFER_END:
 		case PM4_SET_PREDICATION:
 		case PM4_START_3D_CMDBUF:
-		case PM4_INDEX_BASE:
-		case PM4_DRAW_INDEX_2:
-		case PM4_DRAW_INDEX_OFFSET:
-		case PM4_INDEX_TYPE:
-		case PM4_DRAW_INDEX:
-		case PM4_DRAW_INDEX_AUTO:
-		case PM4_DRAW_INDEX_IMMD:
-		case PM4_NUM_INSTANCES:
-		case PM4_DRAW_INDEX_MULTI_AUTO:
-		case PM4_DRAW_INDEX_OFFSET_2:
-		case PM4_DRAW_INDEX_MULTI_ELEMENT:
 		case PM4_PFP_SYNC_ME:
 		case PM4_SURFACE_SYNC:
 		case PM4_ME_INITIALIZE:
 		case PM4_STRMOUT_BASE_UPDATE:
 		case PM4_SURFACE_BASE_UPDATE:
+			return true;
+
+		// Draws: the vertex count is followed by DRAW_INITIATOR (SOURCE_SELECT
+		// 1-0: 0 = DMA, 1 = immediate, 2 = auto index).
+		// INDEX_TYPE: type (1-0: 16/32 bit), swap mode (3-2).
+		case PM4_INDEX_TYPE:
+			index_type = args.at(1);
+			return true;
+
+		case PM4_NUM_INSTANCES:
+			num_instances = args.at(1);
+			return true;
+
+		// INDEX_BASE: address lo, address hi
+		case PM4_INDEX_BASE:
+			index_base = args.at(1) & ~1;
+			return true;
+
+		// DRAW_INDEX_AUTO: count, initiator
+		case PM4_DRAW_INDEX_AUTO:
+			draw(args.at(1), false, 0, nullptr);
+			return true;
+
+		// DRAW_INDEX_IMMD: count, initiator, indices
+		case PM4_DRAW_INDEX_IMMD:
+			if (args.size() > 3) draw(args.at(1), true, 0, &args[3]);
+			return true;
+
+		// DRAW_INDEX: address lo, address hi, count, initiator
+		case PM4_DRAW_INDEX:
+			draw(args.at(3), true, args.at(1) & ~1, nullptr);
+			return true;
+
+		// DRAW_INDEX_2: max size, address lo, address hi, count, initiator
+		case PM4_DRAW_INDEX_2:
+			draw(args.at(4), true, args.at(2) & ~1, nullptr);
+			return true;
+
+		case PM4_DRAW_INDEX_OFFSET:
+		case PM4_DRAW_INDEX_OFFSET_2:
+		case PM4_DRAW_INDEX_MULTI_AUTO:
+		case PM4_DRAW_INDEX_MULTI_ELEMENT:
+			warn_once(0x2D000000 | opcode, StringUtils::format("PM4: draw packet 0x%02X not implemented", opcode).c_str());
 			return true;
 
 		// PRED_EXEC: DEVICE_SELECT (31-24), EXEC_COUNT (13-0). The following
@@ -686,8 +741,8 @@ bool PM4Processor::execute(Parser &parser) {
 }
 
 
-CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock) :
-	pm4(physmem, clock)
+CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling) :
+	pm4(physmem, clock, tiling)
 {
 	this->physmem = physmem;
 }
@@ -1015,7 +1070,7 @@ HDPHandle *HDPController::find_handle(uint32_t addr) {
 GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock) :
 	dc0("TV"),
 	dc1("DRC"),
-	cp(physmem, clock),
+	cp(physmem, clock, &tiling),
 	dma(physmem)
 {
 	this->physmem = physmem;
@@ -1047,6 +1102,7 @@ void GPUController::reset() {
 	rlc_ucode_addr = 0;
 	
 	gb_tiling_config = 0;
+	tiling.reset();
 	cc_rb_backend_disable = 0;
 	
 	dc0.reset();
@@ -1227,7 +1283,10 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 	else if (addr == GPU_SCRATCH_UMSK) scratch_umsk = value;
 	else if (addr == GPU_SCRATCH_ADDR) scratch_addr = value << 8;
 	
-	else if (addr == GPU_GB_TILING_CONFIG) gb_tiling_config = value;
+	else if (addr == GPU_GB_TILING_CONFIG) {
+		gb_tiling_config = value;
+		tiling.set_config(value);
+	}
 	else if (addr == GPU_CC_RB_BACKEND_DISABLE) cc_rb_backend_disable = value;
 	
 	else if (GPU_SCRATCH_START <= addr && addr < GPU_SCRATCH_END) {
@@ -1254,4 +1313,9 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 DCController::Surface GPUController::scanout_surface(int screen) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	return screen == 0 ? dc0.surface() : dc1.surface();
+}
+
+GPUTiling GPUController::tiling_info() {
+	std::lock_guard<std::recursive_mutex> guard(lock);
+	return tiling;
 }

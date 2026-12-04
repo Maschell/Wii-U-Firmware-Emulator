@@ -16,11 +16,11 @@ class PhysicalMemory;
 // DRC = DC1) as PNG files. It only observes: the surface comes from the DC
 // registers and is read from physical memory.
 //
-// Only linear 32 bpp surfaces are converted correctly. OSScreen writes each
-// pixel as one big-endian 32-bit word 0xRRGGBBXX, so the bytes in memory are
-// R, G, B, X [RE: coreinit OSScreen]. Tiled surfaces (GX2) are
-// read as if they were linear ("raw dump"): the pixel values are right,
-// their positions are not.
+// Only 32 bpp surfaces are supported. OSScreen writes each pixel as one
+// big-endian 32-bit word 0xRRGGBBXX, so the bytes in memory are R, G, B, X
+// [RE: coreinit OSScreen]; GX2 scan buffers (8_8_8_8) have the
+// same byte order. Tiled surfaces (GX2) go through GPUTiling with the array
+// mode of D1GRPH_CONTROL.
 class ScanoutCapture {
 public:
 	// dir: the folder for poll()'s dumps (Options::logFile("scanout"))
@@ -29,6 +29,10 @@ public:
 	// Writes a PNG of the current surface of screen 0 (TV) or 1 (DRC).
 	// Returns false and sets *message on failure.
 	bool screenshot(int screen, const std::string &path, std::string *message);
+
+	// The current picture of screen 0 (TV) or 1 (DRC) as RGB bytes (live
+	// window). Returns false and sets *error when there is none.
+	bool capture_screen(int screen, std::vector<uint8_t> *rgb, uint32_t *width, uint32_t *height, std::string *error);
 
 	// Called regularly while the emulator runs (--scanout-dump): writes
 	// <dir>/<tv|drc>_<n>.png when a picture changed, at most once

@@ -1,6 +1,9 @@
 
 #pragma once
 
+#include "hardware/gputiling.h"
+#include "hardware/gpurender.h"
+
 #include <vector>
 #include <deque>
 #include <mutex>
@@ -93,7 +96,8 @@ private:
 };
 
 
-// PM4 command processor (micro engine + prefetch parser, without rendering).
+// PM4 command processor (micro engine + prefetch parser). Draw packets are
+// executed by the software renderer (GPURenderer).
 //
 // Packets are executed in order. Indirect buffers are kept on a stack instead
 // of being run recursively, so that a packet that has to wait (WAIT_REG_MEM,
@@ -106,7 +110,7 @@ private:
 // registers, WAIT_UNTIL, ...).
 class PM4Processor {
 public:
-	PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock);
+	PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling);
 
 	void reset();
 
@@ -215,6 +219,7 @@ private:
 	bool execute(Parser &parser); // false: the packet has to wait
 
 	void call_ib(uint32_t addr, uint32_t size);
+	void draw(uint32_t count, bool indexed, uint32_t index_addr, const uint32_t *immediate);
 	void set_regs(RegClass cls, uint32_t index, const uint32_t *values, size_t count);
 	void load_regs(RegClass cls, const std::vector<uint32_t> &args);
 	uint32_t get_reg(uint32_t offset);
@@ -243,6 +248,11 @@ private:
 	uint32_t shadow_enable;
 	uint32_t shadow_base[CLASS_COUNT];
 	uint32_t strmout_filled[4];
+
+	GPURenderer renderer;
+	uint32_t index_base;
+	uint32_t index_type; // INDEX_TYPE packet: type (1-0), swap mode (3-2)
+	uint32_t num_instances;
 
 	std::unordered_set<uint32_t> warned;
 
@@ -277,7 +287,7 @@ public:
 		CP_ME_RAM_DATA = 0xC20C160
 	};
 	
-	CPController(PhysicalMemory *physmem, EmulatedClock *clock);
+	CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling);
 	
 	void reset();
 	void process();
@@ -518,6 +528,9 @@ public:
 	// Scanout surface of screen 0 (TV, DC0) or 1 (DRC, DC1)
 	DCController::Surface scanout_surface(int screen);
 
+	// Surface addressing as set by GB_TILING_CONFIG
+	GPUTiling tiling_info();
+
 private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);
 
@@ -558,6 +571,7 @@ private:
 	uint32_t scratch_addr;
 	
 	uint32_t gb_tiling_config;
+	GPUTiling tiling;
 	uint32_t cc_rb_backend_disable;
 	
 };

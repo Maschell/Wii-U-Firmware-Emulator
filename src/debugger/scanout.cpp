@@ -50,18 +50,59 @@ bool ScanoutCapture::capture(const DCController::Surface &surface, std::vector<u
 		return false;
 	}
 
-	uint32_t rowBytes = surface.pitch * 4;
-	std::vector<uint8_t> row(rowBytes);
 	rgb->resize((size_t)surface.width * surface.height * 3);
 	uint8_t *out = rgb->data();
+
+	uint32_t mode = array_mode(surface.control);
+	if (mode <= GPUTiling::LINEAR_ALIGNED) {
+		uint32_t rowBytes = surface.pitch * 4;
+		std::vector<uint8_t> row(rowBytes);
+		for (uint32_t y = 0; y < surface.height; y++) {
+			physmem->read(surface.address + y * rowBytes, row.data(), rowBytes);
+			for (uint32_t x = 0; x < surface.width; x++) {
+				*out++ = row[x * 4];
+				*out++ = row[x * 4 + 1];
+				*out++ = row[x * 4 + 2];
+			}
+		}
+		return true;
+	}
+
+	// Tiled: read every macro tile row that the picture touches at once,
+	// then pick the pixels through the GPU's surface addressing.
+	GPUTiling tiling = gpu->tiling_info();
+	GPUTiling::Surface tiled;
+	tiled.base = surface.address;
+	tiled.pitch = surface.pitch;
+	tiled.height = (surface.height + 63) & ~63;
+	tiled.bpp = 32;
+	tiled.tile_mode = mode;
+	tiled.tile_type = GPUTiling::TILE_DISPLAYABLE;
+
+	uint32_t start = surface.address & ~0x7FF;
+	uint32_t size = tiled.pitch * tiled.height * 4;
+	std::vector<uint8_t> image(size);
+	physmem->read(start, image.data(), size);
 	for (uint32_t y = 0; y < surface.height; y++) {
-		physmem->read(surface.address + y * rowBytes, row.data(), rowBytes);
 		for (uint32_t x = 0; x < surface.width; x++) {
-			*out++ = row[x * 4];
-			*out++ = row[x * 4 + 1];
-			*out++ = row[x * 4 + 2];
+			uint32_t offset = tiling.address(tiled, x, y) - start;
+			if (offset + 4 > size) {
+				*error = StringUtils::format("tiled address outside of the surface at %i, %i", x, y);
+				return false;
+			}
+			*out++ = image[offset];
+			*out++ = image[offset + 1];
+			*out++ = image[offset + 2];
 		}
 	}
+	return true;
+}
+
+bool ScanoutCapture::capture_screen(int screen, std::vector<uint8_t> *rgb, uint32_t *width, uint32_t *height, std::string *error) {
+	DCController::Surface surface = gpu->scanout_surface(screen);
+	if (!capture(surface, rgb, error)) return false;
+	*width = surface.width;
+	*height = surface.height;
 	return true;
 }
 
@@ -72,7 +113,7 @@ bool ScanoutCapture::screenshot(int screen, const std::string &path, std::string
 		"%s: %ix%i, pitch %i, address 0x%08X%s, control 0x%08X (array mode %i%s)",
 		std::string(SCREEN_NAMES[screen]), surface.width, surface.height, surface.pitch, surface.address,
 		std::string(surface.enabled ? "" : " (disabled)"), surface.control, array_mode(surface.control),
-		std::string(array_mode(surface.control) > 1 ? ", tiled: raw dump" : "")
+		std::string(array_mode(surface.control) > 1 ? ", tiled" : "")
 	);
 
 	std::vector<uint8_t> rgb;
@@ -124,11 +165,9 @@ void ScanoutCapture::dump(int screen) {
 	if (hash == lastHash[screen]) return;
 	lastHash[screen] = hash;
 
-	bool tiled = array_mode(surface.control) > 1;
 	platform_mkdir(dir.c_str());
 	std::string path = StringUtils::format(
-		"%s/%s_%03i%s.png", dir, std::string(SCREEN_NAMES[screen]), dumpCount[screen],
-		std::string(tiled ? "_tiled_raw" : "")
+		"%s/%s_%03i.png", dir, std::string(SCREEN_NAMES[screen]), dumpCount[screen]
 	);
 	if (PNG::write(path, surface.width, surface.height, rgb)) {
 		Logger::info(
