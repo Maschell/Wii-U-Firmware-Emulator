@@ -86,15 +86,24 @@ Buffer DummyCard::read(uint64_t offset, uint32_t size) {
 }
 
 
-uint8_t SDIOCardInfo[] = {
-	0x22, 0x04, 0x00, 0xFF, 0xFF, 0x32, 0xFF, 0x00
-};
-
 // R1 card status error bits
 static const uint32_t R1_OUT_OF_RANGE = 1u << 31;
 static const uint32_t R1_BLOCK_LEN_ERROR = 1 << 29;
 static const uint32_t R1_WP_VIOLATION = 1 << 26;
 static const uint32_t R1_ILLEGAL_COMMAND = 1 << 22;
+
+// R5 response (CMD52/CMD53): IO_CURRENT_STATE = CMD, and the ERROR flag
+static const uint32_t R5_STATE_CMD = 0x1000;
+static const uint32_t R5_ERROR = 0x800;
+
+// Normal and error interrupt status bits
+static const uint32_t INT_COMMAND_COMPLETE = 1 << 0;
+static const uint32_t INT_TRANSFER_COMPLETE = 1 << 1;
+static const uint32_t INT_BUFFER_WRITE_READY = 1 << 4;
+static const uint32_t INT_BUFFER_READ_READY = 1 << 5;
+static const uint32_t INT_CARD = 1 << 8;
+static const uint32_t INT_ERROR = 1 << 15;
+static const uint32_t INT_COMMAND_TIMEOUT = 1 << 16;
 
 
 SDIOController::SDIOController(PhysicalMemory *physmem, SDIOCard *card) {
@@ -108,6 +117,16 @@ SDIOController::~SDIOController() {
 }
 
 void SDIOController::reset() {
+	card->reset();
+	reset_host();
+}
+
+// Software reset of the host controller (clock control register); the card
+// keeps its state
+void SDIOController::reset_host() {
+	dma_addr = 0;
+	block_size = 0;
+	block_count = 0;
 	argument = 0;
 	transfer_mode = 0;
 	command = 0;
@@ -121,7 +140,20 @@ void SDIOController::reset() {
 	int_status = 0;
 	int_enable = 0;
 	int_signal = 0;
-	capabilities = 0;
+
+	// Timeout and base clock 48 MHz, 1024 byte blocks, high speed, SDMA,
+	// suspend/resume, 3.3 V; no ADMA. Host controller version 1.00, maximum
+	// current 4 mA at 3.3 V [RE: register values of all four controllers on
+	// a retail console; IOS-NET sdstd_start_clock 123666cc only accepts a
+	// timeout clock of 48 MHz].
+	capabilities = 0x01E130B0;
+
+	pio_buffer.clear();
+	pio_offset = 0;
+	pio_read = false;
+	pio_function = 0;
+	pio_address = 0;
+	pio_increment = false;
 
 	state = STATE_IDLE;
 	app_cmd = false;
@@ -135,6 +167,9 @@ void SDIOController::reset() {
 
 uint32_t SDIOController::read(uint32_t addr) {
 	switch (addr) {
+		case SDIO_DMA_ADDRESS: return dma_addr;
+		case SDIO_BLOCK_SIZE: return block_size | (block_count << 16);
+		case SDIO_ARGUMENT: return argument;
 		case SDIO_COMMAND: return (command << 16) | transfer_mode;
 		case SDIO_RESPONSE0: return result0;
 		case SDIO_RESPONSE1: return result1;
@@ -143,10 +178,14 @@ uint32_t SDIOController::read(uint32_t addr) {
 		case SDIO_STATE: return present_state();
 		case SDIO_CONTROL: return control;
 		case SDIO_CLOCK_CONTROL: return clock_control | (timeout_control << 16);
-		case SDIO_INT_STATUS: return int_status;
+		case SDIO_BUFFER_DATA: return read_buffer();
+		case SDIO_INT_STATUS: return interrupt_status();
 		case SDIO_INT_ENABLE: return int_enable;
 		case SDIO_INT_SIGNAL: return int_signal;
+		case SDIO_CAPABILITIES: return (uint32_t)capabilities;
 		case SDIO_CAPABILITIES_HI: return capabilities >> 32;
+		case SDIO_MAX_CURRENT: return 1;
+		case SDIO_VERSION: return 0;
 	}
 
 	Logger::warning("Unknown sdio read: 0x%X", addr);
@@ -170,16 +209,25 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 		result3 = 0;
 
 		int index = (command >> 8) & 0x3F;
-		if (app_cmd) {
+		bool io_command = index == IO_SEND_OP_COND || index == IO_RW_DIRECT || index == IO_RW_EXTENDED;
+		if (io_command && !card->is_io_card()) {
+			// Only SDIO cards answer the I/O commands
+			int_status |= INT_ERROR | INT_COMMAND_TIMEOUT;
+		}
+		else if (app_cmd) {
 			process_app_command(index);
 			app_cmd = false;
+			int_status |= INT_COMMAND_COMPLETE | INT_TRANSFER_COMPLETE;
 		}
 		else {
 			process_command(index);
+			int_status |= INT_COMMAND_COMPLETE;
+			if (index != IO_RW_EXTENDED) {
+				int_status |= INT_TRANSFER_COMPLETE;
+			}
 		}
-
-		int_status |= 3;
 	}
+	else if (addr == SDIO_BUFFER_DATA) write_buffer(value);
 	else if (addr == SDIO_CONTROL) control = value;
 	else if (addr == SDIO_CLOCK_CONTROL) {
 		clock_control = value & 0xFFFF;
@@ -190,7 +238,7 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 
 		int software_reset = (value >> 24) & 0xFF;
 		if (software_reset & 1) {
-			reset();
+			reset_host();
 		}
 	}
 	else if (addr == SDIO_INT_STATUS) int_status &= value ^ 0xFFFFFF;
@@ -210,7 +258,22 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 // (1 = writable).
 uint32_t SDIOController::present_state() {
 	if (!card->is_present()) return 0;
-	return 0x01F70000 | (card->is_write_protected() ? 0 : 0x80000);
+	uint32_t state = 0x01F70000 | (card->is_write_protected() ? 0 : 0x80000);
+	if (pio_offset < pio_buffer.size()) {
+		// DAT line active, read or write transfer active, buffer enabled
+		state |= 6 | (pio_read ? 0xA00 : 0x500);
+	}
+	return state;
+}
+
+// The card interrupt status follows the interrupt line of the card while it
+// is enabled (SD host controller spec), it can not be cleared by the host.
+uint32_t SDIOController::interrupt_status() {
+	uint32_t status = int_status;
+	if ((int_enable & INT_CARD) && card->io_interrupt()) {
+		status |= INT_CARD;
+	}
+	return status;
 }
 
 // R1 card status: error bits of the last command, current state,
@@ -333,9 +396,17 @@ void SDIOController::process_command(int command) {
 		state = STATE_IDLE;
 	}
 	else if (command == ALL_SEND_CID) {}
-	else if (command == SEND_RELATIVE_ADDR) result0 = 0x400;
+	else if (command == SEND_RELATIVE_ADDR) {
+		// R6: new RCA and card status bits; an I/O only card is not in a
+		// memory card state [V: status 0 for the I/O card]
+		result0 = card->relative_address() << 16;
+		if (!card->is_io_card()) {
+			result0 |= 0x400;
+		}
+	}
 	else if (command == IO_SEND_OP_COND) {
-		int_status |= 0x8000;
+		// R4: the card is always ready (power up finished)
+		result0 = 0x80000000 | card->io_op_cond();
 	}
 	else if (command == SWITCH_FUNC) {
 		if (has_data()) {
@@ -364,7 +435,14 @@ void SDIOController::process_command(int command) {
 	}
 	else if (command == SELECT_CARD) {
 		state = STATE_STBY;
-		result0 = card_status();
+		if (card->is_io_card()) {
+			// An I/O only card reports state 15 (I/O mode) and nothing else
+			// [RE: IOS-NET sdstd_client_init 12368108 expects exactly 0x1E00]
+			result0 = 0x1E00;
+		}
+		else {
+			result0 = card_status();
+		}
 	}
 	else if (command == SEND_IF_COND) result0 = argument & 0xFFF;
 	else if (command == SEND_CSD) {
@@ -392,19 +470,8 @@ void SDIOController::process_command(int command) {
 	}
 	else if (command == WRITE_BLOCK) write_blocks(1);
 	else if (command == WRITE_MULTIPLE_BLOCK) write_blocks(transfer_blocks());
-	else if (command == IO_RW_DIRECT) {
-		int function = (argument >> 28) & 7;
-		int address = (argument >> 9) & 0x1FFFF;
-		if (argument >> 31) {
-			write_register(function, address, argument & 0xFF);
-			if ((argument >> 27) & 1) {
-				result0 = read_register(function, address);
-			}
-		}
-		else {
-			result0 = read_register(function, address);
-		}
-	}
+	else if (command == IO_RW_DIRECT) io_rw_direct();
+	else if (command == IO_RW_EXTENDED) io_rw_extended();
 	else if (command == APP_CMD) {
 		result0 = 0x20;
 		app_cmd = true;
@@ -414,41 +481,116 @@ void SDIOController::process_command(int command) {
 	}
 }
 
-uint8_t SDIOController::read_register(int function, int address) {
-	if (function == 0) {
-		switch (address) {
-			case 7: return bus_width | (cd_disable << 7);
-			case 9: return 0;
-			case 10: return 0x10;
-			case 11: return 0;
-			case 19: return 1;
-		}
-		
-		if (address >= 0x1000 && address < 0x1000 + sizeof(SDIOCardInfo)) {
-			return SDIOCardInfo[address - 0x1000];
-		}
+// CMD52: one byte, written and/or read back (RAW flag)
+void SDIOController::io_rw_direct() {
+	bool write = argument >> 31;
+	int function = (argument >> 28) & 7;
+	bool read_after_write = (argument >> 27) & 1;
+	uint32_t address = (argument >> 9) & 0x1FFFF;
+	uint8_t data = argument & 0xFF;
+
+	bool ok = true;
+	if (write) {
+		ok = card->io_write(function, address, false, &data, 1);
 	}
-	
-	Logger::warning("Unknown sdio register read: %i %i", function, address);
-	return 0;
+	if (ok && (!write || read_after_write)) {
+		ok = card->io_read(function, address, false, &data, 1);
+	}
+	else if (write) {
+		data = 0;
+	}
+	result0 = ok ? R5_STATE_CMD | data : R5_STATE_CMD | R5_ERROR;
 }
 
-void SDIOController::write_register(int function, int address, uint8_t value) {
-	if (function == 0) {
-		if (address == 6) {}
-		else if (address == 7) {
-			bus_width = value & 3;
-			cd_disable = value >> 7;
+// CMD53: the data goes through the buffer data port (PIO). A read fetches
+// the bytes from the card now; a write gives them to the card once the host
+// has written all of them.
+void SDIOController::io_rw_extended() {
+	bool write = argument >> 31;
+	bool block_mode = (argument >> 27) & 1;
+	uint32_t count = argument & 0x1FF;
+
+	uint32_t size;
+	if (block_mode) {
+		if (count == 0) {
+			Logger::warning("SDIO: CMD53 with an infinite block count is not supported");
 		}
-		else {
-			Logger::warning("Unknown sdio register write: %i %i (%i)", function, address, value);
-		}
+		size = count * block_size;
 	}
 	else {
-		Logger::warning("Unknown sdio register write: %i %i (%i)", function, address, value);
+		size = count ? count : 512;
+	}
+
+	pio_function = (argument >> 28) & 7;
+	pio_increment = (argument >> 26) & 1;
+	pio_address = (argument >> 9) & 0x1FFFF;
+	pio_read = !write;
+	pio_buffer.assign(size, 0);
+	pio_offset = 0;
+	result0 = R5_STATE_CMD;
+	
+	if (size == 0) return;
+
+	if (pio_read) {
+		if (!card->io_read(pio_function, pio_address, pio_increment, pio_buffer.data(), size)) {
+			result0 |= R5_ERROR;
+		}
+		int_status |= INT_BUFFER_READ_READY;
+	}
+	else {
+		int_status |= INT_BUFFER_WRITE_READY;
+	}
+}
+
+// During a PIO transfer the buffer becomes ready again after every block
+// of the block size register
+static bool end_of_block(uint32_t offset, uint32_t block_size) {
+	return block_size && offset % block_size == 0;
+}
+
+// The buffer data port carries the bytes in little endian order
+uint32_t SDIOController::read_buffer() {
+	if (!pio_read || pio_offset >= pio_buffer.size()) {
+		return 0;
+	}
+
+	uint32_t value = 0;
+	for (int i = 0; i < 4 && pio_offset < pio_buffer.size(); i++) {
+		value |= (uint32_t)pio_buffer[pio_offset++] << (i * 8);
+	}
+
+	if (pio_offset >= pio_buffer.size()) {
+		pio_buffer.clear();
+		pio_offset = 0;
+		int_status |= INT_TRANSFER_COMPLETE;
+	}
+	else if (end_of_block(pio_offset, block_size)) {
+		int_status |= INT_BUFFER_READ_READY;
+	}
+	return value;
+}
+
+void SDIOController::write_buffer(uint32_t value) {
+	if (pio_read || pio_offset >= pio_buffer.size()) {
+		Logger::warning("SDIO: buffer data port write without a write transfer");
+		return;
+	}
+
+	for (int i = 0; i < 4 && pio_offset < pio_buffer.size(); i++) {
+		pio_buffer[pio_offset++] = value >> (i * 8);
+	}
+
+	if (pio_offset >= pio_buffer.size()) {
+		card->io_write(pio_function, pio_address, pio_increment, pio_buffer.data(), pio_buffer.size());
+		pio_buffer.clear();
+		pio_offset = 0;
+		int_status |= INT_TRANSFER_COMPLETE;
+	}
+	else if (end_of_block(pio_offset, block_size)) {
+		int_status |= INT_BUFFER_WRITE_READY;
 	}
 }
 
 bool SDIOController::check_interrupts() {
-	return int_status & int_enable & int_signal;
+	return interrupt_status() & int_enable & int_signal;
 }

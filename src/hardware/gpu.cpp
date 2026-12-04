@@ -723,7 +723,7 @@ void CPController::process() {
 		rb_rptr = (rb_rptr + 1) % bufsize;
 	}
 
-	if (!(rb_cntl & 0x10)) {
+	if (!(rb_cntl & RB_NO_UPDATE)) {
 		physmem->write<uint32_t>(rb_rptr_addr & ~3, rb_rptr);
 	}
 }
@@ -766,7 +766,7 @@ void CPController::write(uint32_t addr, uint32_t value) {
 	else if (addr == CP_RB_RPTR_ADDR) rb_rptr_addr = value;
 	else if (addr == CP_RB_WPTR) {
 		rb_wptr = value;
-		if (rb_cntl & 1) {
+		if (rb_cntl & RB_RPTR_WR_ENA) {
 			rb_rptr = rb_rptr_wr;
 		}
 		process();

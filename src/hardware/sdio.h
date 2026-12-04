@@ -3,6 +3,9 @@
 
 #include "common/buffer.h"
 
+#include <vector>
+#include <cstdint>
+
 
 class PhysicalMemory;
 
@@ -27,6 +30,29 @@ public:
 	
 	// SD configuration register (ACMD51), only SD memory cards have one
 	virtual bool get_scr(uint8_t *scr) { return false; }
+
+	// SDIO cards (I/O functions). A card without I/O functions does not
+	// answer CMD5, CMD52 and CMD53.
+	virtual bool is_io_card() { return false; }
+
+	// R4 response of IO_SEND_OP_COND without the ready bit: number of
+	// functions, memory present, OCR
+	virtual uint32_t io_op_cond() { return 0; }
+
+	// Relative card address that the card publishes with CMD3
+	virtual uint16_t relative_address() { return 0; }
+
+	// Data of CMD52 and CMD53. The address is the 17 bit register address of
+	// the function, 'increment' the OP code of CMD53 (incrementing instead of
+	// fixed address). They return false if the card rejects the access.
+	virtual bool io_read(int function, uint32_t address, bool increment, uint8_t *data, uint32_t size) { return false; }
+	virtual bool io_write(int function, uint32_t address, bool increment, const uint8_t *data, uint32_t size) { return false; }
+
+	// Level of the interrupt line (DAT1) of the card
+	virtual bool io_interrupt() { return false; }
+
+	// Power on reset of the card
+	virtual void reset() {}
 
 	union CardSpecificData {
 		struct {
@@ -107,8 +133,12 @@ public:
 		SDIO_CLOCK_CONTROL = 0x2C,
 		SDIO_INT_STATUS = 0x30,
 		SDIO_INT_ENABLE = 0x34,
+		SDIO_BUFFER_DATA = 0x20,
 		SDIO_INT_SIGNAL = 0x38,
-		SDIO_CAPABILITIES_HI = 0x40
+		SDIO_CAPABILITIES = 0x40,
+		SDIO_CAPABILITIES_HI = 0x44,
+		SDIO_MAX_CURRENT = 0x48,
+		SDIO_VERSION = 0xFC
 	};
 	
 	enum Command {
@@ -129,6 +159,7 @@ public:
 		WRITE_BLOCK = 24,
 		WRITE_MULTIPLE_BLOCK = 25,
 		IO_RW_DIRECT = 52,
+		IO_RW_EXTENDED = 53,
 		APP_CMD = 55
 	};
 	
@@ -157,7 +188,6 @@ public:
 	~SDIOController();
 	
 	void reset();
-	void update();
 	
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
@@ -165,11 +195,15 @@ public:
 	bool check_interrupts();
 	
 private:
+	void reset_host();
 	void process_app_command(int command);
 	void process_command(int command);
 	
-	uint8_t read_register(int function, int address);
-	void write_register(int function, int address, uint8_t value);
+	void io_rw_direct();
+	void io_rw_extended();
+	uint32_t read_buffer();
+	void write_buffer(uint32_t value);
+	uint32_t interrupt_status();
 	
 	// Block transfers via SDMA
 	void read_blocks(uint32_t count);
@@ -206,7 +240,16 @@ private:
 	uint32_t int_enable;
 	uint32_t int_signal;
 	uint64_t capabilities;
-	
+
+	// Programmed I/O of CMD53 through the buffer data port: the bytes of the
+	// transfer and the position of the next one
+	std::vector<uint8_t> pio_buffer;
+	uint32_t pio_offset;
+	bool pio_read;
+	int pio_function;
+	uint32_t pio_address;
+	bool pio_increment;
+
 	int bus_width;
 	int cd_disable;
 };

@@ -253,6 +253,11 @@ private:
 // Command processor
 class CPController {
 public:
+	// Bits of CP_RB_CNTL besides the ring size (bits 0-5) [R: R6xx/R7xx
+	// register reference, Linux r600d.h]
+	static const uint32_t RB_NO_UPDATE = 1 << 27; // no read pointer writeback
+	static const uint32_t RB_RPTR_WR_ENA = 1u << 31; // CP_RB_RPTR_WR sets the read pointer
+
 	enum Register  {
 		// Ring buffer
 		CP_RB_BASE = 0xC20C100,

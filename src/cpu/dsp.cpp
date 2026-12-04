@@ -22,6 +22,36 @@ static int64_t sign8(uint8_t value) {
 }
 
 
+void DSPMailbox::reset() {
+	std::lock_guard<std::mutex> lock(mutex);
+	high = 0;
+	low = 0;
+	pending = false;
+}
+
+uint16_t DSPMailbox::read_h() {
+	std::lock_guard<std::mutex> lock(mutex);
+	return (pending << 15) | (high & 0x7FFF);
+}
+
+uint16_t DSPMailbox::read_l() {
+	std::lock_guard<std::mutex> lock(mutex);
+	pending = false;
+	return low;
+}
+
+void DSPMailbox::write_h(uint16_t value) {
+	std::lock_guard<std::mutex> lock(mutex);
+	high = value;
+}
+
+void DSPMailbox::write_l(uint16_t value) {
+	std::lock_guard<std::mutex> lock(mutex);
+	low = value;
+	pending = true;
+}
+
+
 DSPStack::DSPStack(int capacity) {
 	this->capacity = capacity;
 }
@@ -111,10 +141,8 @@ void DSPInterpreter::reset() {
 	
 	timer = 10000;
 	
-	mailbox_in_h = 0;
-	mailbox_in_l = 0;
-	mailbox_out_h = 0;
-	mailbox_out_l = 0;
+	mailbox_in.reset();
+	mailbox_out.reset();
 	
 	dma_addr_main = 0;
 	dma_addr_dsp = 0;
@@ -160,12 +188,9 @@ uint16_t DSPInterpreter::read(uint16_t addr) {
 	
 	if (addr == FFD2) return ffd2;
 	
-	if (addr == DMBH) return mailbox_out_h;
-	if (addr == CMBH) return mailbox_in_h;
-	if (addr == CMBL) {
-		mailbox_in_h &= 0x7FFF;
-		return mailbox_in_l;
-	}
+	if (addr == DMBH) return mailbox_out.read_h();
+	if (addr == CMBH) return mailbox_in.read_h();
+	if (addr == CMBL) return mailbox_in.read_l();
 	
 	Logger::warning("Unknown DSP read at 0x%X: 0x%X", pc, addr);
 	return 0;
@@ -248,11 +273,8 @@ void DSPInterpreter::write(uint16_t addr, uint16_t value) {
 	
 	else if (addr == DIRQ) irq = value & 1;
 	
-	else if (addr == DMBH) mailbox_out_h = value;
-	else if (addr == DMBL) {
-		mailbox_out_l = value;
-		mailbox_out_h |= 0x8000;
-	}
+	else if (addr == DMBH) mailbox_out.write_h(value);
+	else if (addr == DMBL) mailbox_out.write_l(value);
 	
 	else {
 		Logger::warning("Unknown DSP write at 0x%X: 0x%X (0x%04X)", pc, addr, value);

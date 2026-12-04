@@ -5,7 +5,33 @@
 #include "common/bits.h"
 #include "logger.h"
 #include <vector>
+#include <mutex>
 #include <cstdint>
+
+
+// One direction of the mail interface between the PPC and the DSP. The
+// sender writes the high half, then the low half. Writing the low half makes
+// the mail pending, reading the low half takes it. Bit 15 of the high half
+// reads as the pending flag, so bit 31 of a mail is not transferred [RE:
+// sndcore2 stop_os_audio_transition moves bit 0 of an address it receives
+// to bit 31]. The PPC accesses the mailboxes from its own threads, the DSP
+// from the ARM thread.
+class DSPMailbox {
+public:
+	void reset();
+
+	uint16_t read_h();
+	uint16_t read_l();
+	void write_h(uint16_t value);
+	void write_l(uint16_t value);
+
+private:
+	std::mutex mutex;
+
+	uint16_t high;
+	uint16_t low;
+	bool pending;
+};
 
 
 class DSPStack {
@@ -142,10 +168,8 @@ public:
 	
 	int timer;
 
-	uint16_t mailbox_in_h;
-	uint16_t mailbox_in_l;
-	uint16_t mailbox_out_h;
-	uint16_t mailbox_out_l;
+	DSPMailbox mailbox_in;
+	DSPMailbox mailbox_out;
 	
 	uint32_t dma_addr_main;
 	uint16_t dma_addr_dsp;

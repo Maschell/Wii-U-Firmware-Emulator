@@ -2,6 +2,7 @@
 #include "hardware.h"
 #include "emulator.h"
 #include "hardware/sdimage.h"
+#include "hardware/bcm43362.h"
 
 #include "common/logger.h"
 #include "common/buffer.h"
@@ -41,7 +42,7 @@ Hardware::Hardware(Emulator *emulator) :
 	ohci2(&emulator->physmem, 3),
 	
 	sdio0(&emulator->physmem, create_sd_card(emulator->options)),
-	sdio1(&emulator->physmem, new DummyCard()),
+	sdio1(&emulator->physmem, new BCM43362Card()),
 	sdio2(&emulator->physmem, new MLCCard()),
 	sdio3(&emulator->physmem, new DummyCard())
 {

@@ -104,7 +104,7 @@ bool PPCMMU::searchPageTable(
 		uint32_t pteLo = physmem->read<uint32_t>(pteAddr + 4);
 		
 		//Check validity
-		if (!pteHi >> 31) continue;
+		if (!(pteHi >> 31)) continue;
 		if (((pteHi >> 6) & 1) != secondary) continue;
 		if (((pteHi >> 7) & 0xFFFFFF) != vsid) continue;
 		if ((pteHi & 0x3F) != api) continue;
