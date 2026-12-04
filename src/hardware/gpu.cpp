@@ -194,8 +194,8 @@ void PM4Processor::Parser::reset() {
 }
 
 
-PM4Processor::PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling) :
-	renderer(physmem, tiling)
+PM4Processor::PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend) :
+	renderer(GPUBackend::create(backend, physmem, tiling))
 {
 	this->physmem = physmem;
 	this->clock = clock;
@@ -221,7 +221,7 @@ void PM4Processor::reset() {
 	cur_opcode = 0;
 	retired = 0;
 
-	renderer.reset();
+	renderer->reset();
 	index_base = 0;
 	index_type = 0;
 	num_instances = 1;
@@ -314,7 +314,7 @@ void PM4Processor::feed(Parser &parser, uint32_t value) {
 }
 
 void PM4Processor::draw(uint32_t count, bool indexed, uint32_t index_addr, const uint32_t *immediate) {
-	GPURenderer::Draw draw;
+	GPUBackend::Draw draw;
 	draw.count = count;
 	draw.instances = num_instances;
 	draw.indexed = indexed;
@@ -322,7 +322,25 @@ void PM4Processor::draw(uint32_t count, bool indexed, uint32_t index_addr, const
 	draw.index_type = index_type & 3;
 	draw.index_swap = (index_type >> 2) & 3;
 	draw.immediate = immediate;
-	renderer.draw(regs.data(), draw);
+	renderer->draw(regs.data(), draw);
+}
+
+// Packets that read or write memory themselves, or flush the caches of the
+// GPU: memory has to hold the results of the draws before them
+bool PM4Processor::accesses_memory(int opcode) {
+	switch (opcode) {
+		case PM4_SURFACE_SYNC:
+		case PM4_EVENT_WRITE:
+		case PM4_EVENT_WRITE_EOP:
+		case PM4_MEM_WRITE:
+		case PM4_MEM_SEMAPHORE:
+		case PM4_WAIT_REG_MEM:
+		case PM4_COPY_DW:
+		case PM4_COND_EXEC:
+		case PM4_STRMOUT_BUFFER_UPDATE:
+			return true;
+	}
+	return false;
 }
 
 void PM4Processor::call_ib(uint32_t addr, uint32_t size) {
@@ -409,10 +427,19 @@ void PM4Processor::set_reg(uint32_t offset, uint32_t value) {
 		warn_once(0x10000000 | (offset >> 12), "PM4: register write outside of the register file");
 		return;
 	}
-	regs[offset / 4] = value;
 	if (offset < PM4_CONTEXT_START) {
 		physmem->write<uint32_t>(0xC200000 + offset, value);
+		return;
 	}
+	regs[offset / 4] = value;
+}
+
+uint32_t PM4Processor::stored_reg(uint32_t offset) {
+	return regs[(offset & ~3) / 4];
+}
+
+void PM4Processor::store_reg(uint32_t offset, uint32_t value) {
+	regs[(offset & ~3) / 4] = value;
 }
 
 void PM4Processor::set_regs(RegClass cls, uint32_t index, const uint32_t *values, size_t count) {
@@ -465,6 +492,9 @@ bool PM4Processor::execute(Parser &parser) {
 
 	int opcode = (args[0] >> 8) & 0xFF;
 	cur_opcode = opcode;
+	if (accesses_memory(opcode)) {
+		renderer->flush();
+	}
 	switch (opcode) {
 		// Packets without an effect outside of rendering: draws, cache
 		// flushes / syncs and predication.
@@ -741,8 +771,8 @@ bool PM4Processor::execute(Parser &parser) {
 }
 
 
-CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling) :
-	pm4(physmem, clock, tiling)
+CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend) :
+	pm4(physmem, clock, tiling, backend)
 {
 	this->physmem = physmem;
 }
@@ -767,15 +797,24 @@ void CPController::reset() {
 	rb_wptr = 0;
 	rb_wptr_delay = 0;
 	rb_rptr_wr = 0;
+	me_cntl = 0; // [V] running, the kernel halts it before it loads the microcode
 }
 
 void CPController::process() {
+	// A halted micro engine fetches nothing, the ring is processed when it is
+	// started again
+	if (me_cntl & ME_CNTL_ME_HALT) return;
+
 	uint32_t bufsize = 2 << (rb_cntl & 0x3F);
 
 	while (pm4.run() && rb_rptr != rb_wptr) {
 		uint32_t value = physmem->read<uint32_t>(rb_base + rb_rptr * 4);
 		pm4.process(value);
 		rb_rptr = (rb_rptr + 1) % bufsize;
+	}
+
+	if (rb_rptr == rb_wptr && !pm4.busy()) {
+		pm4.idle();
 	}
 
 	if (!(rb_cntl & RB_NO_UPDATE)) {
@@ -797,6 +836,7 @@ uint32_t CPController::read(uint32_t addr) {
 		case CP_RB_RPTR: return rb_rptr;
 		case CP_RB_WPTR: return rb_wptr;
 		case CP_RB_WPTR_DELAY: return rb_wptr_delay;
+		case CP_ME_CNTL: return me_cntl;
 		
 		case CP_PFP_UCODE_DATA: {
 			uint32_t result = pfp_ucode_data[pfp_ucode_addr++];
@@ -828,6 +868,10 @@ void CPController::write(uint32_t addr, uint32_t value) {
 	}
 	else if (addr == CP_RB_WPTR_DELAY) rb_wptr_delay = value;
 	else if (addr == CP_RB_RPTR_WR) rb_rptr_wr = value;
+	else if (addr == CP_ME_CNTL) {
+		me_cntl = value;
+		if (rb_rptr != rb_wptr) process();
+	}
 	
 	else if (addr == CP_PFP_UCODE_ADDR) pfp_ucode_addr = value % 0x350;
 	else if (addr == CP_PFP_UCODE_DATA) {
@@ -1067,10 +1111,91 @@ HDPHandle *HDPController::find_handle(uint32_t addr) {
 }
 
 
-GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock) :
+// Config registers (SET_CONFIG_REG window, MMIO 0x8000 - 0xABFF) that only
+// hold state: the software renderer reads them from the register file or
+// does not depend on them. Registers with side effects (WAIT_UNTIL, scratch,
+// GB_TILING_CONFIG, CP_ME_CNTL, ...) have their own handlers. A config
+// register that is in neither list is still stored, but logged once, so that
+// a missing side effect is noticed. Names and offsets: [R] Linux r600d.h /
+// rv770d.h, Mesa r600d.h. The kernel sets most of them once (MMIO writes),
+// GX2 sets the rest in its initial state (SET_CONFIG_REG packets, [RE]
+// gx2_debug.c).
+struct GPUConfigRegister {
+	uint32_t offset;
+	uint32_t count;
+	const char *name;
+};
+
+static const GPUConfigRegister GPU_CONFIG_REGISTERS[] = {
+	{0x8000, 1, "GRBM_CNTL"},
+	// Status registers: the command processor executes everything
+	// synchronously, so nothing is ever busy and they read as 0 [V]
+	{0x8010, 2, "GRBM_STATUS, GRBM_STATUS2"},
+	{0x867C, 2, "CP_BUSY_STAT, CP_STAT"},
+	{0x85BC, 1, "CP_SEM_WAIT_TIMER"},
+	// Writing CP_COHER_CNTL starts a cache flush / invalidate. Memory is
+	// always coherent here, so CP_COHER_STATUS reads as done (0).
+	{0x85F0, 4, "CP_COHER_CNTL, _SIZE, _BASE, _STATUS"},
+	{0x8760, 2, "CP_QUEUE_THRESHOLDS, CP_MEQ_THRESHOLDS"},
+	{0x87FC, 1, "CP_PERFMON_CNTL"},
+	{0x88C4, 1, "VGT_CACHE_INVALIDATION"},
+	{0x88C8, 1, "VGT_GS_PER_ES"},
+	{0x88CC, 1, "VGT_ES_PER_GS"},
+	{0x88D4, 1, "VGT_GS_VERTEX_REUSE"},
+	{0x88E8, 1, "VGT_GS_PER_VS"},
+	{0x8950, 2, "CC_GC_SHADER_PIPE_CONFIG, GC_USER_SHADER_PIPE_CONFIG"},
+	{0x8958, 1, "VGT_PRIMITIVE_TYPE"},
+	{0x8974, 1, "VGT_NUM_INSTANCES"},
+	{0x8A14, 1, "PA_CL_ENHANCE"},
+	{0x8B10, 1, "PA_SC_LINE_STIPPLE_STATE"},
+	{0x8B20, 2, "PA_SC_MULTI_CHIP_CNTL, PA_SC_FORCE_EOV_MAX_CNTS"},
+	{0x8BCC, 1, "PA_SC_FIFO_SIZE"},
+	{0x8C00, 6, "SQ_CONFIG, SQ_{GPR,THREAD,STACK}_RESOURCE_MGMT*"},
+	{0x8C40, 16, "SQ_{ESGS,GSVS,ESTMP,GSTMP,VSTMP,PSTMP,FBUF,REDUC}_RING_BASE/SIZE"},
+	{0x8CF0, 1, "SQ_MS_FIFO_SIZES"},
+	{0x8D8C, 1, "SQ_DYN_GPR_CNTL_PS_FLUSH_REQ"},
+	{0x8DB0, 8, "SQ_DYN_GPR_SIZE_SIMD_AB_0 - 7"},
+	{0x900C, 1, "SX_EXPORT_BUFFER_SIZES"},
+	{0x9010, 1, "SX_MEMORY_EXPORT_BASE"},
+	{0x9014, 1, "SX_MEMORY_EXPORT_SIZE"}, // [V] name, follows SX_MEMORY_EXPORT_BASE
+	{0x9058, 1, "SX_DEBUG_1"},
+	{0x9100, 1, "SPI_CONFIG_CNTL"},
+	{0x913C, 1, "SPI_CONFIG_CNTL_1"},
+	{0x9148, 2, "CGTS_TCC_DISABLE, CGTS_USER_TCC_DISABLE"},
+	{0x9508, 1, "TA_CNTL_AUX"},
+	{0x9610, 2, "TCP_CNTL, TCP_CHAN_STEER"},
+	{0x9714, 1, "VC_ENHANCE"},
+	{0x9830, 1, "DB_DEBUG"},
+	{0x98B0, 1, "DB_DEBUG3"},
+	{0x9B8C, 1, "DB_DEBUG4"},
+	{0xA008, 1, "SMX_SAR_CTL0"},
+	{0xA020, 1, "SMX_DC_CTL0"},
+	{0xA02C, 1, "SMX_EVENT_CTL"},
+	// 18 samplers per shader stage, red / green / blue / alpha each. GX2
+	// clears 0xA600 - 0xA71F and 0xA800 - 0xA91F, which matches Mesa (GS at
+	// 0xA800), not decaf (GS at 0xA900).
+	{0xA400, 72, "TD_PS_SAMPLER*_BORDER_*"},
+	{0xA600, 72, "TD_VS_SAMPLER*_BORDER_*"},
+	{0xA800, 72, "TD_GS_SAMPLER*_BORDER_*"}
+};
+
+void GPUController::check_config_reg(uint32_t addr, const char *access) {
+	uint32_t offset = addr - 0xC200000;
+	for (const GPUConfigRegister &reg : GPU_CONFIG_REGISTERS) {
+		if (reg.offset <= offset && offset < reg.offset + reg.count * 4) {
+			return;
+		}
+	}
+	if (warned_config.insert(offset).second) {
+		Logger::warning("Unknown gpu config register %s: 0x%X (logged once)", access, addr);
+	}
+}
+
+
+GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock, const std::string &backend) :
 	dc0("TV"),
 	dc1("DRC"),
-	cp(physmem, clock, &tiling),
+	cp(physmem, clock, &tiling, backend),
 	dma(physmem)
 {
 	this->physmem = physmem;
@@ -1104,6 +1229,7 @@ void GPUController::reset() {
 	gb_tiling_config = 0;
 	tiling.reset();
 	cc_rb_backend_disable = 0;
+	warned_config.clear();
 	
 	dc0.reset();
 	dc1.reset();
@@ -1230,6 +1356,12 @@ uint32_t GPUController::read(uint32_t addr) {
 	if (GPU_DMA_START <= addr && addr < GPU_DMA_END) return dma.read(addr);
 	if (GPU_HDP_START <= addr && addr < GPU_HDP_END) return hdp.read(addr);
 	if (GPU_TILING_START <= addr && addr < GPU_TILING_END) return hdp.read(addr);
+	if (addr == CPController::CP_ME_CNTL) return cp.read(addr);
+	if (GPU_CONTEXT_START <= addr && addr < GPU_CONTEXT_END) return cp.stored_reg(addr - 0xC200000);
+	if (GPU_CONFIG_START <= addr && addr < GPU_CONFIG_END) {
+		check_config_reg(addr, "read");
+		return cp.stored_reg(addr - 0xC200000);
+	}
 
 	Logger::warning("Unknown gpu read: 0x%X", addr);
 	return 0;
@@ -1303,6 +1435,12 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 	else if (GPU_DMA_START <= addr && addr < GPU_DMA_END) dma.write(addr, value);
 	else if (GPU_HDP_START <= addr && addr < GPU_HDP_END) hdp.write(addr, value);
 	else if (GPU_TILING_START <= addr && addr < GPU_TILING_END) hdp.write(addr, value);
+	else if (addr == CPController::CP_ME_CNTL) cp.write(addr, value);
+	else if (GPU_CONTEXT_START <= addr && addr < GPU_CONTEXT_END) cp.store_reg(addr - 0xC200000, value);
+	else if (GPU_CONFIG_START <= addr && addr < GPU_CONFIG_END) {
+		check_config_reg(addr, "write");
+		cp.store_reg(addr - 0xC200000, value);
+	}
 	
 	else {
 		Logger::warning("Unknown gpu write: 0x%X (0x%08X)", addr, value);

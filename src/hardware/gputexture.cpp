@@ -186,6 +186,14 @@ uint32_t GPUTextureUnit::format_bits(uint32_t format) {
 	return bits;
 }
 
+bool GPUTextureUnit::format_components(uint32_t format, uint32_t *bits, bool *is_float) {
+	const FormatInfo *info = find_format(format);
+	if (!info) return false;
+	for (int i = 0; i < 4; i++) bits[i] = info->bits[i];
+	*is_float = info->is_float;
+	return true;
+}
+
 bool GPUTextureUnit::decode(const Element &element, const uint8_t *data, uint32_t *result) {
 	const FormatInfo *info = find_format(element.format);
 	if (!info) return false;

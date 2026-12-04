@@ -2,8 +2,10 @@
 #pragma once
 
 #include "hardware/gputiling.h"
-#include "hardware/gpurender.h"
+#include "hardware/gpubackend.h"
 
+#include <memory>
+#include <string>
 #include <vector>
 #include <deque>
 #include <mutex>
@@ -97,22 +99,31 @@ private:
 
 
 // PM4 command processor (micro engine + prefetch parser). Draw packets are
-// executed by the software renderer (GPURenderer).
+// executed by the selected backend (GPUBackend).
 //
 // Packets are executed in order. Indirect buffers are kept on a stack instead
 // of being run recursively, so that a packet that has to wait (WAIT_REG_MEM,
 // MEM_SEMAPHORE wait) can stall the whole command stream and be retried later
 // from GPUController::update(), like the hardware does.
 //
-// GPU registers set by packets are kept in a local register file. Writes to
-// the config register space (offset < 0x28000) are also forwarded to the MMIO
-// registers, because some of them have side effects (scratch
-// registers, WAIT_UNTIL, ...).
+// GPU registers set by packets are kept in a local register file, which the
+// renderer reads. Packet accesses to the config register space (offset <
+// 0x28000) go through the MMIO registers instead, because some of them have
+// side effects (scratch registers, WAIT_UNTIL, ...). The MMIO handler stores
+// the plain config registers back into the register file (store_reg), so
+// packets, the renderer and the CPU all see the same value. Direct MMIO
+// accesses of the CPU to the context and constant registers (offset >=
+// 0x28000) use the register file as well.
 class PM4Processor {
 public:
-	PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling);
+	PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend);
 
 	void reset();
+
+	// Register file access without side effects, for MMIO accesses to the
+	// plain config registers and to the context / constant registers
+	uint32_t stored_reg(uint32_t offset);
+	void store_reg(uint32_t offset, uint32_t value);
 
 	// Feeds one dword of the ring buffer. Only call it when run() returned
 	// true.
@@ -125,7 +136,10 @@ public:
 	bool busy();
 	bool check_interrupts();
 
-	void log_draws(uint32_t count) { renderer.log_draws(count); }
+	void log_draws(uint32_t count) { renderer->log_draws(count); }
+
+	// Called when the ring buffer is empty: rendering results go to memory
+	void idle() { renderer->flush(); }
 
 private:
 	enum Opcode {
@@ -220,6 +234,7 @@ private:
 	void feed(Parser &parser, uint32_t value);
 	bool execute(Parser &parser); // false: the packet has to wait
 
+	static bool accesses_memory(int opcode);
 	void call_ib(uint32_t addr, uint32_t size);
 	void draw(uint32_t count, bool indexed, uint32_t index_addr, const uint32_t *immediate);
 	void set_regs(RegClass cls, uint32_t index, const uint32_t *values, size_t count);
@@ -251,7 +266,7 @@ private:
 	uint32_t shadow_base[CLASS_COUNT];
 	uint32_t strmout_filled[4];
 
-	GPURenderer renderer;
+	std::unique_ptr<GPUBackend> renderer;
 	uint32_t index_base;
 	uint32_t index_type; // INDEX_TYPE packet: type (1-0), swap mode (3-2)
 	uint32_t num_instances;
@@ -270,7 +285,14 @@ public:
 	static const uint32_t RB_NO_UPDATE = 1 << 27; // no read pointer writeback
 	static const uint32_t RB_RPTR_WR_ENA = 1u << 31; // CP_RB_RPTR_WR sets the read pointer
 
+	// CP_ME_CNTL [R: Linux r600d.h]: the kernel halts the micro engine (and
+	// the prefetch parser, bit 26) while it loads the microcode
+	static const uint32_t ME_CNTL_ME_HALT = 1 << 28;
+
 	enum Register  {
+		// In the config register space
+		CP_ME_CNTL = 0xC2086D8,
+
 		// Ring buffer
 		CP_RB_BASE = 0xC20C100,
 		CP_RB_CNTL = 0xC20C104,
@@ -289,7 +311,7 @@ public:
 		CP_ME_RAM_DATA = 0xC20C160
 	};
 	
-	CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling);
+	CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend);
 	
 	void reset();
 	void process();
@@ -299,6 +321,10 @@ public:
 
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
+
+	// MMIO access to the PM4 register file
+	uint32_t stored_reg(uint32_t offset) { return pm4.stored_reg(offset); }
+	void store_reg(uint32_t offset, uint32_t value) { pm4.store_reg(offset, value); }
 
 	bool check_interrupts();
 
@@ -316,6 +342,8 @@ private:
 	uint32_t rb_wptr;
 	uint32_t rb_wptr_delay;
 	uint32_t rb_rptr_wr;
+
+	uint32_t me_cntl;
 	
 	uint32_t pfp_ucode_addr;
 	uint32_t pfp_ucode_data[0x350];
@@ -499,7 +527,17 @@ public:
 		
 		GPU_GB_TILING_CONFIG = 0xC2098F0,
 		GPU_CC_RB_BACKEND_DISABLE = 0xC2098F4,
-		
+
+		// Register window of SET_CONFIG_REG [R: r600d.h
+		// PACKET3_SET_CONFIG_REG_OFFSET / _END]
+		GPU_CONFIG_START = 0xC208000,
+		GPU_CONFIG_END = 0xC20AC00,
+
+		// Context, ALU constant, resource, sampler, ... registers (PM4 register
+		// file offsets 0x28000 - 0x3FFFF)
+		GPU_CONTEXT_START = 0xC228000,
+		GPU_CONTEXT_END = 0xC240000,
+
 		GPU_HDP_START = 0xC202C00,
 		GPU_HDP_END = 0xC203000,
 		
@@ -519,7 +557,7 @@ public:
 		GPU_TILING_END = 0xD2000000
 	};
 	
-	GPUController(PhysicalMemory *physmem, EmulatedClock *clock);
+	GPUController(PhysicalMemory *physmem, EmulatedClock *clock, const std::string &backend);
 	
 	void reset();
 	void update();
@@ -540,6 +578,7 @@ public:
 
 private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);
+	void check_config_reg(uint32_t addr, const char *access);
 
 	PhysicalMemory *physmem;
 	EmulatedClock *clock;
@@ -580,5 +619,7 @@ private:
 	uint32_t gb_tiling_config;
 	GPUTiling tiling;
 	uint32_t cc_rb_backend_disable;
-	
+
+	std::unordered_set<uint32_t> warned_config;
+
 };

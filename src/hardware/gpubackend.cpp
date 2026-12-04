@@ -1,0 +1,255 @@
+#include "hardware/gpubackend.h"
+#include "hardware/gpuregs.h"
+#include "hardware/gpurender.h"
+#include "hardware/gputexture.h"
+#include "hardware/gpuvulkan.h"
+
+#include "common/exceptions.h"
+#include "common/logger.h"
+#include "common/stringutils.h"
+
+#include <algorithm>
+
+#include <cstring>
+
+
+static float as_float(uint32_t value) {
+	float f;
+	memcpy(&f, &value, 4);
+	return f;
+}
+
+// Scissor register pair: x in the low, y in the high half. The screen
+// scissor has 15 bit coordinates, the others 14 bit ones (bit 31 of the
+// window, generic and viewport scissor TL is WINDOW_OFFSET_DISABLE)
+// [R: Mesa r600d.h, S_028030/S_028204/S_028240/S_028250]
+static void intersect(int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1, uint32_t tl, uint32_t br, uint32_t mask) {
+	*x0 = std::max(*x0, (int32_t)(tl & mask));
+	*y0 = std::max(*y0, (int32_t)((tl >> 16) & mask));
+	*x1 = std::min(*x1, (int32_t)(br & mask));
+	*y1 = std::min(*y1, (int32_t)((br >> 16) & mask));
+}
+
+
+GPUWarnings::GPUWarnings(const char *prefix) {
+	this->prefix = prefix;
+}
+
+void GPUWarnings::reset() {
+	std::lock_guard<std::mutex> lock(mutex);
+	warned.clear();
+}
+
+void GPUWarnings::warn(uint32_t key, const std::string &message) {
+	std::lock_guard<std::mutex> lock(mutex);
+	if (std::find(warned.begin(), warned.end(), key) == warned.end()) {
+		warned.push_back(key);
+		Logger::warning("%s: %s (logged once)", std::string(prefix), message);
+	}
+}
+
+
+void GPURenderState::read_targets(const uint32_t *regs, GPUWarnings &warnings) {
+	uint32_t target_mask = regs[CB_TARGET_MASK / 4];
+	uint32_t shader_mask = regs[CB_SHADER_MASK / 4];
+	uint32_t color_control = regs[CB_COLOR_CONTROL / 4];
+	bool per_mrt_blend = (color_control >> 7) & 1;
+
+	// SPECIAL_OP: 0 = normal, 1 = disable (no color writes, depth only)
+	uint32_t special_op = (color_control >> 4) & 7;
+	bool color_disabled = special_op == 1;
+	if (special_op > 1) {
+		warnings.warn(0x01000000 | special_op, StringUtils::format("CB special operation %i not implemented", special_op));
+	}
+	uint32_t rop3 = (color_control >> 16) & 0xFF;
+	if (rop3 != 0xCC) {
+		warnings.warn(0x02000000 | rop3, StringUtils::format("CB ROP3 0x%02X not implemented", rop3));
+	}
+
+	for (int i = 0; i < 8; i++) {
+		Target &t = targets[i];
+		uint32_t info = regs[CB_COLOR0_INFO / 4 + i];
+		uint32_t size = regs[CB_COLOR0_SIZE / 4 + i];
+		t.base = regs[CB_COLOR0_BASE / 4 + i] << 8;
+		t.mask = (target_mask >> (i * 4)) & (shader_mask >> (i * 4)) & 0xF;
+		t.format = (info >> 2) & 0x3F;
+		t.enabled = t.base && t.mask && t.format && !color_disabled;
+		if (!t.enabled) continue;
+
+		t.endian = info & 3;
+		t.tile_mode = (info >> 8) & 0xF;
+		t.number_type = (info >> 12) & 7;
+		t.comp_swap = (info >> 16) & 3;
+		t.pitch = ((size & 0x3FF) + 1) * 8;
+		t.height = (((size >> 10) & 0xFFFFF) + 1) * 64 / t.pitch;
+		t.slice = regs[CB_COLOR0_VIEW / 4 + i] & 0x7FF;
+		t.bpp = GPUTextureUnit::format_bits(t.format);
+		t.blend = (color_control >> (8 + i)) & 1;
+		t.blend_control = per_mrt_blend ? regs[CB_BLEND0_CONTROL / 4 + i] : regs[CB_BLEND_CONTROL / 4];
+		if (!t.bpp) {
+			warnings.warn(0x03000000 | t.format, StringUtils::format("color buffer format 0x%X not implemented", t.format));
+			t.enabled = false;
+		}
+	}
+}
+
+void GPURenderState::read_depth(const uint32_t *regs, GPUWarnings &warnings) {
+	uint32_t control = regs[DB_DEPTH_CONTROL / 4];
+	uint32_t info = regs[DB_DEPTH_INFO / 4];
+	uint32_t size = regs[DB_DEPTH_SIZE / 4];
+
+	if (control & 1) {
+		warnings.warn(0x04000000, "stencil test not implemented");
+	}
+
+	depth.test = (control >> 1) & 1;
+	depth.write = (control >> 2) & 1;
+	depth.func = (control >> 4) & 7;
+	depth.clear = regs[DB_RENDER_CONTROL / 4] & 1;
+	depth.clear_value = as_float(regs[DB_DEPTH_CLEAR / 4]);
+	depth.base = regs[DB_DEPTH_BASE / 4] << 8;
+	depth.format = info & 7;
+	depth.tile_mode = (info >> 15) & 0xF;
+	depth.pitch = ((size & 0x3FF) + 1) * 8;
+	depth.height = (((size >> 10) & 0xFFFFF) + 1) * 64 / depth.pitch;
+
+	switch (depth.format) {
+		case DEPTH_16: depth.bpp = 16; break;
+		case DEPTH_X8_24:
+		case DEPTH_8_24:
+		case DEPTH_32_FLOAT: depth.bpp = 32; break;
+		case DEPTH_X24_8_32_FLOAT: depth.bpp = 64; break;
+		default: depth.bpp = 0; break;
+	}
+
+	depth.enabled = depth.base && (depth.test || depth.clear);
+	if (depth.enabled && !depth.bpp) {
+		warnings.warn(0x05000000 | depth.format, StringUtils::format("depth format %i not implemented", depth.format));
+		depth.enabled = false;
+	}
+}
+
+void GPURenderState::read(const uint32_t *regs, GPUWarnings &warnings) {
+	uint32_t mode = regs[PA_SU_SC_MODE_CNTL / 4];
+	cull_front = mode & 1;
+	cull_back = (mode >> 1) & 1;
+	front_ccw = !((mode >> 2) & 1);
+	provoking_last = (mode >> 19) & 1;
+	pixel_center = (regs[PA_SU_VTX_CNTL / 4] & 1) ? 0.5f : 0.0f;
+
+	vte_control = regs[PA_CL_VTE_CNTL / 4];
+	for (int i = 0; i < 6; i++) {
+		viewport[i] = as_float(regs[PA_CL_VPORT_XSCALE_0 / 4 + i]);
+	}
+
+	uint32_t alpha = regs[SX_ALPHA_TEST_CONTROL / 4];
+	alpha_test = (alpha >> 3) & 1;
+	alpha_func = alpha & 7;
+	alpha_ref = as_float(regs[SX_ALPHA_REF / 4]);
+
+	// Scissor: screen, window, generic and viewport scissor together
+	int32_t x0 = 0, y0 = 0, x1 = 0x4000, y1 = 0x4000;
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_SCREEN_SCISSOR_TL / 4], regs[PA_SC_SCREEN_SCISSOR_BR / 4], 0x7FFF);
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_WINDOW_SCISSOR_TL / 4], regs[PA_SC_WINDOW_SCISSOR_BR / 4], 0x3FFF);
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_GENERIC_SCISSOR_TL / 4], regs[PA_SC_GENERIC_SCISSOR_BR / 4], 0x3FFF);
+	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_VPORT_SCISSOR_0_TL / 4], regs[PA_SC_VPORT_SCISSOR_0_BR / 4], 0x3FFF);
+	scissor.x0 = x0;
+	scissor.y0 = y0;
+	scissor.x1 = x1;
+	scissor.y1 = y1;
+	if (regs[PA_SC_WINDOW_OFFSET / 4]) {
+		warnings.warn(0x06000000, "window offset not implemented");
+	}
+
+	// Parameter exports of the vertex shader, by semantic
+	for (int i = 0; i < 32; i++) {
+		vs_semantic[i] = (regs[SPI_VS_OUT_ID_0 / 4 + i / 4] >> ((i % 4) * 8)) & 0xFF;
+	}
+
+	uint32_t in0 = regs[SPI_PS_IN_CONTROL_0 / 4];
+	uint32_t in1 = regs[SPI_PS_IN_CONTROL_1 / 4];
+	ps_input_count = std::min<uint32_t>(in0 & 0x3F, 32);
+	ps_position = (in0 >> 8) & 1;
+	ps_position_gpr = (in0 >> 10) & 0x1F;
+	ps_face = (in1 >> 8) & 1;
+	ps_face_chan = (in1 >> 9) & 3;
+	ps_face_all_bits = (in1 >> 11) & 1;
+	ps_face_gpr = (in1 >> 12) & 0x1F;
+	for (uint32_t i = 0; i < 32; i++) {
+		ps_input_cntl[i] = regs[SPI_PS_INPUT_CNTL_0 / 4 + i];
+	}
+
+	read_targets(regs, warnings);
+	read_depth(regs, warnings);
+
+	// Nothing is written outside of the bound surfaces, so the scan
+	// converter does not need to visit those pixels (GX2 leaves the generic
+	// scissor at 8192x8192).
+	int32_t width = 0, height = 0;
+	for (int i = 0; i < 8; i++) {
+		if (targets[i].enabled) {
+			width = std::max(width, (int32_t)targets[i].pitch);
+			height = std::max(height, (int32_t)targets[i].height);
+		}
+	}
+	if (depth.enabled) {
+		width = std::max(width, (int32_t)depth.pitch);
+		height = std::max(height, (int32_t)depth.height);
+	}
+	scissor.x1 = std::min(scissor.x1, width);
+	scissor.y1 = std::min(scissor.y1, height);
+}
+
+// SPI_PS_INPUT_CNTL_n selects the parameter by semantic: SEMANTIC (7-0)
+int GPURenderState::vs_param(uint32_t input, uint32_t param_mask) const {
+	uint32_t semantic = ps_input_cntl[input] & 0xFF;
+	for (int p = 0; p < 32; p++) {
+		if ((param_mask >> p) & 1 && vs_semantic[p] == semantic) {
+			return p;
+		}
+	}
+	return -1;
+}
+
+
+GPUBackend *GPUBackend::create(const std::string &name, PhysicalMemory *physmem, const GPUTiling *tiling) {
+	if (name == "sw") {
+		return new GPURenderer(physmem, tiling);
+	}
+	if (name == "vk") {
+		return new GPUVulkanRenderer(physmem, tiling, false);
+	}
+	if (name == "compare") {
+		return new GPUCompareBackend(new GPURenderer(physmem, tiling), new GPUVulkanRenderer(physmem, tiling, true));
+	}
+	runtime_error("Unknown GPU backend: %s", name);
+	return nullptr;
+}
+
+
+GPUCompareBackend::GPUCompareBackend(GPUBackend *reference, GPUBackend *test) :
+	reference(reference),
+	test(test)
+{}
+
+void GPUCompareBackend::reset() {
+	reference->reset();
+	test->reset();
+}
+
+// The test renderer reads its input from memory before the reference
+// renderer changes it
+void GPUCompareBackend::draw(const uint32_t *regs, const Draw &draw) {
+	test->draw(regs, draw);
+	reference->draw(regs, draw);
+}
+
+void GPUCompareBackend::flush() {
+	reference->flush();
+	test->flush();
+}
+
+void GPUCompareBackend::log_draws(uint32_t count) {
+	reference->log_draws(count);
+	test->log_draws(count);
+}

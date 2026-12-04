@@ -8,3 +8,6 @@
 #define SYSLOG 1
 #define DSPDMA 1
 #define HISTORY 1
+
+// Saves the SPIR-V of the Vulkan renderer to gpu_spirv/ (for spirv-val)
+#define GPU_SPIRV_DUMP 0

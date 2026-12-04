@@ -54,6 +54,11 @@ std::string platform_data_dir();
 // Returns false if the file does not exist.
 bool platform_file_size(const char *path, uint64_t *size);
 
+// Shared libraries: null if the library or symbol does not exist
+void *platform_load_library(const char *name);
+void *platform_library_symbol(void *library, const char *name);
+void platform_free_library(void *library);
+
 
 #ifdef _WIN32
 // Positional read/write without moving a shared file offset (like POSIX).

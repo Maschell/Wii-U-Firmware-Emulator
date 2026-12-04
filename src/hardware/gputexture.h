@@ -117,11 +117,19 @@ public:
 	static uint32_t format_bits(uint32_t format);
 	static bool is_compressed(uint32_t format);
 
+	// Bits of the components x-w (x from the lowest bit, 0 = not in the
+	// format) and whether they are floats. False for unknown and block
+	// compressed formats.
+	static bool format_components(uint32_t format, uint32_t *bits, bool *is_float);
+
 	// Converts one element (little endian bytes) to four values
 	static bool decode(const Element &element, const uint8_t *data, uint32_t *result);
 
 	// Converts four values (as returned by decode) to one element
 	static bool encode(const Element &element, const uint32_t *values, uint8_t *data);
+
+	// Texel (x, y) of a BC1-BC5 block (unsigned normalized), as floats
+	static void decode_block(uint32_t format, const uint8_t *data, uint32_t x, uint32_t y, uint32_t *result);
 
 private:
 	struct Texture {
@@ -145,7 +153,6 @@ private:
 	bool read_texture(const uint32_t *regs, uint32_t index, Texture *texture);
 	void read_texel(const Texture &texture, int32_t x, int32_t y, uint32_t slice, float *result);
 	void read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result);
-	static void decode_block(uint32_t format, const uint8_t *data, uint32_t x, uint32_t y, uint32_t *result);
 
 	void warn_once(uint32_t key, const char *message);
 

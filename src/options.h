@@ -68,6 +68,11 @@ public:
 	// Show the TV and GamePad picture in a window (--window)
 	bool window;
 
+	// Renderer of the GPU draws: sw (software, default), vk (Vulkan) or
+	// compare (both, the Vulkan results are checked against the software
+	// renderer)
+	std::string gpuBackend;
+
 	// The battery backed RTC lost its supply before this power on, so its
 	// registers come up in their reset state (boot0 then boots from SD)
 	bool rtcPowerLoss;

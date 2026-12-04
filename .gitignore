@@ -10,3 +10,4 @@ main.i64
 main.exe
 setup/
 __pycache__/
+gpu_spirv/

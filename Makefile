@@ -12,6 +12,9 @@ ifeq ($(OS),Windows_NT)
 # - static, so main.exe runs without the MSYS2 DLLs in PATH
 FLAGS += -D_FILE_OFFSET_BITS=64 -D__USE_MINGW_ANSI_STDIO=1 -mno-red-zone
 LIBS += -ltermcap -lws2_32 -lcrypt32 -lgdi32 -luser32 -static
+else
+# dlopen of the Vulkan loader (--gpu vk)
+LIBS += -ldl
 endif
 
 LDFLAGS = $(FLAGS) -pthread

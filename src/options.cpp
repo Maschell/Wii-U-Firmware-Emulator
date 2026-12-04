@@ -19,6 +19,7 @@ Options::Options() {
 	blankStorage = false;
 	scanoutDump = false;
 	window = false;
+	gpuBackend = "sw";
 	rtcPowerLoss = false;
 }
 
@@ -53,6 +54,10 @@ bool Options::parse(int argc, const char *argv[]) {
 		else if (strcmp(arg, "--blank-storage") == 0) blankStorage = true;
 		else if (strcmp(arg, "--scanout-dump") == 0) scanoutDump = true;
 		else if (strcmp(arg, "--window") == 0) window = true;
+		else if (strcmp(arg, "--gpu") == 0 && hasValue) {
+			gpuBackend = argv[++i];
+			if (gpuBackend != "sw" && gpuBackend != "vk" && gpuBackend != "compare") return false;
+		}
 		else if (strcmp(arg, "--rtc-power-loss") == 0) rtcPowerLoss = true;
 		else if (strcmp(arg, "--otp") == 0 && hasValue) {
 			otpFile = argv[++i];

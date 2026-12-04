@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <sys/stat.h>
 #else
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #endif
@@ -120,6 +121,38 @@ bool platform_file_size(const char *path, uint64_t *size) {
 	if (stat(path, &st) < 0) return false;
 	*size = st.st_size;
 	return true;
+}
+
+#endif
+
+
+// Shared libraries (the Vulkan loader)
+#ifdef _WIN32
+
+void *platform_load_library(const char *name) {
+	return (void *)LoadLibraryA(name);
+}
+
+void *platform_library_symbol(void *library, const char *name) {
+	return (void *)GetProcAddress((HMODULE)library, name);
+}
+
+void platform_free_library(void *library) {
+	FreeLibrary((HMODULE)library);
+}
+
+#else
+
+void *platform_load_library(const char *name) {
+	return dlopen(name, RTLD_NOW | RTLD_LOCAL);
+}
+
+void *platform_library_symbol(void *library, const char *name) {
+	return dlsym(library, name);
+}
+
+void platform_free_library(void *library) {
+	dlclose(library);
 }
 
 #endif

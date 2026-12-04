@@ -1,4 +1,5 @@
 #include "hardware/gpurender.h"
+#include "hardware/gpuregs.h"
 #include "hardware/gputiling.h"
 
 #include "common/logger.h"
@@ -13,93 +14,6 @@
 #include <cmath>
 #include <cstring>
 
-
-// Register offsets (bytes) [R: R6xx/R7xx register reference]
-enum {
-	VGT_PRIMITIVE_TYPE = 0x8958,
-	VGT_MAX_VTX_INDX = 0x28400,
-	VGT_MIN_VTX_INDX = 0x28404,
-	VGT_INDX_OFFSET = 0x28408,
-
-	DB_DEPTH_SIZE = 0x28000,
-	DB_DEPTH_VIEW = 0x28004,
-	DB_DEPTH_BASE = 0x2800C,
-	DB_DEPTH_INFO = 0x28010,
-	PA_SC_SCREEN_SCISSOR_TL = 0x28030,
-	PA_SC_SCREEN_SCISSOR_BR = 0x28034,
-	CB_COLOR0_BASE = 0x28040,
-	CB_COLOR0_SIZE = 0x28060,
-	CB_COLOR0_VIEW = 0x28080,
-	CB_COLOR0_INFO = 0x280A0,
-	PA_SC_WINDOW_OFFSET = 0x28200,
-	PA_SC_WINDOW_SCISSOR_TL = 0x28204,
-	PA_SC_WINDOW_SCISSOR_BR = 0x28208,
-	CB_TARGET_MASK = 0x28238,
-	CB_SHADER_MASK = 0x2823C,
-	PA_SC_GENERIC_SCISSOR_TL = 0x28240,
-	PA_SC_GENERIC_SCISSOR_BR = 0x28244,
-	PA_SC_VPORT_SCISSOR_0_TL = 0x28250,
-	PA_SC_VPORT_SCISSOR_0_BR = 0x28254,
-	SX_ALPHA_TEST_CONTROL = 0x28410,
-	CB_BLEND_RED = 0x28414,
-	SX_ALPHA_REF = 0x28438,
-	PA_CL_VPORT_XSCALE_0 = 0x2843C,
-	SPI_VS_OUT_ID_0 = 0x28614,
-	SPI_PS_INPUT_CNTL_0 = 0x28644,
-	SPI_VS_OUT_CONFIG = 0x286C4,
-	SPI_PS_IN_CONTROL_0 = 0x286CC,
-	SPI_PS_IN_CONTROL_1 = 0x286D0,
-	CB_BLEND0_CONTROL = 0x28780,
-	DB_DEPTH_CONTROL = 0x28800,
-	CB_BLEND_CONTROL = 0x28804,
-	CB_COLOR_CONTROL = 0x28808,
-	DB_SHADER_CONTROL = 0x2880C,
-	PA_CL_CLIP_CNTL = 0x28810,
-	PA_SU_SC_MODE_CNTL = 0x28814,
-	PA_CL_VTE_CNTL = 0x28818,
-	SQ_PGM_START_PS = 0x28840,
-	SQ_PGM_RESOURCES_PS = 0x28850,
-	SQ_PGM_EXPORTS_PS = 0x28854,
-	SQ_PGM_START_VS = 0x28858,
-	SQ_PGM_RESOURCES_VS = 0x28868,
-	SQ_PGM_START_FS = 0x28894,
-	PA_SU_VTX_CNTL = 0x28C08,
-	DB_RENDER_CONTROL = 0x28D0C,
-	DB_DEPTH_CLEAR = 0x28D2C
-};
-
-// VGT_DI_PRIMITIVE_TYPE
-enum {
-	PRIM_POINTLIST = 0x01,
-	PRIM_LINELIST = 0x02,
-	PRIM_LINESTRIP = 0x03,
-	PRIM_TRILIST = 0x04,
-	PRIM_TRIFAN = 0x05,
-	PRIM_TRISTRIP = 0x06,
-	PRIM_RECTLIST = 0x11,
-	PRIM_QUADLIST = 0x13
-};
-
-// NUMBER_TYPE of CB_COLOR*_INFO
-enum {
-	NUMBER_UNORM = 0,
-	NUMBER_SNORM = 1,
-	NUMBER_USCALED = 2,
-	NUMBER_SSCALED = 3,
-	NUMBER_UINT = 4,
-	NUMBER_SINT = 5,
-	NUMBER_SRGB = 6,
-	NUMBER_FLOAT = 7
-};
-
-// FORMAT of DB_DEPTH_INFO
-enum {
-	DEPTH_16 = 1,
-	DEPTH_X8_24 = 2,
-	DEPTH_8_24 = 3,
-	DEPTH_32_FLOAT = 6,
-	DEPTH_X24_8_32_FLOAT = 7
-};
 
 static const uint32_t MAX_GPRS = 128;
 static const uint32_t DRAW_LOG_LIMIT = 64;
@@ -137,17 +51,6 @@ static void swap_bytes(uint8_t *data, uint32_t size, uint32_t endian) {
 		std::reverse(data + i, data + i + unit);
 	}
 }
-
-// Scissor register pair: x in the low, y in the high half. The screen scissor has 15 bit coordinates, the others 14 bit ones (bit 31
-// of the window, generic and viewport scissor TL is WINDOW_OFFSET_DISABLE)
-// [R: Mesa r600d.h, S_028030/S_028204/S_028240/S_028250]
-static void intersect(int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1, uint32_t tl, uint32_t br, uint32_t mask) {
-	*x0 = std::max(*x0, (int32_t)(tl & mask));
-	*y0 = std::max(*y0, (int32_t)((tl >> 16) & mask));
-	*x1 = std::min(*x1, (int32_t)(br & mask));
-	*y1 = std::min(*y1, (int32_t)((br >> 16) & mask));
-}
-
 
 // Threads that shade pixels, including the GPU thread. The emulator itself
 // keeps four threads busy (ARM and three PowerPC cores).
@@ -218,7 +121,8 @@ void GPURenderer::ThreadPool::loop(int index) {
 GPURenderer::GPURenderer(PhysicalMemory *physmem, const GPUTiling *tiling) :
 	textures(physmem, tiling),
 	shader(physmem, &textures),
-	pool(raster_threads())
+	pool(raster_threads()),
+	warnings("GPU renderer")
 {
 	this->physmem = physmem;
 	this->tiling = tiling;
@@ -234,7 +138,7 @@ GPURenderer::~GPURenderer() {}
 void GPURenderer::reset() {
 	textures.reset();
 	shader.reset();
-	warned.clear();
+	warnings.reset();
 	draw_count = 0;
 	log_budget = DRAW_LOG_LIMIT;
 	logging = false;
@@ -243,11 +147,7 @@ void GPURenderer::reset() {
 }
 
 void GPURenderer::warn_once(uint32_t key, const char *message) {
-	std::lock_guard<std::mutex> lock(warn_mutex);
-	if (std::find(warned.begin(), warned.end(), key) == warned.end()) {
-		warned.push_back(key);
-		Logger::warning("GPU renderer: %s (logged once)", message);
-	}
+	warnings.warn(key, message);
 }
 
 void GPURenderer::log_draws(uint32_t count) {
@@ -269,89 +169,9 @@ void GPURenderer::log_draw(const Draw &draw) {
 		regs[CB_TARGET_MASK / 4], regs[CB_COLOR_CONTROL / 4], regs[CB_BLEND0_CONTROL / 4],
 		regs[DB_DEPTH_CONTROL / 4], regs[DB_DEPTH_INFO / 4], regs[DB_RENDER_CONTROL / 4],
 		regs[PA_SU_SC_MODE_CNTL / 4], regs[PA_CL_VTE_CNTL / 4],
-		viewport[0], viewport[1], viewport[2], viewport[3], scissor.x0, scissor.y0, scissor.x1, scissor.y1,
-		regs[CB_SHADER_MASK / 4], regs[SQ_PGM_EXPORTS_PS / 4], ps_input_count
+		state.viewport[0], state.viewport[1], state.viewport[2], state.viewport[3], state.scissor.x0, state.scissor.y0, state.scissor.x1, state.scissor.y1,
+		regs[CB_SHADER_MASK / 4], regs[SQ_PGM_EXPORTS_PS / 4], state.ps_input_count
 	);
-}
-
-void GPURenderer::setup_targets() {
-	uint32_t target_mask = regs[CB_TARGET_MASK / 4];
-	uint32_t shader_mask = regs[CB_SHADER_MASK / 4];
-	uint32_t color_control = regs[CB_COLOR_CONTROL / 4];
-	bool per_mrt_blend = (color_control >> 7) & 1;
-
-	// SPECIAL_OP: 0 = normal, 1 = disable (no color writes, depth only)
-	uint32_t special_op = (color_control >> 4) & 7;
-	bool color_disabled = special_op == 1;
-	if (special_op > 1) {
-		warn_once(0x01000000 | special_op, StringUtils::format("CB special operation %i not implemented", special_op).c_str());
-	}
-	uint32_t rop3 = (color_control >> 16) & 0xFF;
-	if (rop3 != 0xCC) {
-		warn_once(0x02000000 | rop3, StringUtils::format("CB ROP3 0x%02X not implemented", rop3).c_str());
-	}
-
-	for (int i = 0; i < 8; i++) {
-		Target &t = targets[i];
-		uint32_t info = regs[CB_COLOR0_INFO / 4 + i];
-		uint32_t size = regs[CB_COLOR0_SIZE / 4 + i];
-		t.base = regs[CB_COLOR0_BASE / 4 + i] << 8;
-		t.mask = (target_mask >> (i * 4)) & (shader_mask >> (i * 4)) & 0xF;
-		t.format = (info >> 2) & 0x3F;
-		t.enabled = t.base && t.mask && t.format && !color_disabled;
-		if (!t.enabled) continue;
-
-		t.endian = info & 3;
-		t.tile_mode = (info >> 8) & 0xF;
-		t.number_type = (info >> 12) & 7;
-		t.comp_swap = (info >> 16) & 3;
-		t.pitch = ((size & 0x3FF) + 1) * 8;
-		t.height = (((size >> 10) & 0xFFFFF) + 1) * 64 / t.pitch;
-		t.slice = regs[CB_COLOR0_VIEW / 4 + i] & 0x7FF;
-		t.bpp = GPUTextureUnit::format_bits(t.format);
-		t.blend = (color_control >> (8 + i)) & 1;
-		t.blend_control = per_mrt_blend ? regs[CB_BLEND0_CONTROL / 4 + i] : regs[CB_BLEND_CONTROL / 4];
-		if (!t.bpp) {
-			warn_once(0x03000000 | t.format, StringUtils::format("color buffer format 0x%X not implemented", t.format).c_str());
-			t.enabled = false;
-		}
-	}
-}
-
-void GPURenderer::setup_depth() {
-	uint32_t control = regs[DB_DEPTH_CONTROL / 4];
-	uint32_t info = regs[DB_DEPTH_INFO / 4];
-	uint32_t size = regs[DB_DEPTH_SIZE / 4];
-
-	if (control & 1) {
-		warn_once(0x04000000, "stencil test not implemented");
-	}
-
-	depth.test = (control >> 1) & 1;
-	depth.write = (control >> 2) & 1;
-	depth.func = (control >> 4) & 7;
-	depth.clear = regs[DB_RENDER_CONTROL / 4] & 1;
-	depth.clear_value = as_float(regs[DB_DEPTH_CLEAR / 4]);
-	depth.base = regs[DB_DEPTH_BASE / 4] << 8;
-	depth.format = info & 7;
-	depth.tile_mode = (info >> 15) & 0xF;
-	depth.pitch = ((size & 0x3FF) + 1) * 8;
-	depth.height = (((size >> 10) & 0xFFFFF) + 1) * 64 / depth.pitch;
-
-	switch (depth.format) {
-		case DEPTH_16: depth.bpp = 16; break;
-		case DEPTH_X8_24:
-		case DEPTH_8_24:
-		case DEPTH_32_FLOAT: depth.bpp = 32; break;
-		case DEPTH_X24_8_32_FLOAT: depth.bpp = 64; break;
-		default: depth.bpp = 0; break;
-	}
-
-	depth.enabled = depth.base && (depth.test || depth.clear);
-	if (depth.enabled && !depth.bpp) {
-		warn_once(0x05000000 | depth.format, StringUtils::format("depth format %i not implemented", depth.format).c_str());
-		depth.enabled = false;
-	}
 }
 
 void GPURenderer::setup_state() {
@@ -359,75 +179,7 @@ void GPURenderer::setup_state() {
 	ps_program = regs[SQ_PGM_START_PS / 4] << 8;
 	context.regs = regs;
 	context.fetch_program = regs[SQ_PGM_START_FS / 4] << 8;
-
-	uint32_t mode = regs[PA_SU_SC_MODE_CNTL / 4];
-	cull_front = mode & 1;
-	cull_back = (mode >> 1) & 1;
-	front_ccw = !((mode >> 2) & 1);
-	provoking_last = (mode >> 19) & 1;
-	pixel_center = (regs[PA_SU_VTX_CNTL / 4] & 1) ? 0.5f : 0.0f;
-
-	vte_control = regs[PA_CL_VTE_CNTL / 4];
-	for (int i = 0; i < 6; i++) {
-		viewport[i] = as_float(regs[PA_CL_VPORT_XSCALE_0 / 4 + i]);
-	}
-
-	uint32_t alpha = regs[SX_ALPHA_TEST_CONTROL / 4];
-	alpha_test = (alpha >> 3) & 1;
-	alpha_func = alpha & 7;
-	alpha_ref = as_float(regs[SX_ALPHA_REF / 4]);
-
-	// Scissor: screen, window, generic and viewport scissor together
-	int32_t x0 = 0, y0 = 0, x1 = 0x4000, y1 = 0x4000;
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_SCREEN_SCISSOR_TL / 4], regs[PA_SC_SCREEN_SCISSOR_BR / 4], 0x7FFF);
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_WINDOW_SCISSOR_TL / 4], regs[PA_SC_WINDOW_SCISSOR_BR / 4], 0x3FFF);
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_GENERIC_SCISSOR_TL / 4], regs[PA_SC_GENERIC_SCISSOR_BR / 4], 0x3FFF);
-	intersect(&x0, &y0, &x1, &y1, regs[PA_SC_VPORT_SCISSOR_0_TL / 4], regs[PA_SC_VPORT_SCISSOR_0_BR / 4], 0x3FFF);
-	scissor.x0 = x0;
-	scissor.y0 = y0;
-	scissor.x1 = x1;
-	scissor.y1 = y1;
-	if (regs[PA_SC_WINDOW_OFFSET / 4]) {
-		warn_once(0x06000000, "window offset not implemented");
-	}
-
-	// Parameter exports of the vertex shader, by semantic
-	for (int i = 0; i < 32; i++) {
-		vs_semantic[i] = (regs[SPI_VS_OUT_ID_0 / 4 + i / 4] >> ((i % 4) * 8)) & 0xFF;
-	}
-
-	uint32_t in0 = regs[SPI_PS_IN_CONTROL_0 / 4];
-	uint32_t in1 = regs[SPI_PS_IN_CONTROL_1 / 4];
-	ps_input_count = std::min<uint32_t>(in0 & 0x3F, 32);
-	ps_position = (in0 >> 8) & 1;
-	ps_position_gpr = (in0 >> 10) & 0x1F;
-	ps_face = (in1 >> 8) & 1;
-	ps_face_chan = (in1 >> 9) & 3;
-	ps_face_all_bits = (in1 >> 11) & 1;
-	ps_face_gpr = (in1 >> 12) & 0x1F;
-	for (uint32_t i = 0; i < 32; i++) {
-		ps_input_cntl[i] = regs[SPI_PS_INPUT_CNTL_0 / 4 + i];
-	}
-
-	setup_targets();
-	setup_depth();
-
-	// Nothing is written outside of the bound surfaces, so the scan
-	// converter does not need to visit those pixels (GX2 leaves the generic
-	// scissor at 8192x8192).
-	int32_t width = 0, height = 0;
-	for (int i = 0; i < 8; i++) {
-		if (targets[i].enabled) {
-			width = std::max(width, (int32_t)targets[i].pitch);
-			height = std::max(height, (int32_t)targets[i].height);
-		}
-	}
-	if (depth.enabled) {
-		width = std::max(width, (int32_t)depth.pitch);
-		height = std::max(height, (int32_t)depth.height);
-	}
-	scissor.x1 = std::min(scissor.x1, width);
-	scissor.y1 = std::min(scissor.y1, height);
+	state.read(regs, warnings);
 }
 
 uint32_t GPURenderer::fetch_index(const Draw &draw, uint32_t i) {
@@ -474,21 +226,21 @@ bool GPURenderer::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex
 	// PA_CL_VTE_CNTL: VTX_XY_FMT (8), VTX_Z_FMT (9): coordinates are not
 	// divided by w; VTX_W0_FMT (10): w is not 1/w yet [R: R6xx register
 	// reference; GX2 and r600 drivers always set it].
-	float inv_w = (vte_control >> 10) & 1 ? 1.0f / w : w;
-	if (!((vte_control >> 8) & 1)) {
+	float inv_w = (state.vte_control >> 10) & 1 ? 1.0f / w : w;
+	if (!((state.vte_control >> 8) & 1)) {
 		if (!(w > 0)) return false; // [V] behind the eye, no near plane clipping
 		x *= inv_w;
 		y *= inv_w;
 	}
-	if (!((vte_control >> 9) & 1)) z *= inv_w;
+	if (!((state.vte_control >> 9) & 1)) z *= inv_w;
 
 	// Viewport: scale and offset enables in bits 0-5
-	if (vte_control & 1) x *= viewport[0];
-	if (vte_control & 2) x += viewport[1];
-	if (vte_control & 4) y *= viewport[2];
-	if (vte_control & 8) y += viewport[3];
-	if (vte_control & 16) z *= viewport[4];
-	if (vte_control & 32) z += viewport[5];
+	if (state.vte_control & 1) x *= state.viewport[0];
+	if (state.vte_control & 2) x += state.viewport[1];
+	if (state.vte_control & 4) y *= state.viewport[2];
+	if (state.vte_control & 8) y += state.viewport[3];
+	if (state.vte_control & 16) z *= state.viewport[4];
+	if (state.vte_control & 32) z += state.viewport[5];
 
 	vertex->x = x;
 	vertex->y = y;
@@ -519,8 +271,8 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 	stat_color = GPUVector{{0, 0, 0, 0}};
 	stat_vertices.clear();
 
-	bool any_target = depth.enabled && depth.write;
-	for (int i = 0; i < 8; i++) any_target |= targets[i].enabled;
+	bool any_target = state.depth.enabled && state.depth.write;
+	for (int i = 0; i < 8; i++) any_target |= state.targets[i].enabled;
 	if (!any_target || !draw.count) return;
 
 	uint32_t prim = regs[VGT_PRIMITIVE_TYPE / 4] & 0x3F;
@@ -646,8 +398,8 @@ void GPURenderer::rasterize() {
 		float maxx = std::max({t.v[0]->x, t.v[1]->x, t.v[2]->x});
 		float miny = std::min({t.v[0]->y, t.v[1]->y, t.v[2]->y});
 		float maxy = std::max({t.v[0]->y, t.v[1]->y, t.v[2]->y});
-		float w = std::max(0.0f, std::min(maxx, (float)scissor.x1) - std::max(minx, (float)scissor.x0));
-		float h = std::max(0.0f, std::min(maxy, (float)scissor.y1) - std::max(miny, (float)scissor.y0));
+		float w = std::max(0.0f, std::min(maxx, (float)state.scissor.x1) - std::max(minx, (float)state.scissor.x0));
+		float h = std::max(0.0f, std::min(maxy, (float)state.scissor.y1) - std::max(miny, (float)state.scissor.y0));
 		if (std::isfinite(w) && std::isfinite(h)) area += (uint64_t)w * (uint64_t)h;
 	}
 
@@ -683,10 +435,10 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 	// [V] window coordinates have y pointing down, so a triangle that is
 	// counter-clockwise on the screen has a negative area here
 	bool ccw = area < 0;
-	bool front = ccw == front_ccw;
+	bool front = ccw == state.front_ccw;
 	if (!rect) {
-		if (front && cull_front) return;
-		if (!front && cull_back) return;
+		if (front && state.cull_front) return;
+		if (!front && state.cull_back) return;
 	}
 
 	const Vertex *v[3] = {v0, v1, v2};
@@ -700,11 +452,11 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 	float miny = std::min({v[0]->y, v[1]->y, v[2]->y});
 	float maxy = std::max({v[0]->y, v[1]->y, v[2]->y});
 
-	int32_t x0 = scissor.x0, y0 = scissor.y0, x1 = scissor.x1, y1 = scissor.y1;
-	x0 = std::max(x0, (int32_t)std::max(-16384.0f, std::floor(minx - pixel_center)));
-	y0 = std::max(y0, (int32_t)std::max(-16384.0f, std::floor(miny - pixel_center)));
-	x1 = std::min(x1, (int32_t)std::min(16384.0f, std::ceil(maxx - pixel_center) + 1));
-	y1 = std::min(y1, (int32_t)std::min(16384.0f, std::ceil(maxy - pixel_center) + 1));
+	int32_t x0 = state.scissor.x0, y0 = state.scissor.y0, x1 = state.scissor.x1, y1 = state.scissor.y1;
+	x0 = std::max(x0, (int32_t)std::max(-16384.0f, std::floor(minx - state.pixel_center)));
+	y0 = std::max(y0, (int32_t)std::max(-16384.0f, std::floor(miny - state.pixel_center)));
+	x1 = std::min(x1, (int32_t)std::min(16384.0f, std::ceil(maxx - state.pixel_center) + 1));
+	y1 = std::min(y1, (int32_t)std::min(16384.0f, std::ceil(maxy - state.pixel_center) + 1));
 	if (x0 >= x1 || y0 >= y1) return;
 
 	// Edge i is opposite of vertex i. Pixels on an edge belong to the
@@ -723,14 +475,14 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 		edges[i].inclusive = dy < 0 || (dy == 0 && dx > 0);
 	}
 
-	const Vertex *provoking = provoking_last ? v2 : v0;
+	const Vertex *provoking = state.provoking_last ? v2 : v0;
 	const Vertex *ordered[4] = {v[0], v[1], v[2], provoking};
 
 	int32_t first = y0 + ((row - y0 % rows) % rows + rows) % rows;
 	for (int32_t y = first; y < y1; y += rows) {
-		float py = y + pixel_center;
+		float py = y + state.pixel_center;
 		for (int32_t x = x0; x < x1; x++) {
-			float px = x + pixel_center;
+			float px = x + state.pixel_center;
 			float w[3];
 			bool inside = true;
 			for (int i = 0; i < 3 && inside; i++) {
@@ -760,23 +512,16 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 	const Vertex *const *v, bool front)
 {
 	uint32_t num_gprs = std::min<uint32_t>(regs[SQ_PGM_RESOURCES_PS / 4] & 0xFF, MAX_GPRS);
-	for (uint32_t i = ps_input_count; i < num_gprs; i++) {
+	for (uint32_t i = state.ps_input_count; i < num_gprs; i++) {
 		worker.gprs[i] = GPUVector{{0, 0, 0, 0}};
 	}
 
 	// Interpolated inputs: SPI_PS_INPUT_CNTL_n selects the parameter by
 	// semantic: SEMANTIC (7-0), DEFAULT_VAL (9-8), FLAT_SHADE (10),
 	// SEL_LINEAR (12)
-	for (uint32_t i = 0; i < ps_input_count; i++) {
-		uint32_t cntl = ps_input_cntl[i];
-		uint32_t semantic = cntl & 0xFF;
-		int param = -1;
-		for (int p = 0; p < 32; p++) {
-			if ((v[0]->param_mask >> p) & 1 && vs_semantic[p] == semantic) {
-				param = p;
-				break;
-			}
-		}
+	for (uint32_t i = 0; i < state.ps_input_count; i++) {
+		uint32_t cntl = state.ps_input_cntl[i];
+		int param = state.vs_param(i, v[0]->param_mask);
 
 		GPUVector &gpr = worker.gprs[i];
 		if (param < 0) {
@@ -799,17 +544,17 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 		}
 	}
 
-	if (ps_position) {
-		GPUVector &gpr = worker.gprs[ps_position_gpr];
-		gpr.v[0] = as_bits(x + pixel_center);
-		gpr.v[1] = as_bits(y + pixel_center);
+	if (state.ps_position) {
+		GPUVector &gpr = worker.gprs[state.ps_position_gpr];
+		gpr.v[0] = as_bits(x + state.pixel_center);
+		gpr.v[1] = as_bits(y + state.pixel_center);
 		gpr.v[2] = as_bits(z);
 		gpr.v[3] = as_bits(bary[0] * v[0]->inv_w + bary[1] * v[1]->inv_w + bary[2] * v[2]->inv_w);
 	}
-	if (ps_face) {
+	if (state.ps_face) {
 		// [V] front facing: 1.0 (or all bits set) / back facing: 0
-		uint32_t value = front ? (ps_face_all_bits ? 0xFFFFFFFF : FLOAT_ONE) : 0;
-		worker.gprs[ps_face_gpr].v[ps_face_chan] = value;
+		uint32_t value = front ? (state.ps_face_all_bits ? 0xFFFFFFFF : FLOAT_ONE) : 0;
+		worker.gprs[state.ps_face_gpr].v[state.ps_face_chan] = value;
 	}
 
 	GPUShader::Exports exports;
@@ -820,51 +565,51 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 	shader.run(context, GPUShader::TYPE_PIXEL, ps_program, worker.gprs.data(), &exports);
 	if (exports.killed) return;
 
-	if (alpha_test && (exports.pixel_mask & 1)) {
-		if (!compare(alpha_func, as_float(exports.pixel[0].v[3]), alpha_ref)) return;
+	if (state.alpha_test && (exports.pixel_mask & 1)) {
+		if (!compare(state.alpha_func, as_float(exports.pixel[0].v[3]), state.alpha_ref)) return;
 	}
 
 	if (!depth_test(x, y, z)) return;
 
 	for (int i = 0; i < 8; i++) {
-		if (targets[i].enabled && (exports.pixel_mask >> i) & 1) {
+		if (state.targets[i].enabled && (exports.pixel_mask >> i) & 1) {
 			if (!worker.writes++) worker.color = exports.pixel[i];
-			write_target(targets[i], x, y, exports.pixel[i]);
+			write_target(state.targets[i], x, y, exports.pixel[i]);
 		}
 	}
 }
 
 bool GPURenderer::depth_test(int32_t x, int32_t y, float z) {
-	if (!depth.enabled) return true;
-	if (x < 0 || y < 0 || (uint32_t)x >= depth.pitch || (uint32_t)y >= depth.height) return true;
+	if (!state.depth.enabled) return true;
+	if (x < 0 || y < 0 || (uint32_t)x >= state.depth.pitch || (uint32_t)y >= state.depth.height) return true;
 
 	GPUTiling::Surface surface;
-	surface.base = depth.base;
-	surface.pitch = depth.pitch;
-	surface.height = depth.height;
-	surface.bpp = depth.bpp;
-	surface.tile_mode = depth.tile_mode;
+	surface.base = state.depth.base;
+	surface.pitch = state.depth.pitch;
+	surface.height = state.depth.height;
+	surface.bpp = state.depth.bpp;
+	surface.tile_mode = state.depth.tile_mode;
 	surface.tile_type = GPUTiling::TILE_DEPTH_SAMPLE_ORDER;
 	uint32_t addr = tiling->address(surface, x, y);
 
 	uint8_t data[8];
-	physmem->read(addr, data, depth.bpp / 8);
+	physmem->read(addr, data, state.depth.bpp / 8);
 	uint32_t raw = data[0] | (data[1] << 8) | (data[2] << 16) | ((uint32_t)data[3] << 24);
 
 	float stored;
-	switch (depth.format) {
+	switch (state.depth.format) {
 		case DEPTH_16: stored = (raw & 0xFFFF) / 65535.0f; break;
 		case DEPTH_X8_24:
 		case DEPTH_8_24: stored = (raw & 0xFFFFFF) / 16777215.0f; break;
 		default: stored = as_float(raw); break;
 	}
 
-	if (depth.clear) z = depth.clear_value;
-	else if (depth.test && !compare(depth.func, z, stored)) return false;
+	if (state.depth.clear) z = state.depth.clear_value;
+	else if (state.depth.test && !compare(state.depth.func, z, stored)) return false;
 
-	if (depth.write || depth.clear) {
+	if (state.depth.write || state.depth.clear) {
 		z = std::max(0.0f, std::min(z, 1.0f));
-		switch (depth.format) {
+		switch (state.depth.format) {
 			case DEPTH_16:
 				raw = (raw & 0xFFFF0000) | (uint32_t)std::nearbyint(z * 65535.0f);
 				break;
@@ -880,7 +625,7 @@ bool GPURenderer::depth_test(int32_t x, int32_t y, float z) {
 		data[1] = raw >> 8;
 		data[2] = raw >> 16;
 		data[3] = raw >> 24;
-		physmem->write(addr, data, depth.bpp == 16 ? 2 : 4);
+		physmem->write(addr, data, state.depth.bpp == 16 ? 2 : 4);
 	}
 	return true;
 }
@@ -917,7 +662,7 @@ static float blend_combine(uint32_t func, float src, float dst) {
 	return src + dst;
 }
 
-void GPURenderer::write_target(const Target &target, int32_t x, int32_t y, const GPUVector &color) {
+void GPURenderer::write_target(const GPURenderState::Target &target, int32_t x, int32_t y, const GPUVector &color) {
 	if (x < 0 || y < 0 || (uint32_t)x >= target.pitch || (uint32_t)y >= target.height) return;
 
 	GPUTextureUnit::Element element;

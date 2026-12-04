@@ -1,0 +1,161 @@
+#pragma once
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <cstdint>
+
+
+class PhysicalMemory;
+class GPUTiling;
+
+
+// Logs a warning once per key. Used by the renderers, which may be called
+// from several threads.
+class GPUWarnings {
+public:
+	GPUWarnings(const char *prefix);
+
+	void reset();
+	void warn(uint32_t key, const std::string &message);
+
+private:
+	const char *prefix;
+	std::mutex mutex;
+	std::vector<uint32_t> warned;
+};
+
+
+// Render state of a draw as the register file describes it: color and depth
+// buffers, scissor, viewport transform, face culling, alpha test and the
+// parameter routing from the vertex to the pixel shader. Both renderers read
+// it the same way.
+//
+// [R] public AMD R6xx/R7xx register reference for the register fields
+// (PA, SPI, SX, DB, CB)
+struct GPURenderState {
+	struct Target {
+		bool enabled;
+		uint32_t base;
+		uint32_t pitch;
+		uint32_t height;
+		uint32_t format;
+		uint32_t number_type;
+		uint32_t comp_swap;
+		uint32_t endian;
+		uint32_t tile_mode;
+		uint32_t slice;
+		uint32_t bpp;
+		uint32_t mask; // channel write mask (CB_TARGET_MASK & CB_SHADER_MASK)
+		bool blend;
+		uint32_t blend_control;
+	};
+
+	struct DepthBuffer {
+		bool enabled;
+		bool test;
+		bool write;
+		uint32_t func;
+		bool clear;
+		float clear_value;
+		uint32_t base;
+		uint32_t pitch;
+		uint32_t height;
+		uint32_t format;
+		uint32_t tile_mode;
+		uint32_t bpp;
+	};
+
+	struct Scissor {
+		int32_t x0, y0, x1, y1; // x1/y1 exclusive
+	};
+
+	// Reads the state from the register file
+	void read(const uint32_t *regs, GPUWarnings &warnings);
+
+	// Parameter export of the vertex shader with the semantic that pixel
+	// shader input i reads, or -1 (the input gets its default value)
+	int vs_param(uint32_t input, uint32_t param_mask) const;
+
+	Target targets[8];
+	DepthBuffer depth;
+	Scissor scissor; // inside of the bound surfaces
+	bool cull_front;
+	bool cull_back;
+	bool front_ccw;
+	bool provoking_last;
+	float pixel_center;
+	uint32_t vte_control;
+	float viewport[6];
+	bool alpha_test;
+	uint32_t alpha_func;
+	float alpha_ref;
+	uint32_t ps_input_count;
+	uint32_t ps_input_cntl[32];
+	uint32_t vs_semantic[32];
+	bool ps_position;
+	uint32_t ps_position_gpr;
+	bool ps_face;
+	uint32_t ps_face_gpr;
+	uint32_t ps_face_chan;
+	bool ps_face_all_bits;
+
+private:
+	void read_targets(const uint32_t *regs, GPUWarnings &warnings);
+	void read_depth(const uint32_t *regs, GPUWarnings &warnings);
+};
+
+
+// Executes the draw packets of the PM4 processor. The software renderer
+// (GPURenderer) works on emulated memory directly. A host GPU backend keeps
+// surfaces in host GPU memory and writes them back when flush() is called.
+class GPUBackend {
+public:
+	struct Draw {
+		uint32_t count;
+		uint32_t instances;
+		bool indexed;
+		uint32_t index_addr; // DMA indices
+		uint32_t index_type; // VGT_INDEX_TYPE: 0 = 16 bit, 1 = 32 bit
+		uint32_t index_swap; // endian swap of the index buffer
+		const uint32_t *immediate; // DRAW_INDEX_IMMD indices, or null
+	};
+
+	virtual ~GPUBackend() {}
+
+	virtual void reset() = 0;
+
+	virtual void draw(const uint32_t *regs, const Draw &draw) = 0;
+
+	// Makes emulated memory reflect every draw so far. Called before the
+	// command processor accesses memory itself (fences, semaphores, events,
+	// cache flushes) and when it runs out of commands.
+	virtual void flush() = 0;
+
+	// Logs the state and result of the next draws
+	virtual void log_draws(uint32_t count) = 0;
+
+	// Creates the backend selected with --gpu: sw, vk (Vulkan) or compare
+	// (Vulkan, checked against the software renderer)
+	static GPUBackend *create(const std::string &name, PhysicalMemory *physmem, const GPUTiling *tiling);
+};
+
+
+// Renders every draw with the software renderer, which stays responsible for
+// emulated memory, and with the Vulkan renderer, whose results are compared
+// with the software renderer's results at each flush.
+class GPUCompareBackend : public GPUBackend {
+public:
+	GPUCompareBackend(GPUBackend *reference, GPUBackend *test);
+
+	void reset();
+	void draw(const uint32_t *regs, const Draw &draw);
+	void flush();
+	void log_draws(uint32_t count);
+
+private:
+	std::unique_ptr<GPUBackend> reference;
+	std::unique_ptr<GPUBackend> test;
+};
