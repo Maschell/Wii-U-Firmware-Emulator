@@ -6,6 +6,7 @@
 #include "hardware/ahci.h"
 #include "hardware/ahmn.h"
 #include "hardware/ai.h"
+#include "hardware/di.h"
 #include "hardware/drh.h"
 #include "hardware/dsp.h"
 #include "hardware/ehci.h"
@@ -14,6 +15,7 @@
 #include "hardware/latte.h"
 #include "hardware/mem.h"
 #include "hardware/nand.h"
+#include "hardware/odd.h"
 #include "hardware/ohci.h"
 #include "hardware/pi.h"
 #include "hardware/sdio.h"
@@ -60,7 +62,9 @@ public:
 	AIController ai;
 	DSPController dsp;
 	
+	ODDDevice odd;
 	AHCIController ahci;
+	DIController di;
 	
 	DRHDevice drh;
 	

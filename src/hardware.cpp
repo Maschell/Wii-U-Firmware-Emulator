@@ -31,6 +31,10 @@ Hardware::Hardware(Emulator *emulator) :
 	nand(&emulator->physmem),
 	gpu(&emulator->physmem, &clock),
 
+	odd(&clock),
+	ahci(&emulator->physmem),
+	di(&odd),
+
 	drh(&clock),
 	ehci0(&emulator->physmem, &clock, 4),
 	ehci1(&emulator->physmem, &clock, 2),
@@ -47,6 +51,7 @@ Hardware::Hardware(Emulator *emulator) :
 	sdio3(&emulator->physmem, new DummyCard())
 {
 	ehci2.attach(0, &drh);
+	ahci.attach(0, &odd);
 }
 
 void Hardware::reset() {
@@ -66,6 +71,7 @@ void Hardware::reset() {
 	dsp.reset();
 	
 	ahci.reset();
+	di.reset();
 	
 	ehci0.reset();
 	ehci1.reset();
@@ -89,6 +95,7 @@ uint32_t Hardware::read(uint32_t addr) {
 	if (0xC000000 <= masked && masked < 0xC100000) return pi.read(masked);
 	if (0xC200000 <= masked && masked < 0xC280000) return gpu.read(masked);
 	if (0xD000000 <= masked && masked < 0xD001000) return latte.read(masked);
+	if (0xD006000 <= masked && masked < 0xD006040) return di.read(masked);
 	if (0xD006800 <= masked && masked < 0xD006C00) return exi.read(masked - 0xD006800);
 	if (0xD006C00 <= masked && masked < 0xD006E00) return ai.read(masked);
 	if (0xD010000 <= masked && masked < 0xD020000) return nand.read(masked);
@@ -121,6 +128,7 @@ void Hardware::write(uint32_t addr, uint32_t value) {
 	if (0xC000000 <= masked && masked < 0xC100000) pi.write(masked, value);
 	else if (0xC200000 <= masked && masked < 0xC280000) gpu.write(masked, value);
 	else if (0xD000000 <= masked && masked < 0xD001000) latte.write(masked, value);
+	else if (0xD006000 <= masked && masked < 0xD006040) di.write(masked, value);
 	else if (0xD006800 <= masked && masked < 0xD006C00) exi.write(masked - 0xD006800, value);
 	else if (0xD006C00 <= masked && masked < 0xD006E00) ai.write(masked, value);
 	else if (0xD010000 <= masked && masked < 0xD020000) nand.write(masked, value);
@@ -177,6 +185,8 @@ void Hardware::update() {
 	gpu.update();
 	latte.update();
 	
+	ahci.update();
+	
 	ehci0.update();
 	ehci1.update();
 	ehci2.update();
@@ -202,6 +212,7 @@ void Hardware::update() {
 	if (ohci1.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 3;
 	if (ehci2.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 4;
 	if (ohci2.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 5;
+	if (ahci.check_interrupts()) latte.irq_arm.intsr_lt |= 1 << 6;
 	
 	pi.set_irq(6, dsp.check_interrupts());
 	pi.set_irq(23, gpu.check_interrupts());
