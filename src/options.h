@@ -15,6 +15,16 @@ public:
 	bool parse(int argc, const char *argv[]);
 	void printUsage(const char *program);
 
+	// Checks which storage the console in consoleDir has (after parse;
+	// throws if its NAND dumps are incomplete)
+	void findConsoleStorage();
+
+	// Path of one of the console's own files, in consoleDir
+	std::string consoleFile(const std::string &name) const;
+
+	// Path of a log file (or folder), in logDir
+	std::string logFile(const std::string &name) const;
+
 	// Run without waiting at the debugger prompt first
 	bool autorun;
 
@@ -33,12 +43,38 @@ public:
 	std::string sdImage;
 	ImageFile::Mode sdMode;
 
-	// How writes to the console's own storage (files/slc.bin, slccmpt.bin,
+	// Folder with the files that belong to one console: otp.bin,
+	// seeprom.bin, the NAND dumps slc.bin, slccmpt.bin and mlc.bin (if it
+	// has dumps) and the overlays with everything the console wrote.
+	// boot0.bin, espresso_key.bin and the DSP ROMs are the same on every
+	// console and stay in files/.
+	std::string consoleDir;
+
+	// How writes to the console's own storage (slc.bin, slccmpt.bin,
 	// mlc.bin, seeprom.bin) are handled: overlay = copy-on-write into
 	// <dump>.overlay, write-through = writes go into the dumps
 	ImageFile::Mode dumpMode;
 
-	// Dump the TV and DRC scanout surfaces into logs/scanout/ when they
+	// Start with a blank SLC, SLCCMPT (erased, 0xFF) and MLC (32 GB eMMC,
+	// zeros) instead of the dumps slc.bin, slccmpt.bin and mlc.bin: only
+	// what the console writes is stored, in <name>.bin.overlay. Set by
+	// --blank-storage, or by findConsoleStorage for a console without dumps.
+	bool blankStorage;
+
+	// Dump the TV and DRC scanout surfaces into <logDir>/scanout/ when they
 	// change
 	bool scanoutDump;
+
+	// The battery backed RTC lost its supply before this power on, so its
+	// registers come up in their reset state (boot0 then boots from SD)
+	bool rtcPowerLoss;
+
+	// The console's OTP (1024 bytes): keys and security level. Default:
+	// otp.bin in consoleDir.
+	std::string otpFile;
+
+	// Folder for the guest logs (iosu.txt, syslog.txt, coslog.txt, ...) and
+	// the scanout dumps. Default: logs, or <consoleDir>/logs if --console
+	// was given, so that several consoles can run at the same time.
+	std::string logDir;
 };

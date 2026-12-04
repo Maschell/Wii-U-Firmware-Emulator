@@ -1,5 +1,8 @@
 #include "options.h"
 
+#include "common/exceptions.h"
+#include "common/fileutils.h"
+#include "common/logger.h"
 #include "common/sys.h"
 
 #include <cstring>
@@ -11,8 +14,11 @@ Options::Options() {
 	statusInterval = 0;
 	debugPort = 0;
 	sdMode = ImageFile::MODE_OVERLAY;
+	consoleDir = "files";
 	dumpMode = ImageFile::MODE_OVERLAY;
+	blankStorage = false;
 	scanoutDump = false;
+	rtcPowerLoss = false;
 }
 
 bool Options::parse(int argc, const char *argv[]) {
@@ -35,13 +41,65 @@ bool Options::parse(int argc, const char *argv[]) {
 		}
 		else if (strcmp(arg, "--sd-readonly") == 0) sdMode = ImageFile::MODE_READONLY;
 		else if (strcmp(arg, "--sd-write-through") == 0) sdMode = ImageFile::MODE_WRITE_THROUGH;
+		else if (strcmp(arg, "--console") == 0 && hasValue) {
+			consoleDir = argv[++i];
+			if (logDir.empty()) logDir = consoleFile("logs");
+		}
+		else if (strcmp(arg, "--log-dir") == 0 && hasValue) {
+			logDir = argv[++i];
+		}
 		else if (strcmp(arg, "--dumps-write-through") == 0) dumpMode = ImageFile::MODE_WRITE_THROUGH;
+		else if (strcmp(arg, "--blank-storage") == 0) blankStorage = true;
 		else if (strcmp(arg, "--scanout-dump") == 0) scanoutDump = true;
+		else if (strcmp(arg, "--rtc-power-loss") == 0) rtcPowerLoss = true;
+		else if (strcmp(arg, "--otp") == 0 && hasValue) {
+			otpFile = argv[++i];
+		}
 		else {
 			return false;
 		}
 	}
+
+	if (otpFile.empty()) {
+		otpFile = consoleFile("otp.bin");
+	}
+	if (logDir.empty()) {
+		logDir = "logs";
+	}
 	return true;
+}
+
+// A console has either all three NAND dumps or none (set up without dumps,
+// docs/SETUP_WITHOUT_DUMPS.md). Without dumps its storage is blank and
+// only the overlays hold what it wrote.
+void Options::findConsoleStorage() {
+	if (blankStorage) return;
+
+	const char *dumps[] = {"slc.bin", "slccmpt.bin", "mlc.bin"};
+	std::string missing;
+	int found = 0;
+	for (const char *dump : dumps) {
+		if (FileUtils::exists(consoleFile(dump))) found++;
+		else {
+			missing += " " + consoleFile(dump);
+		}
+	}
+
+	if (found == 0) {
+		Logger::info("%s has no NAND dumps, the storage is blank", consoleDir);
+		blankStorage = true;
+	}
+	else if (found != 3) {
+		runtime_error("Incomplete NAND dumps, missing:%s", missing);
+	}
+}
+
+std::string Options::consoleFile(const std::string &name) const {
+	return consoleDir + "/" + name;
+}
+
+std::string Options::logFile(const std::string &name) const {
+	return logDir + "/" + name;
 }
 
 void Options::printUsage(const char *program) {
@@ -55,10 +113,22 @@ void Options::printUsage(const char *program) {
 		"                           (writes go into <image>.overlay)\n"
 		"    --sd-readonly          the SD card is write protected\n"
 		"    --sd-write-through     write directly into the SD image (dangerous)\n"
-		"    --dumps-write-through  write directly into files/slc.bin, slccmpt.bin,\n"
-		"                           mlc.bin and seeprom.bin (dangerous; by default\n"
-		"                           writes go into <dump>.overlay)\n"
-		"    --scanout-dump         dump the TV/DRC scanout into logs/scanout/\n",
+		"    --console <dir>        folder with the console's own files: otp.bin,\n"
+		"                           seeprom.bin, the NAND dumps and the overlays\n"
+		"                           (default files; without NAND dumps the storage\n"
+		"                           is blank)\n"
+		"    --dumps-write-through  write directly into the console's slc.bin,\n"
+		"                           slccmpt.bin, mlc.bin and seeprom.bin (dangerous;\n"
+		"                           by default writes go into <dump>.overlay)\n"
+		"    --blank-storage        blank SLC, SLCCMPT and MLC even if the console\n"
+		"                           has NAND dumps; only the written blocks are\n"
+		"                           stored, in <console>/<name>.bin.overlay\n"
+		"    --log-dir <dir>        folder for the logs and scanout dumps (default\n"
+		"                           logs, with --console <console>/logs)\n"
+		"    --scanout-dump         dump the TV/DRC scanout into <log dir>/scanout/\n"
+		"    --rtc-power-loss       the RTC lost its battery power before this power\n"
+		"                           on (boot0 then loads boot1 from the SD card)\n"
+		"    --otp <file>           the console's OTP (default <console>/otp.bin)\n",
 		std::string(program)
 	);
 }

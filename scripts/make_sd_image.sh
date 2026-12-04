@@ -9,6 +9,7 @@
 #
 # Each further argument copies a local file into the image, for example
 #   scripts/make_sd_image.sh logs/sd/test.img 128 wiiu/payload.elf=sd/wiiu/payload.elf
+# or a local directory with everything below it (sd_dir=local_dir).
 #
 # A complete Aroma SD card (all files below sd/wiiu, e.g. from an Aroma
 # release) is built with
@@ -45,11 +46,14 @@ i=0
 for arg in "$@"; do
 	dest=${arg%%=*}
 	src=${arg#*=}
-	if [ ! -f "$src" ]; then
+	if [ -d "$src" ]; then
+		cp -r "$src" "$stage/files/$i"
+	elif [ -f "$src" ]; then
+		cp "$src" "$stage/files/$i"
+	else
 		echo "missing local file: $src" >&2
 		exit 1
 	fi
-	cp "$src" "$stage/files/$i"
 	list="$list $i=$dest"
 	i=$((i + 1))
 done
@@ -76,7 +80,12 @@ for entry in $LIST; do
 		path="$path/$part"
 		mmd -D s -i sd.img@@1M "::$path" 2>/dev/null || true
 	done
-	mcopy -i sd.img@@1M "files/$n" "::/$dest"
+	if [ -d "files/$n" ]; then
+		mmd -D s -i sd.img@@1M "::/$dest" 2>/dev/null || true
+		mcopy -s -i sd.img@@1M "files/$n"/* "::/$dest/"
+	else
+		mcopy -i sd.img@@1M "files/$n" "::/$dest"
+	fi
 done
 mdir -/ -i sd.img@@1M ::/
 '

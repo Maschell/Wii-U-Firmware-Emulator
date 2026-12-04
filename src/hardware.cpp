@@ -23,9 +23,12 @@ Hardware::Hardware(Emulator *emulator) :
 	dsp(emulator),
 	
 	pi(&emulator->physmem),
+	exi(emulator->options.rtcPowerLoss),
 	aes(&emulator->physmem),
 	sha(&emulator->physmem),
-	nand(&emulator->physmem, emulator->options.dumpMode),
+	nand(&emulator->physmem, emulator->options.consoleFile("slc.bin"),
+		emulator->options.consoleFile("slccmpt.bin"), emulator->options.dumpMode,
+		emulator->options.blankStorage),
 	gpu(&emulator->physmem, &clock),
 
 	odd(&clock),
@@ -44,7 +47,8 @@ Hardware::Hardware(Emulator *emulator) :
 	
 	sdio0(&emulator->physmem, create_sd_card(emulator->options)),
 	sdio1(&emulator->physmem, new BCM43362Card()),
-	sdio2(&emulator->physmem, new MLCCard(emulator->options.dumpMode)),
+	sdio2(&emulator->physmem, new MLCCard(emulator->options.consoleFile("mlc.bin"),
+		emulator->options.dumpMode, emulator->options.blankStorage)),
 	sdio3(&emulator->physmem, new DummyCard())
 {
 	ehci2.attach(0, &drh);

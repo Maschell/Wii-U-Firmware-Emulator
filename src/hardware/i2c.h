@@ -3,6 +3,7 @@
 
 #include "common/buffer.h"
 
+#include <atomic>
 #include <vector>
 
 #include <cstdint>
@@ -22,13 +23,23 @@ public:
 
 class SMCController : public I2CDevice {
 public:
+	// System event flags (SMC register 0x41)
+	enum Event {
+		EVENT_EJECT = 0x20,
+		EVENT_POWER = 0x40
+	};
+	
 	void reset();
+	
+	// A short press of the POWER or EJECT button: the SMC latches the event
+	// until it is read. Safe to call from another thread (debugger).
+	void press_button(Event event);
 	
 	void write(int slave, Buffer data);
 	void read(int slave, uint8_t *data, size_t size);
 	
 private:
-	uint8_t system_event_flag;
+	std::atomic<uint8_t> system_event_flag;
 	uint8_t usb_control;
 	uint8_t power_failure_state;
 	uint8_t wifi_reset;

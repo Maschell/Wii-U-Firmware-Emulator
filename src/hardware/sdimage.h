@@ -26,6 +26,11 @@ public:
 	bool is_write_protected();
 	bool is_in_range(uint64_t offset, uint32_t size);
 	bool get_scr(uint8_t *scr);
+
+	// An SD memory card publishes a new, nonzero RCA with CMD3 (RCA 0 is
+	// reserved; boot0 repeats CMD3 until it gets one, 0xFFFF10C0). The
+	// value itself is chosen by the card [V].
+	uint16_t relative_address() { return 0x1234; }
 	
 private:
 	ImageFile image;

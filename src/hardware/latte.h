@@ -9,6 +9,7 @@
 #include "common/buffer.h"
 
 #include <map>
+#include <string>
 
 #include <cstdint>
 
@@ -31,11 +32,14 @@ private:
 
 class OTPController {
 public:
+	OTPController(const std::string &path);
+
 	void reset();
 	
 	uint32_t read(int bank, int index);
 	
 private:
+	std::string path;
 	Buffer buffer;
 	uint32_t *data;
 };
@@ -125,6 +129,9 @@ public:
 	IRQController irq_arm;
 	IRQController irq_ppc[3];
 	
+	// Buttons (debugger command "button")
+	SMCController smc;
+	
 private:
 	void start_ppc();
 	void reset_ppc();
@@ -171,7 +178,6 @@ private:
 	OTPController otp;
 	IPCController ipc[3];
 	
-	SMCController smc;
 	HDMIController hdmi;
 	I2CController i2c;
 	I2CController i2c_ppc;

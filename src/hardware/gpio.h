@@ -5,43 +5,86 @@
 #include "hardware/i2c.h"
 
 #include <cstdint>
+#include <string>
 
 
 class Hardware;
 
 
-// The EEPROM keeps its contents while the console is off, they are backed by
-// files/seeprom.bin (256 words of 16 bits).
+// 93C66 compatible serial EEPROM (Microwire, 256 x 16 bit) on the GPIO pins.
+//
+// With CS high the chip waits for a start bit (1) on DI, then takes a 2 bit
+// opcode and an 8 bit address, all latched on the rising edge of SK. READ
+// shifts out a dummy 0 and then the words from the address on, as long as
+// SK keeps running (sequential read). WRITE, WRAL take 16 data bits; the
+// programming cycle starts when CS goes low. After that, DO shows
+// ready (1) / busy (0) while CS is high until the next start bit.
+// Programming is instant here, so DO reads ready at once [V]. After power on
+// writes are disabled until EWEN.
 class SEEPROMController {
 public:
 	enum State {
-		LISTEN,
-		READ,
-		WRITE,
-		WRITE_DELAY,
-		DELAY
+		STANDBY,	// CS low
+		START,		// CS high, waiting for the start bit
+		COMMAND,	// receiving opcode and address
+		READ,		// shifting out data
+		WRITE,		// receiving data
+		IGNORE		// rest of an instruction without data phase
 	};
-
-	SEEPROMController(ImageFile::Mode mode);
-
+	
+	SEEPROMController(const std::string &path, ImageFile::Mode mode);
+	
 	void reset();
-	void update();
+	void set_cs(bool state);
+	void clock();
 	void write(bool value);
 	bool read();
 	
 private:
-	void prepare();
 	void handle_command();
-	void handle_write();
+	void program(int address, uint16_t value);
 	
 	State state;
-	int cycles;
-	int offset;
-	uint16_t value;
-	bool pin;
+	bool cs;
+	bool din;
+	bool dout;
+	bool write_enable;
+	bool ready;
+	
+	int bits;
+	uint32_t shift;
+	int command;
+	int address;
 	
 	ImageFile image;
 	uint16_t data[256];
+};
+
+
+// The 8 debug pins (GPIO 16-23). boot0, boot1 and IOSU put progress codes
+// on them. minute uses them as a bit banged serial port [R: minute_minute
+// source/serial.c]: per bit it writes the bit to pin 0, then the bit with
+// the clock (pin 7) set; after 8 bits it writes 0x0F, 0x8F (end of byte).
+// Bytes are its console text; 0 bytes are polls for serial input.
+//
+// Values that are not part of this protocol are logged as codes. The
+// serial text is logged line by line, escape sequences removed.
+class DebugPort {
+public:
+	void reset();
+	void set(int bit, bool state);
+	void update();
+
+private:
+	void receive(uint8_t byte);
+	void flush();
+
+	uint8_t value;
+	uint8_t prev;
+	int bits;
+	uint8_t shift;
+	bool escape;
+	std::string line;
 };
 
 
@@ -50,6 +93,9 @@ public:
 	virtual void reset() = 0;
 	virtual uint32_t read() = 0;
 	virtual void write(int pin, bool state) = 0;
+
+	// Called after all pins of one register write have been changed
+	virtual void commit() {}
 };
 
 
@@ -71,15 +117,17 @@ public:
 		PIN_TOUCAN = 31
 	};
 
-	GPIOCommon(ImageFile::Mode seeprom_mode);
+	GPIOCommon(const std::string &seeprom_path, ImageFile::Mode seeprom_mode);
 
 	void reset();
 	
 	uint32_t read();
 	void write(int pin, bool state);
-	
+	void commit();
+
 private:
 	SEEPROMController seeprom;
+	DebugPort debug;
 };
 
 

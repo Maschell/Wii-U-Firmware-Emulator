@@ -45,7 +45,11 @@ uint32_t NANDBank::read(uint32_t addr) {
 
 void NANDBank::write(uint32_t addr, uint32_t value) {
 	if (addr == NAND_CTRL) {
-		ctrl = value & ~0x80000000;
+		// Bit 31 is busy, bit 29 error [R: minute_minute source/nand.c].
+		// Both are status bits: commands finish at once here and never
+		// fail. minute writes 0x7FFFFFFF before every command and checks
+		// bit 29 in its interrupt handler and after a read.
+		ctrl = value & ~0xA0000000;
 		if (value & 0x80000000) {
 			process_ctrl(ctrl);
 		}
@@ -136,9 +140,13 @@ void NANDBank::process_command(int command, int length) {
 	else if (command == 0x90) { // Read ID
 		physmem->write<uint16_t>(databuf, 0xECDC);
 	}
-	else if (command == 0xD0) {} // Block erase (2nd cycle)
+	else if (command == 0xD0) { // Block erase (2nd cycle)
+		erase_block();
+	}
 	else if (command == 0xFF) { // Reset
-		reset();
+		// Resets the flash chip, not the controller: the bank that was
+		// selected before stays selected. minute selects the bank and
+		// then sends this command [R: minute_minute nand_reset].
 	}
 	else {
 		Logger::warning("Unknown nand command: 0x%02X", command);
@@ -155,6 +163,27 @@ bool NANDBank::check_page(uint32_t length) {
 	return true;
 }
 
+// Erases the block (64 pages) that contains the current page: all bytes,
+// spare area included, become 0xFF. Pages that are erased already are not
+// written again, so erasing a blank flash does not grow its overlay.
+void NANDBank::erase_block() {
+	uint32_t first = pagenum & ~63u;
+	uint8_t page[NANDController::PAGE_SIZE];
+	uint8_t erased[NANDController::PAGE_SIZE];
+	memset(erased, 0xFF, sizeof(erased));
+	for (uint32_t i = first; i < first + 64; i++) {
+		uint64_t pagebase = (uint64_t)i * NANDController::PAGE_SIZE;
+		if (!file->is_in_range(pagebase, sizeof(page))) {
+			Logger::warning("NAND erase beyond the end of the flash: page 0x%X", i);
+			return;
+		}
+		file->read(pagebase, page, sizeof(page));
+		if (memcmp(page, erased, sizeof(page)) != 0) {
+			file->write(pagebase, erased, sizeof(erased));
+		}
+	}
+}
+
 bool NANDBank::check_interrupts() {
 	bool ints = interrupt;
 	interrupt = false;
@@ -162,9 +191,10 @@ bool NANDBank::check_interrupts() {
 }
 
 
-NANDController::NANDController(PhysicalMemory *physmem, ImageFile::Mode mode) :
-	slc("files/slc.bin", mode, PAGE_SIZE),
-	slccmpt("files/slccmpt.bin", mode, PAGE_SIZE)
+NANDController::NANDController(PhysicalMemory *physmem, const std::string &slc_path,
+	const std::string &slccmpt_path, ImageFile::Mode mode, bool blank) :
+	slc(slc_path, mode, PAGE_SIZE, blank ? FLASH_SIZE : 0, 0xFF),
+	slccmpt(slccmpt_path, mode, PAGE_SIZE, blank ? FLASH_SIZE : 0, 0xFF)
 {
 	main.prepare(physmem, &slc, &slccmpt);
 	for (int i = 0; i < 8; i++) {
@@ -173,6 +203,7 @@ NANDController::NANDController(PhysicalMemory *physmem, ImageFile::Mode mode) :
 }
 
 void NANDController::reset() {
+	bank = 0;
 	bank_ctrl = 0;
 	
 	main.reset();
@@ -183,6 +214,7 @@ void NANDController::reset() {
 
 uint32_t NANDController::read(uint32_t addr) {
 	switch (addr) {
+		case NAND_BANK: return bank;
 		case NAND_BANK_CTRL: return bank_ctrl;
 		case NAND_INT_MASK: return 0;
 	}
@@ -195,6 +227,7 @@ uint32_t NANDController::read(uint32_t addr) {
 
 void NANDController::write(uint32_t addr, uint32_t value) {
 	if (addr == NAND_BANK) {
+		bank = value;
 		bool cmpt = !(value & 2);
 		main.set_bank(cmpt);
 		for (int i = 0; i < 8; i++) {

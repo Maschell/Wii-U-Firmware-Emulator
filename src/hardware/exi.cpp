@@ -1,9 +1,12 @@
-
 #include "hardware/exi.h"
 
 #include "common/logger.h"
 #include "common/endian.h"
 
+
+RTCController::RTCController(bool powerLoss) {
+	this->powerLoss = powerLoss;
+}
 
 void RTCController::reset() {
 	data = 0;
@@ -12,8 +15,25 @@ void RTCController::reset() {
 	
 	counter = 0;
 	offtimer = 0;
-	control0 = 0;
 	control1 = 0;
+	
+	// Revision 0x21 [R] (shinyquagsire23's emulator fork)
+	control0 = 0x21;
+	if (powerLoss) {
+		// Reset state of the RTC after a loss of its supply [R]: the
+		// shinyquagsire23 fork resets CONTROL0 to 0x00020F21 and reads
+		// RTC_COMPATSET as 0x03030303. boot0 requires exactly this
+		// COMPATSET value before it looks at UNSTBL_PWR (stage 0x1D,
+		// 0xFFFF0D78) [B].
+		control0 |= CONTROL0_CANARY | CONTROL0_LOW_BATT | 0x400 |
+			CONTROL0_UNSTBL_PWR | CONTROL0_PONFLG_SYS;
+		compatset = 0x03030303;
+	}
+	else {
+		// Value left by the firmware of the previous power cycle. Not
+		// known; anything but 0x03030303 makes boot0 boot from NAND [V].
+		compatset = 0;
+	}
 	
 	sramidx = 0;
 }
@@ -26,6 +46,7 @@ uint32_t RTCController::read_value(uint32_t offset) {
 	switch (offset) {
 		case 0x20000000: return counter;
 		case 0x21000100: return offtimer;
+		case 0x21000400: return compatset;
 		case 0x21000C00: return control0;
 		case 0x21000D00: return control1;
 	}
@@ -40,6 +61,7 @@ void RTCController::process_write(uint32_t offset, uint32_t value) {
 		sramidx = (sramidx + 1) % 16;
 	}
 	else if (offset == 0x21000100) offtimer = value & 0x3FFFFFFF;
+	else if (offset == 0x21000400) compatset = value;
 	else if (offset == 0x21000C00) control0 = value;
 	else if (offset == 0x21000D00) control1 = value;
 	else {
@@ -68,6 +90,8 @@ void RTCController::write(uint32_t value) {
 	}
 }
 
+
+EXIController::EXIController(bool rtcPowerLoss) : rtc(rtcPowerLoss) {}
 
 void EXIController::reset() {
 	csr = 0;

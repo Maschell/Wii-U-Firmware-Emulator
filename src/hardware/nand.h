@@ -38,6 +38,7 @@ private:
 	void process_ctrl(uint32_t value);
 	void process_command(int command, int length);
 	bool check_page(uint32_t length);
+	void erase_block();
 	
 	bool interrupt;
 	
@@ -77,7 +78,13 @@ public:
 	// A page has 0x800 bytes of data and 0x40 bytes of spare area
 	static const uint32_t PAGE_SIZE = 0x840;
 
-	NANDController(PhysicalMemory *physmem, ImageFile::Mode mode);
+	// Size of the SLC and of the SLCCMPT (0x40000 pages)
+	static const uint64_t FLASH_SIZE = 0x21000000;
+
+	// slc_path, slccmpt_path: the dumps (Options::consoleFile); blank:
+	// erased flash instead of the dumps (Options::blankStorage)
+	NANDController(PhysicalMemory *physmem, const std::string &slc_path,
+		const std::string &slccmpt_path, ImageFile::Mode mode, bool blank);
 	
 	void reset();
 	
@@ -87,6 +94,7 @@ public:
 	bool check_interrupts();
 	
 private:
+	uint32_t bank;
 	uint32_t bank_ctrl;
 	
 	NANDBank main;

@@ -1,5 +1,6 @@
 build/
 files/*
+consoles/
 logs/*
 main
 main.i64
@@ -7,3 +8,5 @@ main.i64
 !files/dsp_drom.bin
 !logs/.gitignore
 main.exe
+setup/
+__pycache__/

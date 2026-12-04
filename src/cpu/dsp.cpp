@@ -7,6 +7,7 @@
 #include "common/buffer.h"
 #include "common/endian.h"
 
+#include "emulator.h"
 #include "physicalmemory.h"
 
 #include "config.h"
@@ -113,7 +114,7 @@ DSPInterpreter::DSPInterpreter(Emulator *emulator) :
 	memcpy(irom, irom_data.get(), irom_data.size());
 	memcpy(drom, drom_data.get(), drom_data.size());
 	
-	dma_logger.init("logs/dspdma.txt");
+	dma_logger.init(emulator->options.logFile("dspdma.txt"));
 }
 
 void DSPInterpreter::reset() {

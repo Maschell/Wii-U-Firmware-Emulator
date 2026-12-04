@@ -20,8 +20,8 @@ ARMProcessor::ARMProcessor(Emulator *emulator) :
 {
 	printer.init("ARM");
 	
-	console.init("logs/iosu.txt");
-	syslog.init("logs/syslog.txt");
+	console.init(emulator->options.logFile("iosu.txt"));
+	syslog.init(emulator->options.logFile("syslog.txt"));
 	
 	#if HISTORY
 	memset(historyPC, 0, sizeof(historyPC));

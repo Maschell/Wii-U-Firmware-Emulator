@@ -2,113 +2,225 @@
 #include "common/logger.h"
 #include "common/exceptions.h"
 #include "common/endian.h"
+#include "common/stringutils.h"
 #include "hardware/gpio.h"
 #include "hardware.h"
 
 
-SEEPROMController::SEEPROMController(ImageFile::Mode mode) :
-	image("files/seeprom.bin", mode, sizeof(uint16_t))
+SEEPROMController::SEEPROMController(const std::string &path, ImageFile::Mode mode) :
+	image(path, mode, sizeof(uint16_t))
 {
 	if (image.get_size() != sizeof(data)) {
-		runtime_error("files/seeprom.bin must be %i bytes", sizeof(data));
+		runtime_error("%s must be %i bytes", path, sizeof(data));
 	}
 }
 
 void SEEPROMController::reset() {
 	image.read(0, data, sizeof(data));
-
-	state = LISTEN;
 	
-	cycles = 11;
-	offset = 0;
-	value = 0;
-	pin = false;
+	state = STANDBY;
+	cs = false;
+	din = false;
+	dout = false;
+	write_enable = false;
+	ready = false;
+	
+	bits = 0;
+	shift = 0;
+	command = 0;
+	address = 0;
 }
 
-void SEEPROMController::prepare() {
-	state = LISTEN;
-	cycles = 11;
-	value = 0;
+void SEEPROMController::set_cs(bool state) {
+	if (state && !cs) {
+		this->state = START;
+		dout = ready;
+	}
+	else if (!state && cs) {
+		this->state = STANDBY;
+		dout = false;
+	}
+	cs = state;
 }
 
 void SEEPROMController::write(bool state) {
-	pin = state;
+	din = state;
 }
 
 bool SEEPROMController::read() {
-	return pin;
+	return dout;
 }
 
-void SEEPROMController::update() {
-	if (state == LISTEN) {
-		value = (value << 1) | pin;
-		if (--cycles == 0) {
+void SEEPROMController::clock() {
+	if (state == START) {
+		if (din) {
+			ready = false;
+			dout = false;
+			state = COMMAND;
+			bits = 10;
+			shift = 0;
+		}
+	}
+	else if (state == COMMAND) {
+		shift = (shift << 1) | din;
+		if (--bits == 0) {
 			handle_command();
 		}
 	}
-	else if (state == WRITE) {
-		value = (value << 1) | pin;
-		if (--cycles == 0) {
-			handle_write();
-		}
-	}
-	else if (state == WRITE_DELAY) {
-		if (--cycles == 0) {
-			value = 1;
-			cycles = 1;
-			state = READ;
-		}
-	}
 	else if (state == READ) {
-		pin = (value >> --cycles) & 1;
-		if (cycles == 0) {
-			cycles = 2;
-			state = DELAY;
+		if (bits == 0) {
+			shift = Endian::swap16(data[address]);
+			address = (address + 1) & 0xFF;
+			bits = 16;
 		}
+		dout = (shift >> --bits) & 1;
 	}
-	else if (state == DELAY) {
-		if (--cycles == 0) {
-			prepare();
+	else if (state == WRITE) {
+		shift = (shift << 1) | din;
+		if (--bits == 0) {
+			if (command == 1) {
+				program(address, shift);
+			}
+			else {
+				for (int i = 0; i < 0x100; i++) {
+					program(i, shift);
+				}
+			}
+			state = IGNORE;
 		}
 	}
 }
 
 void SEEPROMController::handle_command() {
-	int command = value >> 8;
-	int param = value & 0xFF;
+	int opcode = shift >> 8;
+	address = shift & 0xFF;
+	command = opcode;
 	
-	if (command == 4) {
-		cycles = 2;
-		state = DELAY;
-	}
-	else if (command == 5) {
-		cycles = 16;
-		value = 0;
-		offset = param;
-		state = WRITE;
-	}
-	else if (command == 6) {
-		cycles = 16;
-		value = Endian::swap16(data[param]);
+	if (opcode == 2) { // READ
+		dout = false; // dummy bit
+		bits = 0;
 		state = READ;
 	}
+	else if (opcode == 1) { // WRITE
+		bits = 16;
+		shift = 0;
+		state = WRITE;
+	}
+	else if (opcode == 3) { // ERASE
+		program(address, 0xFFFF);
+		state = IGNORE;
+	}
 	else {
-		Logger::warning("Unknown seeprom command: 0x%X", value);
+		int sub = address >> 6;
+		if (sub == 0) write_enable = false; // EWDS
+		else if (sub == 3) write_enable = true; // EWEN
+		else if (sub == 2) { // ERAL
+			for (int i = 0; i < 0x100; i++) {
+				program(i, 0xFFFF);
+			}
+		}
+		else { // WRAL
+			command = 4;
+			bits = 16;
+			shift = 0;
+			state = WRITE;
+			return;
+		}
+		state = IGNORE;
 	}
 }
 
-void SEEPROMController::handle_write() {
-	data[offset] = Endian::swap16(value);
-	image.write(offset * sizeof(uint16_t), &data[offset], sizeof(uint16_t));
-	state = WRITE_DELAY;
-	cycles = 2;
+void SEEPROMController::program(int address, uint16_t value) {
+	if (write_enable) {
+		data[address] = Endian::swap16(value);
+		image.write(address * sizeof(uint16_t), &data[address], sizeof(uint16_t));
+		ready = true;
+	}
 }
 
 
-GPIOCommon::GPIOCommon(ImageFile::Mode seeprom_mode) : seeprom(seeprom_mode) {}
+void DebugPort::reset() {
+	value = 0;
+	prev = 0;
+	bits = 0;
+	shift = 0;
+	escape = false;
+	line.clear();
+}
+
+void DebugPort::set(int bit, bool state) {
+	if (state) value |= 1 << bit;
+	else value &= ~(1 << bit);
+}
+
+void DebugPort::update() {
+	if (value == prev) return;
+
+	uint8_t low = value & 0x7F;
+	if (low <= 1 || low == 0x0F) {
+		// Serial: data is taken on the rising edge of the clock
+		if ((value & 0x80) && !(prev & 0x80)) {
+			if (low <= 1) {
+				shift = (shift << 1) | low;
+				bits++;
+			}
+			else {
+				if (bits == 8) receive(shift);
+				bits = 0;
+				shift = 0;
+			}
+		}
+	}
+	else {
+		Logger::info("Debug port: 0x%02X", value);
+	}
+	prev = value;
+}
+
+void DebugPort::receive(uint8_t byte) {
+	if (byte == 0 || byte == '\r') return;
+	if (escape) {
+		// ESC [ parameters, ended by a letter
+		if ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')) {
+			escape = false;
+		}
+		return;
+	}
+	if (byte == 0x1B) {
+		escape = true;
+		return;
+	}
+	if (byte == '\n') {
+		flush();
+		return;
+	}
+	if (byte >= 0x20 && byte < 0x7F) {
+		line += (char)byte;
+	}
+	else {
+		line += StringUtils::format("\\x%02x", byte);
+	}
+	if (line.size() >= 256) flush();
+}
+
+void DebugPort::flush() {
+	if (!line.empty()) {
+		Logger::info("Debug serial: %s", line);
+		line.clear();
+	}
+}
+
+
+GPIOCommon::GPIOCommon(const std::string &seeprom_path, ImageFile::Mode seeprom_mode) :
+	seeprom(seeprom_path, seeprom_mode) {}
 
 void GPIOCommon::reset() {
 	seeprom.reset();
+	debug.reset();
+}
+
+void GPIOCommon::commit() {
+	debug.update();
 }
 
 uint32_t GPIOCommon::read() {
@@ -116,19 +228,12 @@ uint32_t GPIOCommon::read() {
 }
 
 void GPIOCommon::write(int pin, bool state) {
-	if (pin == PIN_EEPROM_CS) {}
+	if (pin == PIN_EEPROM_CS) seeprom.set_cs(state);
 	else if (pin == PIN_EEPROM_SK) {
-		if (state) seeprom.update();
+		if (state) seeprom.clock();
 	}
 	else if (pin == PIN_EEPROM_DO) seeprom.write(state);
-	else if (pin == PIN_DEBUG0) Logger::info("Debug 0: %b", state);
-	else if (pin == PIN_DEBUG1) Logger::info("Debug 1: %b", state);
-	else if (pin == PIN_DEBUG2) Logger::info("Debug 2: %b", state);
-	else if (pin == PIN_DEBUG3) Logger::info("Debug 3: %b", state);
-	else if (pin == PIN_DEBUG4) Logger::info("Debug 4: %b", state);
-	else if (pin == PIN_DEBUG5) Logger::info("Debug 5: %b", state);
-	else if (pin == PIN_DEBUG6) Logger::info("Debug 6: %b", state);
-	else if (pin == PIN_DEBUG7) Logger::info("Debug 7: %b", state);
+	else if (pin >= PIN_DEBUG0 && pin <= PIN_DEBUG7) debug.set(pin - PIN_DEBUG0, state);
 	else if (pin == PIN_TOUCAN) {}
 	else {
 		Logger::warning("Unknown common gpio pin write: %i (%b)", pin, state);
@@ -200,6 +305,7 @@ void GPIOController::write(uint32_t addr, uint32_t value) {
 			}
 		}
 		gpio_out = (gpio_out & ~gpio_owner) | (value & gpio_owner);
+		group->commit();
 	}
 	else if (addr == LT_GPIOE_DIR) gpio_dir = (gpio_dir & ~gpio_owner) | (value & gpio_owner);
 	else if (addr == LT_GPIOE_INTLVL) gpio_intlvl = (gpio_intlvl & ~gpio_owner) | (value & gpio_owner);
@@ -217,6 +323,7 @@ void GPIOController::write(uint32_t addr, uint32_t value) {
 			}
 		}
 		gpio_out = (gpio_out & gpio_owner) | (value & ~gpio_owner);
+		group->commit();
 	}
 	else if (addr == LT_GPIO_DIR) gpio_dir = (gpio_dir & gpio_owner) | (value & ~gpio_owner);
 	else if (addr == LT_GPIO_INTLVL) gpio_intlvl = (gpio_intlvl & gpio_owner) | (value & ~gpio_owner);

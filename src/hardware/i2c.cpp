@@ -12,6 +12,10 @@ void SMCController::reset() {
 	data = 0;
 }
 
+void SMCController::press_button(Event event) {
+	system_event_flag |= event;
+}
+
 void SMCController::read(int slave, uint8_t *data, size_t size) {
 	if (slave != 0x50) {
 		Logger::warning("Invalid smc slave: %i", slave);
@@ -39,7 +43,18 @@ void SMCController::write(int slave, Buffer data) {
 		else if (cmd == 0x13) Logger::info("ON indicator set to: pulse");
 		else if (cmd == 0x1F) Logger::info("OFF indicator set to: pulse");
 		else if (cmd == 0x20) Logger::info("BTRST set to: pulse");
-		else if (cmd == 0x41) this->data = system_event_flag;
+		else if (cmd == 0x40) {
+			// Program revision [R: wiiubrew Hardware/SMC]. minute reads it
+			// before the event flag and ignores the buttons if it is 0 or
+			// 0xFF (smc_get_events).
+			this->data = 0xC5;
+		}
+		else if (cmd == 0x41) {
+			// Cleared on read [R: wafel_recovery_setup prompt.c, checked on
+			// the console]. The SMC also raises an interrupt for a new
+			// event; it is not emulated yet, IOSU polls the register [V].
+			this->data = system_event_flag.exchange(0);
+		}
 		else if (cmd == 0x43) this->data = usb_control;
 		else if (cmd == 0x45) this->data = power_failure_state;
 		else if (cmd == 0x46) this->data = wifi_reset;

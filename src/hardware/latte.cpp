@@ -20,8 +20,13 @@ void ASICController::write(uint32_t offset, uint32_t value) {
 }
 
 
+OTPController::OTPController(const std::string &path) : path(path) {}
+
 void OTPController::reset() {
-	buffer = FileUtils::load("files/otp.bin");
+	buffer = FileUtils::load(path);
+	if (buffer.size() != 0x400) {
+		runtime_error("%s must be 1024 bytes", path);
+	}
 	data = (uint32_t *)buffer.get();
 }
 
@@ -31,9 +36,10 @@ uint32_t OTPController::read(int bank, int index) {
 
 
 LatteController::LatteController(Emulator *emulator) :
+	otp(emulator->options.otpFile),
 	i2c(&smc, false),
 	i2c_ppc(&hdmi, true),
-	gpio_common(emulator->options.dumpMode),
+	gpio_common(emulator->options.consoleFile("seeprom.bin"), emulator->options.dumpMode),
 	gpio_latte(&hdmi),
 	gpio(&gpio_common),
 	gpio2(&gpio_latte)

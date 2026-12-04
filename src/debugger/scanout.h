@@ -23,14 +23,15 @@ class PhysicalMemory;
 // their positions are not.
 class ScanoutCapture {
 public:
-	ScanoutCapture(PhysicalMemory *physmem, GPUController *gpu);
+	// dir: the folder for poll()'s dumps (Options::logFile("scanout"))
+	ScanoutCapture(PhysicalMemory *physmem, GPUController *gpu, const std::string &dir);
 
 	// Writes a PNG of the current surface of screen 0 (TV) or 1 (DRC).
 	// Returns false and sets *message on failure.
 	bool screenshot(int screen, const std::string &path, std::string *message);
 
 	// Called regularly while the emulator runs (--scanout-dump): writes
-	// logs/scanout/<tv|drc>_<n>.png when a picture changed, at most once
+	// <dir>/<tv|drc>_<n>.png when a picture changed, at most once
 	// per second and screen.
 	void poll();
 
@@ -40,6 +41,7 @@ private:
 
 	PhysicalMemory *physmem;
 	GPUController *gpu;
+	std::string dir;
 
 	std::chrono::steady_clock::time_point lastDump[2];
 	uint64_t lastHash[2];

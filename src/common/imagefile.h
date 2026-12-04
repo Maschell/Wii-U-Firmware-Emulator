@@ -26,6 +26,10 @@
 // or eMMC, the page (with spare area) of a NAND. Accesses may cover parts of
 // blocks; a partially written block is copied into the overlay as a whole.
 //
+// A blank image has no image file: it starts out with every byte set to a
+// fill value (an erased NAND reads 0xFF) and only its overlay is stored, at
+// <path>.overlay. The overlay is then as large as the data that was written.
+//
 // Not thread safe; the device that owns the image serializes the accesses.
 class ImageFile {
 public:
@@ -33,7 +37,10 @@ public:
 		MODE_OVERLAY, MODE_READONLY, MODE_WRITE_THROUGH
 	};
 
-	ImageFile(const std::string &path, Mode mode, uint32_t block_size);
+	// blank_size != 0: a blank image of that size filled with 'fill', the
+	// mode is then always MODE_OVERLAY
+	ImageFile(const std::string &path, Mode mode, uint32_t block_size,
+		uint64_t blank_size = 0, uint8_t fill = 0);
 	~ImageFile();
 
 	const std::string &get_path() { return path; }
@@ -54,14 +61,16 @@ private:
 	void open_overlay();
 	void read_base(uint64_t offset, void *data, size_t length);
 	void read_block(uint64_t block, uint8_t *data);
+	void log_opened();
 	void write_block(uint64_t block, const uint8_t *data);
 
 	std::string path;
 	Mode mode;
 	uint32_t block_size;
 
-	int image_fd;
+	int image_fd; // -1 for a blank image
 	uint64_t size;
+	uint8_t fill;
 
 	int overlay_fd;
 	uint64_t overlay_end;

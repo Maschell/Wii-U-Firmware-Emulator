@@ -66,33 +66,46 @@ static uint32_t get32(const uint8_t *p) {
 }
 
 
-ImageFile::ImageFile(const std::string &path, Mode mode, uint32_t block_size) {
+ImageFile::ImageFile(const std::string &path, Mode mode, uint32_t block_size, uint64_t blank_size, uint8_t fill) {
 	this->path = path;
-	this->mode = mode;
+	this->mode = blank_size ? MODE_OVERLAY : mode;
 	this->block_size = block_size;
+	this->fill = fill;
+	image_fd = -1;
 	overlay_fd = -1;
 	overlay_end = OVERLAY_HEADER_SIZE;
 	bytes_written = 0;
 	dirty = false;
 
-	// The image itself is only opened for writing in write-through mode
-	int flags = mode == MODE_WRITE_THROUGH ? O_RDWR : O_RDONLY;
-	image_fd = open(path.c_str(), flags | O_BINARY);
-	if (image_fd < 0) {
-		runtime_error("Failed to open \"%s\": %s", path, std::string(strerror(errno)));
+	if (blank_size) {
+		size = blank_size;
 	}
-
-	if (!platform_file_size(path.c_str(), &size)) {
-		runtime_error("Failed to get the size of \"%s\"", path);
+	else {
+		// The image itself is only opened for writing in write-through mode
+		int flags = mode == MODE_WRITE_THROUGH ? O_RDWR : O_RDONLY;
+		image_fd = open(path.c_str(), flags | O_BINARY);
+		if (image_fd < 0) {
+			runtime_error("Failed to open \"%s\": %s", path, std::string(strerror(errno)));
+		}
+		if (!platform_file_size(path.c_str(), &size)) {
+			runtime_error("Failed to get the size of \"%s\"", path);
+		}
 	}
 	if (size % block_size != 0) {
 		runtime_error("Size of \"%s\" (0x%X) is not a multiple of 0x%X", path, size, block_size);
 	}
 
-	if (mode == MODE_OVERLAY) {
+	if (this->mode == MODE_OVERLAY) {
 		open_overlay();
 	}
+	log_opened();
+}
 
+void ImageFile::log_opened() {
+	if (image_fd < 0) {
+		Logger::info("Image %s: 0x%X bytes, blank (0x%02X), copy-on-write overlay", path, size, fill);
+		return;
+	}
 	const char *names[] = {"copy-on-write overlay", "read-only", "write-through"};
 	Logger::info("Image %s: 0x%X bytes, %s", path, size, std::string(names[mode]));
 }
@@ -100,7 +113,7 @@ ImageFile::ImageFile(const std::string &path, Mode mode, uint32_t block_size) {
 ImageFile::~ImageFile() {
 	flush();
 	if (overlay_fd >= 0) close(overlay_fd);
-	close(image_fd);
+	if (image_fd >= 0) close(image_fd);
 	if (bytes_written) {
 		Logger::info("Image %s: 0x%X bytes written in this run", path, bytes_written);
 	}
@@ -172,6 +185,10 @@ bool ImageFile::is_in_range(uint64_t offset, uint64_t length) {
 }
 
 void ImageFile::read_base(uint64_t offset, void *data, size_t length) {
+	if (image_fd < 0) {
+		memset(data, fill, length);
+		return;
+	}
 	if (!read_all(image_fd, data, length, offset)) {
 		runtime_error("Failed to read \"%s\" at 0x%X", path, offset);
 	}

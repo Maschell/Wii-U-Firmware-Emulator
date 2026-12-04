@@ -20,9 +20,10 @@ static uint32_t array_mode(uint32_t control) {
 }
 
 
-ScanoutCapture::ScanoutCapture(PhysicalMemory *physmem, GPUController *gpu) {
+ScanoutCapture::ScanoutCapture(PhysicalMemory *physmem, GPUController *gpu, const std::string &dir) {
 	this->physmem = physmem;
 	this->gpu = gpu;
+	this->dir = dir;
 
 	for (int i = 0; i < 2; i++) {
 		lastHash[i] = 0;
@@ -124,9 +125,9 @@ void ScanoutCapture::dump(int screen) {
 	lastHash[screen] = hash;
 
 	bool tiled = array_mode(surface.control) > 1;
-	platform_mkdir("logs/scanout");
+	platform_mkdir(dir.c_str());
 	std::string path = StringUtils::format(
-		"logs/scanout/%s_%03i%s.png", std::string(SCREEN_NAMES[screen]), dumpCount[screen],
+		"%s/%s_%03i%s.png", dir, std::string(SCREEN_NAMES[screen]), dumpCount[screen],
 		std::string(tiled ? "_tiled_raw" : "")
 	);
 	if (PNG::write(path, surface.width, surface.height, rgb)) {

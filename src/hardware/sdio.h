@@ -98,15 +98,23 @@ public:
 };
 
 
-// The eMMC with the MLC file system, backed by files/mlc.bin
+// The eMMC with the MLC file system, backed by the console's mlc.bin
 class MLCCard : public SDIOCard {
 public:
-	MLCCard(ImageFile::Mode mode);
+	// Size of the eMMC of a 32 GB console
+	static const uint64_t BLANK_SIZE_32GB = 31268536320;
+
+	// path: the dump (Options::consoleFile); blank: an empty eMMC instead
+	// of the dump (Options::blankStorage)
+	MLCCard(const std::string &path, ImageFile::Mode mode, bool blank);
 
 	Buffer read(uint64_t offset, uint32_t size);
 	bool write(uint64_t offset, const uint8_t *data, uint32_t size);
 
-	// Soldered to the board, there is no write protect switch
+	// Soldered to the board: always present, no write protect switch.
+	// IOSU's eMMC driver checks the write protect pin level in the present
+	// state register before every write.
+	bool is_present() { return true; }
 	bool is_write_protected() { return false; }
 
 private:
@@ -212,6 +220,8 @@ private:
 	// Block transfers via SDMA
 	void read_blocks(uint32_t count);
 	void write_blocks(uint32_t count);
+	void start_memory_pio(bool read, uint64_t offset);
+	void count_blocks(uint32_t blocks);
 	void send_data(const uint8_t *data, uint32_t size);
 	uint32_t transfer_blocks();
 	uint32_t card_status();
@@ -245,11 +255,14 @@ private:
 	uint32_t int_signal;
 	uint64_t capabilities;
 
-	// Programmed I/O of CMD53 through the buffer data port: the bytes of the
-	// transfer and the position of the next one
+	// Programmed I/O through the buffer data port (CMD53, or block reads
+	// and writes without DMA enable): the bytes of the transfer and the
+	// position of the next one
 	std::vector<uint8_t> pio_buffer;
 	uint32_t pio_offset;
 	bool pio_read;
+	bool pio_memory; // a block transfer of a memory card at pio_card_offset
+	uint64_t pio_card_offset;
 	int pio_function;
 	uint32_t pio_address;
 	bool pio_increment;

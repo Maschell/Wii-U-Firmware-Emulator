@@ -23,7 +23,7 @@ PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCS
 	
 	printer.init("PPC");
 	
-	coslog.init("logs/coslog.txt");
+	coslog.init(emulator->options.logFile("coslog.txt"));
 }
 
 void PPCProcessor::reset() {

@@ -100,6 +100,7 @@ const char *HELP_TEXT =
 	"                                       // plus minus home lstick rstick tv\n"
 	"                                       // press: 0.1 s, release all: everything\n"
 	"    pad stick l/r <x> <y>              // -1 to 1, up and right positive\n"
+	"    button power/eject                 // short press of a console button\n"
 	"\n"
 	"IOSU:\n"
 	"    queues\n"
@@ -157,7 +158,7 @@ bool ArgParser::integer(uint32_t *value) {
 
 
 Debugger::Debugger(Emulator *emulator) :
-	scanout(&emulator->physmem, &emulator->hardware.gpu)
+	scanout(&emulator->physmem, &emulator->hardware.gpu, emulator->options.logFile("scanout"))
 {
 	this->emulator = emulator;
 	
@@ -404,6 +405,7 @@ void Debugger::processCommand(std::string command, ArgParser *args) {
 	else if (command == "hardware") hardware(args);
 	else if (command == "screenshot") screenshot(args);
 	else if (command == "pad") pad(args);
+	else if (command == "button") button(args);
 	else if (command == "ipc") ipc(args);
 	
 	else if (command == "volumes") volumes(args);
@@ -1323,6 +1325,21 @@ void Debugger::pad(ArgParser *args) {
 		return;
 	}
 	drh->set_input(input);
+}
+
+void Debugger::button(ArgParser *args) {
+	std::string name;
+	if (!args->string(&name)) return;
+	if (!args->finish()) return;
+
+	SMCController *smc = &emulator->hardware.latte.smc;
+	if (name == "power") smc->press_button(SMCController::EVENT_POWER);
+	else if (name == "eject") smc->press_button(SMCController::EVENT_EJECT);
+	else {
+		Sys::out->write("Unknown button: %s (power or eject)\n", name);
+		return;
+	}
+	Sys::out->write("Pressed %s.\n", name);
 }
 
 void Debugger::hardware(ArgParser *args) {

@@ -123,6 +123,7 @@ private:
 	void hardware(ArgParser *parser);
 	void screenshot(ArgParser *parser);
 	void pad(ArgParser *parser);
+	void button(ArgParser *parser);
 	
 	void volumes(ArgParser *parser);
 	void fileclients(ArgParser *parser);

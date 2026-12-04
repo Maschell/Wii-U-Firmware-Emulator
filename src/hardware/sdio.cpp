@@ -44,8 +44,10 @@ SDIOCard::~SDIOCard() {}
 // write command, and an fsync of the large overlay each time would slow the
 // emulation down. Written data is in the host's page cache immediately (it
 // survives a crash or kill of the emulator) and is synced on exit.
-MLCCard::MLCCard(ImageFile::Mode mode) :
-	image("files/mlc.bin", mode, 512)
+// A blank eMMC reads zeros (the erased state of the 32 GB console's chip is
+// not checked [V]).
+MLCCard::MLCCard(const std::string &path, ImageFile::Mode mode, bool blank) :
+	image(path, mode, 512, blank ? BLANK_SIZE_32GB : 0, 0)
 {
 	is_32gb = image.get_size() >= 0x1DB800000;
 
@@ -158,6 +160,8 @@ void SDIOController::reset_host() {
 	pio_buffer.clear();
 	pio_offset = 0;
 	pio_read = false;
+	pio_memory = false;
+	pio_card_offset = 0;
 	pio_function = 0;
 	pio_address = 0;
 	pio_increment = false;
@@ -219,7 +223,7 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 		bool io_command = index == IO_SEND_OP_COND || index == IO_RW_DIRECT || index == IO_RW_EXTENDED;
 		if (io_command && !card->is_io_card()) {
 			// Only SDIO cards answer the I/O commands
-			int_status |= INT_ERROR | INT_COMMAND_TIMEOUT;
+			int_status |= INT_COMMAND_TIMEOUT;
 		}
 		else if (app_cmd) {
 			process_app_command(index);
@@ -229,7 +233,9 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 		else {
 			process_command(index);
 			int_status |= INT_COMMAND_COMPLETE;
-			if (index != IO_RW_EXTENDED) {
+			// A PIO transfer completes when the last byte went through the
+			// buffer data port
+			if (index != IO_RW_EXTENDED && pio_offset >= pio_buffer.size()) {
 				int_status |= INT_TRANSFER_COMPLETE;
 			}
 		}
@@ -248,7 +254,7 @@ void SDIOController::write(uint32_t addr, uint32_t value) {
 			reset_host();
 		}
 	}
-	else if (addr == SDIO_INT_STATUS) int_status &= value ^ 0xFFFFFF;
+	else if (addr == SDIO_INT_STATUS) int_status &= ~value; // write 1 to clear
 	else if (addr == SDIO_INT_ENABLE) {
 		int_enable = value;
 	}
@@ -275,8 +281,16 @@ uint32_t SDIOController::present_state() {
 
 // The card interrupt status follows the interrupt line of the card while it
 // is enabled (SD host controller spec), it can not be cleared by the host.
+// Bit 15 (error interrupt) is not a latch of its own: it is set while any
+// bit of the error interrupt status (upper 16 bits) is set and clears with
+// them (SD host controller spec). boot0 relies on this: after CMD5 times out
+// on a memory card it only clears the timeout bit and then checks bit 15
+// on the next command (0xFFFF0F8C).
 uint32_t SDIOController::interrupt_status() {
-	uint32_t status = int_status;
+	uint32_t status = int_status & ~INT_ERROR;
+	if (status >> 16) {
+		status |= INT_ERROR;
+	}
 	if ((int_enable & INT_CARD) && card->io_interrupt()) {
 		status |= INT_CARD;
 	}
@@ -319,8 +333,17 @@ void SDIOController::read_blocks(uint32_t count) {
 		Logger::warning("SDIO read out of range: block 0x%X, count %i", argument, count);
 		card_errors |= R1_OUT_OF_RANGE;
 	}
-	else {
+	else if (transfer_mode & 1) {
 		physmem->write(dma_addr, card->read(offset, length));
+		count_blocks(count);
+	}
+	else {
+		// Without DMA enable the host reads the data through the buffer
+		// data port (boot0 does this, 0xFFFF143C)
+		Buffer data = card->read(offset, length);
+		start_memory_pio(true, offset);
+		pio_buffer.assign(data.get(), data.get() + length);
+		int_status |= INT_BUFFER_READ_READY;
 	}
 	result0 = card_status();
 }
@@ -340,7 +363,7 @@ void SDIOController::write_blocks(uint32_t count) {
 		Logger::warning("SDIO write out of range: block 0x%X, count %i", argument, count);
 		card_errors |= R1_OUT_OF_RANGE;
 	}
-	else {
+	else if (transfer_mode & 1) {
 		Buffer data = physmem->read(dma_addr, length);
 		if (card->write(offset, data.get(), length)) {
 			card->flush();
@@ -348,8 +371,30 @@ void SDIOController::write_blocks(uint32_t count) {
 		else {
 			card_errors |= R1_WP_VIOLATION;
 		}
+		count_blocks(count);
+	}
+	else {
+		start_memory_pio(false, offset);
+		pio_buffer.assign(length, 0);
+		int_status |= INT_BUFFER_WRITE_READY;
 	}
 	result0 = card_status();
+}
+
+// With block count enable the host controller counts the block count
+// register down for every block it transferred (SD host controller spec);
+// boot0 checks that it reached 0 after a read (0xFFFF1514).
+void SDIOController::count_blocks(uint32_t blocks) {
+	if (transfer_mode & 2) {
+		block_count = blocks < block_count ? block_count - blocks : 0;
+	}
+}
+
+void SDIOController::start_memory_pio(bool read, uint64_t offset) {
+	pio_read = read;
+	pio_memory = true;
+	pio_card_offset = offset;
+	pio_offset = 0;
 }
 
 void SDIOController::send_data(const uint8_t *data, uint32_t size) {
@@ -532,6 +577,7 @@ void SDIOController::io_rw_extended() {
 	pio_increment = (argument >> 26) & 1;
 	pio_address = (argument >> 9) & 0x1FFFF;
 	pio_read = !write;
+	pio_memory = false;
 	pio_buffer.assign(size, 0);
 	pio_offset = 0;
 	result0 = R5_STATE_CMD;
@@ -566,6 +612,9 @@ uint32_t SDIOController::read_buffer() {
 		value |= (uint32_t)pio_buffer[pio_offset++] << (i * 8);
 	}
 
+	if (pio_memory && end_of_block(pio_offset, block_size)) {
+		count_blocks(1);
+	}
 	if (pio_offset >= pio_buffer.size()) {
 		pio_buffer.clear();
 		pio_offset = 0;
@@ -586,9 +635,22 @@ void SDIOController::write_buffer(uint32_t value) {
 	for (int i = 0; i < 4 && pio_offset < pio_buffer.size(); i++) {
 		pio_buffer[pio_offset++] = value >> (i * 8);
 	}
+	if (pio_memory && end_of_block(pio_offset, block_size)) {
+		count_blocks(1);
+	}
 
 	if (pio_offset >= pio_buffer.size()) {
-		card->io_write(pio_function, pio_address, pio_increment, pio_buffer.data(), pio_buffer.size());
+		if (pio_memory) {
+			if (card->write(pio_card_offset, pio_buffer.data(), pio_buffer.size())) {
+				card->flush();
+			}
+			else {
+				card_errors |= R1_WP_VIOLATION;
+			}
+		}
+		else {
+			card->io_write(pio_function, pio_address, pio_increment, pio_buffer.data(), pio_buffer.size());
+		}
 		pio_buffer.clear();
 		pio_offset = 0;
 		int_status |= INT_TRANSFER_COMPLETE;
