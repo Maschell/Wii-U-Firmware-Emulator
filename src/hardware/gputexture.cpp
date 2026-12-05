@@ -65,7 +65,8 @@ static float half_to_float(uint32_t h) {
 	return sign ? -f : f;
 }
 
-// IEEE half precision, rounding to nearest
+// IEEE half precision, rounding towards zero: the color block writes 0.6 into a
+// FLOAT_16 target as 0x38CC, not 0x38CD [V console, GX2 test gx2t_surfaces]
 static uint32_t float_to_half(float f) {
 	uint32_t bits = as_bits(f);
 	uint32_t sign = (bits >> 16) & 0x8000;
@@ -77,13 +78,9 @@ static uint32_t float_to_half(float f) {
 		if (exp < -10) return sign;
 		mant |= 0x800000;
 		uint32_t shift = 14 - exp;
-		uint32_t half = mant >> shift;
-		if ((mant >> (shift - 1)) & 1) half++;
-		return sign | half;
+		return sign | (mant >> shift);
 	}
-	uint32_t half = sign | (exp << 10) | (mant >> 13);
-	if (mant & 0x1000) half++;
-	return half;
+	return sign | (exp << 10) | (mant >> 13);
 }
 
 static float srgb_to_linear(float c) {
@@ -108,32 +105,36 @@ static void swap_bytes(uint8_t *data, uint32_t size, uint32_t endian) {
 struct FormatInfo {
 	uint32_t format;
 	uint8_t bits[4]; // per component, x first from the lowest bit
+	// The format names list the components from the highest bit: x is the last
+	// number. COLOR_1_5_5_5 (GX2 R5_G5_B5_A1) holds r in bits 4-0 and a in bit
+	// 15 on the console [V gx2t_surfaces]; Mesa maps R10G10B10A2 to
+	// 2_10_10_10 and Z24S8 to 8_24 the same way [R] mesa r600.
 	bool is_float;
 };
 
 static const FormatInfo FORMATS[] = {
 	{GPUTextureUnit::FMT_8, {8}, false},
 	{GPUTextureUnit::FMT_4_4, {4, 4}, false},
-	{GPUTextureUnit::FMT_3_3_2, {3, 3, 2}, false},
+	{GPUTextureUnit::FMT_3_3_2, {2, 3, 3}, false},
 	{GPUTextureUnit::FMT_16, {16}, false},
 	{GPUTextureUnit::FMT_16_FLOAT, {16}, true},
 	{GPUTextureUnit::FMT_8_8, {8, 8}, false},
 	{GPUTextureUnit::FMT_5_6_5, {5, 6, 5}, false},
-	{GPUTextureUnit::FMT_6_5_5, {6, 5, 5}, false},
-	{GPUTextureUnit::FMT_1_5_5_5, {1, 5, 5, 5}, false},
+	{GPUTextureUnit::FMT_6_5_5, {5, 5, 6}, false},
+	{GPUTextureUnit::FMT_1_5_5_5, {5, 5, 5, 1}, false},
 	{GPUTextureUnit::FMT_4_4_4_4, {4, 4, 4, 4}, false},
-	{GPUTextureUnit::FMT_5_5_5_1, {5, 5, 5, 1}, false},
+	{GPUTextureUnit::FMT_5_5_5_1, {1, 5, 5, 5}, false},
 	{GPUTextureUnit::FMT_32, {32}, false},
 	{GPUTextureUnit::FMT_32_FLOAT, {32}, true},
 	{GPUTextureUnit::FMT_16_16, {16, 16}, false},
 	{GPUTextureUnit::FMT_16_16_FLOAT, {16, 16}, true},
-	{GPUTextureUnit::FMT_8_24, {8, 24}, false},
-	{GPUTextureUnit::FMT_24_8, {24, 8}, false},
-	{GPUTextureUnit::FMT_10_11_11, {10, 11, 11}, false},
-	{GPUTextureUnit::FMT_11_11_10, {11, 11, 10}, false},
-	{GPUTextureUnit::FMT_2_10_10_10, {2, 10, 10, 10}, false},
+	{GPUTextureUnit::FMT_8_24, {24, 8}, false},
+	{GPUTextureUnit::FMT_24_8, {8, 24}, false},
+	{GPUTextureUnit::FMT_10_11_11, {11, 11, 10}, false},
+	{GPUTextureUnit::FMT_11_11_10, {10, 11, 11}, false},
+	{GPUTextureUnit::FMT_2_10_10_10, {10, 10, 10, 2}, false},
 	{GPUTextureUnit::FMT_8_8_8_8, {8, 8, 8, 8}, false},
-	{GPUTextureUnit::FMT_10_10_10_2, {10, 10, 10, 2}, false},
+	{GPUTextureUnit::FMT_10_10_10_2, {2, 10, 10, 10}, false},
 	{GPUTextureUnit::FMT_32_32, {32, 32}, false},
 	{GPUTextureUnit::FMT_32_32_FLOAT, {32, 32}, true},
 	{GPUTextureUnit::FMT_16_16_16_16, {16, 16, 16, 16}, false},
@@ -580,7 +581,15 @@ bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fet
 			read_texel(texture, x, y, slice, color);
 		}
 		else { // bilinear
-			float fu = u - 0.5f, fv = v - 0.5f;
+			// The texel coordinate goes to fixed point with 8 fractional bits,
+			// and the console behaves as if it was a little below the exact
+			// value before the truncation [V]: a 2x scaled scan buffer copy
+			// (GX2, coordinates 0.25 and 0.75 texel) matches the console in
+			// every pixel this way (gx2t_surfaces), the exact coordinates give
+			// x.5 results that the console has 0.5 lower. Steps of 1/65536
+			// absorb the float error of the interpolated coordinate.
+			float fu = std::floor((std::nearbyint((u - 0.5f) * 65536.0f) - 1.0f) / 256.0f) / 256.0f;
+			float fv = std::floor((std::nearbyint((v - 0.5f) * 65536.0f) - 1.0f) / 256.0f) / 256.0f;
 			int32_t x0 = (int32_t)std::floor(fu), y0 = (int32_t)std::floor(fv);
 			float ax = fu - x0, ay = fv - y0;
 			float t[4][4];

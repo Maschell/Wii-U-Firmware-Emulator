@@ -19,6 +19,8 @@ static const uint32_t ALU_CONST_CACHE_VS = 0x28980; // SQ_ALU_CONST_CACHE_VS_0..
 static const uint32_t BOOL_CONSTANT_BASE = 0x3E380; // SQ_BOOL_CONST_0 (PS), _1 (VS), _2 (GS)
 static const uint32_t VTX_SEMANTIC_BASE = 0x28380; // SQ_VTX_SEMANTIC_0..31
 static const uint32_t LOOP_CONSTANT_BASE = 0x3E200; // SQ_LOOP_CONST_0 (PS 0-31, VS 32-63)
+static const uint32_t VTX_BASE_VTX_LOC = 0x3CFF0; // SQ_VTX_BASE_VTX_LOC (control constant)
+static const uint32_t VTX_START_INST_LOC = 0x3CFF4; // SQ_VTX_START_INST_LOC (control constant)
 
 static const uint32_t MAX_INSTRUCTIONS = 0x100000; // per invocation, guards against endless loops
 
@@ -719,6 +721,13 @@ void GPUShader::exec_vtx_clause(State &state, uint32_t addr, uint32_t count) {
 		uint32_t src_gpr = (word0 >> 16) & 0x7F;
 		uint32_t src_sel = (word0 >> 24) & 3;
 		fetch.index = state.gpr[src_gpr].v[src_sel];
+		// FETCH_TYPE (6-5): 0 = vertex data (+ SQ_VTX_BASE_VTX_LOC), 1 = instance
+		// data (+ SQ_VTX_START_INST_LOC), 2 = no index offset [R] R6xx/R7xx ISA;
+		// GX2DrawIndexedEx sets the base vertex there [V console, gx2t_raster
+		// indexed_base4]
+		uint32_t fetch_type = (word0 >> 5) & 3;
+		if (fetch_type == 0) fetch.index += state.context->regs[VTX_BASE_VTX_LOC / 4];
+		else if (fetch_type == 1) fetch.index += state.context->regs[VTX_START_INST_LOC / 4];
 		fetch.use_const_fields = (word1 >> 21) & 1;
 		fetch.format = (word1 >> 22) & 0x3F;
 		fetch.num_format = (word1 >> 28) & 3;

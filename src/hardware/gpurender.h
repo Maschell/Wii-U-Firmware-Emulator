@@ -27,9 +27,9 @@ class GPUTiling;
 // processor and on memory only, like the hardware.
 //
 // [R] public AMD R6xx/R7xx register reference for the register fields
-// (VGT, PA, SPI, SQ, DB, CB). Not implemented, with a warning: stencil, line
-// and point primitives, multisampling, clipping against the near plane,
-// mip map selection, streamout, geometry shaders.
+// (VGT, PA, SPI, SQ, DB, CB). Not implemented, with a warning: multisampling,
+// mip map selection, streamout, geometry shaders, point sizes from the vertex
+// shader.
 class GPURenderer : public GPUBackend {
 public:
 	GPURenderer(PhysicalMemory *physmem, const GPUTiling *tiling);
@@ -44,6 +44,7 @@ public:
 private:
 	void draw_triangles(const uint32_t *regs, const Draw &draw);
 	struct Vertex {
+		float clip[4]; // position export of the vertex shader (clip space)
 		float x, y, z; // window coordinates
 		float inv_w;
 		GPUVector param[32];
@@ -52,7 +53,7 @@ private:
 
 	struct Triangle {
 		const Vertex *v[3];
-		bool rect; // part of a RECTLIST rectangle: never culled
+		bool no_cull; // a RECTLIST rectangle, line or point: never culled
 	};
 
 	// Pixels are shaded by several threads. Each thread owns every n-th
@@ -87,16 +88,23 @@ private:
 
 	uint32_t fetch_index(const Draw &draw, uint32_t i);
 	bool shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex);
-	void draw_triangle(const Vertex *v0, const Vertex *v1, const Vertex *v2, bool rect);
+	void project(Vertex *vertex);
+	bool clipping() const;
+	void clip(std::vector<const Vertex *> &polygon, bool closed);
+	void draw_polygon(const Vertex *v0, const Vertex *v1, const Vertex *v2);
+	void draw_line(const Vertex *v0, const Vertex *v1);
+	void draw_point(const Vertex *v);
+	const Vertex *corner(const Vertex *v, float dx, float dy);
+	void draw_triangle(const Vertex *v0, const Vertex *v1, const Vertex *v2, bool no_cull);
 	void draw_rect(const Vertex *v0, const Vertex *v1, const Vertex *v2);
 	void rasterize();
 	void rasterize_triangle(const Triangle &triangle, Worker &worker, int row, int rows);
-	void shade_pixel(Worker &worker, int32_t x, int32_t y, float z, const float *bary, const float *bary_linear,
-		const Vertex *const *v, bool front);
+	void shade_pixel(Worker &worker, int32_t x, int32_t y, float z, const float *bary, const double *weight,
+		const double *weight_linear, const Vertex *const *v, bool front);
 
 	void setup_state();
 
-	bool depth_test(int32_t x, int32_t y, float z);
+	bool depth_test(int32_t x, int32_t y, float z, bool front);
 	void write_target(const GPURenderState::Target &target, int32_t x, int32_t y, const GPUVector &color);
 
 	void log_draw(const Draw &draw);
@@ -118,7 +126,7 @@ private:
 	std::vector<GPUVector> gprs; // of the vertex shader
 
 	std::vector<Triangle> triangles; // of the current instance
-	std::deque<Vertex> extra_vertices; // derived RECTLIST corners
+	std::deque<Vertex> extra_vertices; // derived RECTLIST, line and point corners, clipped vertices
 	std::vector<Worker> workers;
 	ThreadPool pool;
 	GPUWarnings warnings;

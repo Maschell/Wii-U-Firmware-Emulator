@@ -218,17 +218,25 @@ bool GPURenderer::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex
 		return false;
 	}
 
-	float x = as_float(exports.pos[0].v[0]);
-	float y = as_float(exports.pos[0].v[1]);
-	float z = as_float(exports.pos[0].v[2]);
-	float w = as_float(exports.pos[0].v[3]);
+	for (int i = 0; i < 4; i++) vertex->clip[i] = as_float(exports.pos[0].v[i]);
+	vertex->param_mask = exports.param_mask;
+	memcpy(vertex->param, exports.param, sizeof(exports.param));
+	project(vertex);
+	return true;
+}
+
+// Clip space to window coordinates
+void GPURenderer::project(Vertex *vertex) {
+	float x = vertex->clip[0];
+	float y = vertex->clip[1];
+	float z = vertex->clip[2];
+	float w = vertex->clip[3];
 
 	// PA_CL_VTE_CNTL: VTX_XY_FMT (8), VTX_Z_FMT (9): coordinates are not
 	// divided by w; VTX_W0_FMT (10): w is not 1/w yet [R: R6xx register
 	// reference; GX2 and r600 drivers always set it].
 	float inv_w = (state.vte_control >> 10) & 1 ? 1.0f / w : w;
 	if (!((state.vte_control >> 8) & 1)) {
-		if (!(w > 0)) return false; // [V] behind the eye, no near plane clipping
 		x *= inv_w;
 		y *= inv_w;
 	}
@@ -246,9 +254,6 @@ bool GPURenderer::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex
 	vertex->y = state.snap(y);
 	vertex->z = z;
 	vertex->inv_w = inv_w;
-	vertex->param_mask = exports.param_mask;
-	memcpy(vertex->param, exports.param, sizeof(exports.param));
-	return true;
 }
 
 void GPURenderer::draw(const uint32_t *regs, const Draw &draw) {
@@ -276,10 +281,26 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 	if (!any_target || !draw.count) return;
 
 	uint32_t prim = regs[VGT_PRIMITIVE_TYPE / 4] & 0x3F;
-	if (prim != PRIM_TRILIST && prim != PRIM_TRISTRIP && prim != PRIM_TRIFAN &&
-		prim != PRIM_RECTLIST && prim != PRIM_QUADLIST) {
+	if (prim != PRIM_POINTLIST && prim != PRIM_LINELIST && prim != PRIM_LINESTRIP && prim != PRIM_LINELOOP &&
+		prim != PRIM_TRILIST && prim != PRIM_TRISTRIP && prim != PRIM_TRIFAN &&
+		prim != PRIM_RECTLIST && prim != PRIM_QUADLIST && prim != PRIM_QUADSTRIP) {
 		warn_once(0x08000000 | prim, StringUtils::format("primitive type 0x%X not implemented", prim).c_str());
 		return;
+	}
+
+	// PA_CL_CLIP_CNTL: UCP_ENA_0-5 (5-0), DX_RASTERIZATION_KILL (22) [R] R6xx
+	// register reference
+	if (state.clip_control & 0x3F) {
+		warn_once(0x0B000000, "user clip planes not implemented");
+	}
+	if ((state.clip_control >> 22) & 1) return;
+	// PA_SU_SC_MODE_CNTL: POLY_OFFSET_FRONT_ENABLE (11), POLY_OFFSET_BACK_ENABLE
+	// (12), POLY_OFFSET_PARA_ENABLE (13) [R] R6xx register reference
+	if ((regs[PA_SU_SC_MODE_CNTL / 4] >> 11) & 7) {
+		warn_once(0x0D000000, "polygon offset not implemented");
+	}
+	if (prim == PRIM_POINTLIST && (regs[PA_CL_VS_OUT_CNTL / 4] & 1)) {
+		warn_once(0x0C000000, "point size from the vertex shader not implemented");
 	}
 
 	for (uint32_t instance = 0; instance < std::max<uint32_t>(draw.instances, 1); instance++) {
@@ -305,11 +326,33 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 
 		auto triangle = [&](uint32_t a, uint32_t b, uint32_t c) {
 			if (vertices[a] && vertices[b] && vertices[c]) {
-				draw_triangle(vertices[a], vertices[b], vertices[c], false);
+				draw_polygon(vertices[a], vertices[b], vertices[c]);
 			}
 		};
+		auto line = [&](uint32_t a, uint32_t b) {
+			if (vertices[a] && vertices[b]) draw_line(vertices[a], vertices[b]);
+		};
 
-		if (prim == PRIM_TRILIST) {
+		if (prim == PRIM_POINTLIST) {
+			for (uint32_t i = 0; i < draw.count; i++) {
+				if (vertices[i]) draw_point(vertices[i]);
+			}
+		}
+		else if (prim == PRIM_LINELIST) {
+			for (uint32_t i = 0; i + 1 < draw.count; i += 2) line(i, i + 1);
+		}
+		else if (prim == PRIM_LINESTRIP || prim == PRIM_LINELOOP) {
+			for (uint32_t i = 0; i + 1 < draw.count; i++) line(i, i + 1);
+			if (prim == PRIM_LINELOOP && draw.count > 2) line(draw.count - 1, 0);
+		}
+		else if (prim == PRIM_QUADSTRIP) {
+			// Quad i: vertices 2i, 2i + 1, 2i + 3, 2i + 2 [V]
+			for (uint32_t i = 0; i + 3 < draw.count; i += 2) {
+				triangle(i, i + 1, i + 3);
+				triangle(i, i + 3, i + 2);
+			}
+		}
+		else if (prim == PRIM_TRILIST) {
 			for (uint32_t i = 0; i + 2 < draw.count; i += 3) triangle(i, i + 1, i + 2);
 		}
 		else if (prim == PRIM_TRISTRIP) {
@@ -382,12 +425,174 @@ void GPURenderer::draw_rect(const Vertex *v0, const Vertex *v1, const Vertex *v2
 	draw_triangle(a, &extra_vertices.back(), b, true);
 }
 
-void GPURenderer::draw_triangle(const Vertex *v0, const Vertex *v1, const Vertex *v2, bool rect) {
+// PA_CL_CLIP_CNTL.CLIP_DISABLE (16) [R] R6xx register reference. Without the
+// division by w (VTE VTX_XY_FMT) the coordinates are window coordinates.
+bool GPURenderer::clipping() const {
+	return !((state.clip_control >> 16) & 1) && !((state.vte_control >> 8) & 1);
+}
+
+// Clips a polygon (closed) or a line in clip space. The z planes match the
+// console with DX_CLIP_SPACE_DEF (19) off: -w <= z <= w, as GX2 sets it [V
+// console, gx2t_raster clip_z]; ZCLIP_NEAR_DISABLE (26) and ZCLIP_FAR_DISABLE
+// (27) turn them off [R] R6xx register reference. The x and y planes are the
+// guard band: -GB_HORZ_CLIP_ADJ * w <= x <= GB_HORZ_CLIP_ADJ * w, the same for
+// y [R] R6xx register reference. Outside of the viewport they do not change
+// which pixels are covered, but keep w positive, so that a vertex behind the
+// eye gives the part of the primitive in front of it [V console, gx2t_raster
+// clip_w].
+void GPURenderer::clip(std::vector<const Vertex *> &polygon, bool closed) {
+	struct Plane {
+		float x, y, z, w, c; // inside: x * cx + y * cy + z * cz + w * cw - c >= 0
+	};
+	std::vector<Plane> planes;
+	if (!((state.clip_control >> 26) & 1)) {
+		bool dx = (state.clip_control >> 19) & 1;
+		planes.push_back(Plane{0, 0, 1, dx ? 0.0f : 1.0f, 0});
+	}
+	if (!((state.clip_control >> 27) & 1)) planes.push_back(Plane{0, 0, -1, 1, 0});
+	float band_x = as_float(regs[PA_CL_GB_HORZ_CLIP_ADJ / 4]);
+	float band_y = as_float(regs[PA_CL_GB_VERT_CLIP_ADJ / 4]);
+	planes.push_back(Plane{-1, 0, 0, band_x, 0});
+	planes.push_back(Plane{1, 0, 0, band_x, 0});
+	planes.push_back(Plane{0, -1, 0, band_y, 0});
+	planes.push_back(Plane{0, 1, 0, band_y, 0});
+	planes.push_back(Plane{0, 0, 0, 1, 1e-20f});
+
+	auto distance = [](const Plane &p, const Vertex *v) {
+		return p.x * v->clip[0] + p.y * v->clip[1] + p.z * v->clip[2] + p.w * v->clip[3] - p.c;
+	};
+	auto intersect = [&](const Vertex *a, const Vertex *b, float da, float db) {
+		float t = da / (da - db);
+		Vertex v;
+		for (int i = 0; i < 4; i++) v.clip[i] = a->clip[i] + t * (b->clip[i] - a->clip[i]);
+		v.param_mask = a->param_mask & b->param_mask;
+		for (int p = 0; p < 32; p++) {
+			for (int c = 0; c < 4; c++) {
+				float pa = as_float(a->param[p].v[c]), pb = as_float(b->param[p].v[c]);
+				v.param[p].v[c] = as_bits(pa + t * (pb - pa));
+			}
+		}
+		project(&v);
+		extra_vertices.push_back(v);
+		return (const Vertex *)&extra_vertices.back();
+	};
+
+	for (const Plane &plane : planes) {
+		if (polygon.empty()) return;
+		bool inside = true;
+		for (const Vertex *v : polygon) inside &= distance(plane, v) >= 0;
+		if (inside) continue;
+
+		std::vector<const Vertex *> result;
+		size_t n = polygon.size();
+		size_t edges = closed ? n : n - 1;
+		for (size_t i = 0; i < edges; i++) {
+			const Vertex *a = polygon[i], *b = polygon[(i + 1) % n];
+			float da = distance(plane, a), db = distance(plane, b);
+			if (closed) {
+				// Sutherland-Hodgman
+				if (da >= 0) result.push_back(a);
+				if ((da >= 0) != (db >= 0)) result.push_back(intersect(a, b, da, db));
+			}
+			else {
+				if (da < 0 && db < 0) {
+					polygon.clear();
+					return;
+				}
+				result.push_back(da >= 0 ? a : intersect(a, b, da, db));
+				result.push_back(db >= 0 ? b : intersect(a, b, da, db));
+			}
+		}
+		polygon = result;
+	}
+}
+
+// A triangle of the primitive: clipped, then drawn as triangles or, with
+// POLY_MODE, as the points or lines of the polygon
+void GPURenderer::draw_polygon(const Vertex *v0, const Vertex *v1, const Vertex *v2) {
+	std::vector<const Vertex *> polygon = {v0, v1, v2};
+	if (clipping()) clip(polygon, true);
+	else if (!((state.vte_control >> 8) & 1)) {
+		for (const Vertex *v : polygon) {
+			if (!(v->clip[3] > 0)) return; // [V] behind the eye
+		}
+	}
+	if (polygon.size() < 3) return;
+
+	if (state.poly_mode) {
+		// Facing like rasterize_triangle: window coordinates have y pointing down
+		float area = 0;
+		for (size_t i = 0; i < polygon.size(); i++) {
+			const Vertex *a = polygon[i], *b = polygon[(i + 1) % polygon.size()];
+			area += a->x * b->y - b->x * a->y;
+		}
+		if (area == 0) return;
+		bool front = (area < 0) == state.front_ccw;
+		if ((front && state.cull_front) || (!front && state.cull_back)) return;
+		uint32_t type = state.poly_type[front ? 0 : 1];
+		if (type == 0) {
+			for (const Vertex *v : polygon) draw_point(v);
+			return;
+		}
+		if (type == 1) {
+			for (size_t i = 0; i < polygon.size(); i++) draw_line(polygon[i], polygon[(i + 1) % polygon.size()]);
+			return;
+		}
+	}
+
+	for (size_t i = 1; i + 1 < polygon.size(); i++) {
+		draw_triangle(polygon[0], polygon[i], polygon[i + 1], false);
+	}
+}
+
+// A copy of the vertex, moved in window coordinates
+const GPURenderer::Vertex *GPURenderer::corner(const Vertex *v, float dx, float dy) {
+	extra_vertices.push_back(*v);
+	extra_vertices.back().x += dx;
+	extra_vertices.back().y += dy;
+	return &extra_vertices.back();
+}
+
+// A line is the parallelogram that reaches half the line width to both sides
+// along the minor axis and ends at the end points [V console, gx2t_raster
+// lines_w1, lines_w3: one pixel per column (x major) or row, top-left rule]
+void GPURenderer::draw_line(const Vertex *v0, const Vertex *v1) {
+	std::vector<const Vertex *> line = {v0, v1};
+	if (clipping()) clip(line, false);
+	else if (!((state.vte_control >> 8) & 1) && !(v0->clip[3] > 0 && v1->clip[3] > 0)) return;
+	if (line.size() < 2) return;
+
+	float half = state.line_width / 2;
+	bool x_major = std::fabs(line[1]->x - line[0]->x) >= std::fabs(line[1]->y - line[0]->y); // [V] on a tie
+	float dx = x_major ? 0 : half, dy = x_major ? half : 0;
+	const Vertex *a0 = corner(line[0], -dx, -dy), *a1 = corner(line[0], dx, dy);
+	const Vertex *b0 = corner(line[1], -dx, -dy), *b1 = corner(line[1], dx, dy);
+	draw_triangle(a0, b0, b1, true);
+	draw_triangle(a0, b1, a1, true);
+}
+
+// A point is a rectangle of PA_SU_POINT_SIZE around the vertex [V console,
+// gx2t_raster points_*]; PA_SU_POINT_MINMAX does not limit it.
+void GPURenderer::draw_point(const Vertex *v) {
+	if (clipping()) {
+		std::vector<const Vertex *> point = {v, v};
+		clip(point, false);
+		if (point.size() < 2 || point[0] != v) return;
+	}
+	else if (!((state.vte_control >> 8) & 1) && !(v->clip[3] > 0)) return;
+
+	float w = state.point_width / 2, h = state.point_height / 2;
+	const Vertex *c0 = corner(v, -w, -h), *c1 = corner(v, w, -h), *c2 = corner(v, w, h), *c3 = corner(v, -w, h);
+	draw_triangle(c0, c1, c2, true);
+	draw_triangle(c0, c2, c3, true);
+}
+
+void GPURenderer::draw_triangle(const Vertex *v0, const Vertex *v1, const Vertex *v2, bool no_cull) {
 	Triangle triangle;
 	triangle.v[0] = v0;
 	triangle.v[1] = v1;
 	triangle.v[2] = v2;
-	triangle.rect = rect;
+	triangle.no_cull = no_cull;
 	triangles.push_back(triangle);
 }
 
@@ -428,6 +633,8 @@ void GPURenderer::rasterize() {
 
 // A window coordinate on a grid with scale points per pixel. The range
 // keeps the edge functions of rasterize_triangle inside 64 bits.
+static const double INTERP_ONE = 4096; // interpolated values have 12 fractional bits
+
 static int64_t fixed_coordinate(float value, int64_t scale) {
 	double limit = (double)(1 << 27);
 	double scaled = std::nearbyint((double)value * scale);
@@ -437,7 +644,7 @@ static int64_t fixed_coordinate(float value, int64_t scale) {
 // Shades the pixels of the rows y with y % rows == row
 void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, int row, int rows) {
 	const Vertex *v0 = triangle.v[0], *v1 = triangle.v[1], *v2 = triangle.v[2];
-	bool rect = triangle.rect;
+	bool no_cull = triangle.no_cull;
 
 	// The coverage test runs on the subpixel grid in integers like in the
 	// hardware: in floats the edge functions of long edges far from the
@@ -460,7 +667,7 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 	// counter-clockwise on the screen has a negative area here
 	bool ccw = area < 0;
 	bool front = ccw == state.front_ccw;
-	if (!rect) {
+	if (!no_cull) {
 		if (front && state.cull_front) return;
 		if (!front && state.cull_back) return;
 	}
@@ -505,6 +712,7 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 
 	const Vertex *provoking = state.provoking_last ? v2 : v0;
 	const Vertex *ordered[4] = {v[0], v[1], v[2], provoking};
+	bool affine = v[0]->inv_w == v[1]->inv_w && v[1]->inv_w == v[2]->inv_w;
 
 	int32_t first = y0 + ((row - y0 % rows) % rows + rows) % rows;
 	for (int32_t y = first; y < y1; y += rows) {
@@ -532,14 +740,29 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 			}
 			for (int i = 0; i < 3; i++) bary[i] = sum != 0 ? bary[i] / sum : bary_linear[i];
 
+			// Interpolation weights of the parameters, exact (linear: on the
+			// subpixel grid) up to double precision
+			double weight_linear[3], weight[3];
+			for (int i = 0; i < 3; i++) weight_linear[i] = (double)w[i] / (double)fixed_area;
+			double total = 0;
+			for (int i = 0; i < 3; i++) {
+				weight[i] = affine ? weight_linear[i] : (double)w[i] * v[i]->inv_w;
+				total += weight[i];
+			}
+			if (!affine) {
+				for (int i = 0; i < 3; i++) weight[i] = total != 0 ? weight[i] / total : weight_linear[i];
+			}
+
 			worker.pixels++;
-			shade_pixel(worker, x, y, z, bary, bary_linear, ordered, front);
+			shade_pixel(worker, x, y, z, bary, weight, weight_linear, ordered, front);
+
+
 		}
 	}
 }
 
-void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, const float *bary, const float *bary_linear,
-	const Vertex *const *v, bool front)
+void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, const float *bary, const double *weight,
+	const double *weight_linear, const Vertex *const *v, bool front)
 {
 	uint32_t num_gprs = std::min<uint32_t>(regs[SQ_PGM_RESOURCES_PS / 4] & 0xFF, MAX_GPRS);
 	for (uint32_t i = state.ps_input_count; i < num_gprs; i++) {
@@ -566,11 +789,14 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 			gpr = v[3]->param[param];
 			continue;
 		}
-		const float *b = (cntl >> 12) & 1 ? bary_linear : bary;
+		// The interpolated value is rounded down to 12 fractional bits [V
+		// console, gx2t_raster: matches tri_list, clip_z_off, indexed_u16; in
+		// tri_strip 30 of 702 pixels are one step off]
+		const double *b = (cntl >> 12) & 1 ? weight_linear : weight;
 		for (int c = 0; c < 4; c++) {
-			float value = 0;
+			double value = 0;
 			for (int k = 0; k < 3; k++) value += b[k] * as_float(v[k]->param[param].v[c]);
-			gpr.v[c] = as_bits(value);
+			gpr.v[c] = as_bits((float)(std::floor(value * INTERP_ONE) / INTERP_ONE));
 		}
 	}
 
@@ -599,7 +825,7 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 		if (!compare(state.alpha_func, as_float(exports.pixel[0].v[3]), state.alpha_ref)) return;
 	}
 
-	if (!depth_test(x, y, z)) return;
+	if (!depth_test(x, y, z, front)) return;
 
 	for (int i = 0; i < 8; i++) {
 		if (state.targets[i].enabled && (exports.pixel_mask >> i) & 1) {
@@ -609,7 +835,22 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 	}
 }
 
-bool GPURenderer::depth_test(int32_t x, int32_t y, float z) {
+// Stencil operations of DB_DEPTH_CONTROL: KEEP, ZERO, REPLACE, INCR_CLAMP,
+// DECR_CLAMP, INVERT, INCR_WRAP, DECR_WRAP [R] radeon r600d.h
+static uint8_t stencil_op(uint32_t op, uint8_t value, uint8_t ref) {
+	switch (op) {
+		case 1: return 0;
+		case 2: return ref;
+		case 3: return value == 0xFF ? value : value + 1;
+		case 4: return value == 0 ? value : value - 1;
+		case 5: return ~value;
+		case 6: return value + 1;
+		case 7: return value - 1;
+	}
+	return value;
+}
+
+bool GPURenderer::depth_test(int32_t x, int32_t y, float z, bool front) {
 	if (!state.depth.enabled) return true;
 	if (x < 0 || y < 0 || (uint32_t)x >= state.depth.pitch || (uint32_t)y >= state.depth.height) return true;
 
@@ -620,47 +861,50 @@ bool GPURenderer::depth_test(int32_t x, int32_t y, float z) {
 	surface.bpp = state.depth.bpp;
 	surface.tile_mode = state.depth.tile_mode;
 	surface.tile_type = GPUTiling::TILE_DEPTH_SAMPLE_ORDER;
-	uint32_t addr = tiling->address(surface, x, y);
+	uint32_t depth_addr, stencil_addr;
+	GPUDepthLayout::address(tiling, surface, state.depth.format, x, y, &depth_addr, &stencil_addr);
+	uint32_t depth_bytes = GPUDepthLayout::depth_bytes(state.depth.format);
 
-	uint8_t data[8];
-	physmem->read(addr, data, state.depth.bpp / 8);
-	uint32_t raw = data[0] | (data[1] << 8) | (data[2] << 16) | ((uint32_t)data[3] << 24);
+	uint8_t data[4];
+	physmem->read(depth_addr, data, depth_bytes);
+	float stored = GPUDepthLayout::decode(state.depth.format, data);
 
-	float stored;
-	switch (state.depth.format) {
-		case DEPTH_16: stored = (raw & 0xFFFF) / 65535.0f; break;
-		case DEPTH_X8_24:
-		case DEPTH_8_24: stored = (raw & 0xFFFFFF) / 16777215.0f; break;
-		default: stored = as_float(raw); break;
+	// Stencil test first, then the depth test; the stencil operation depends
+	// on both results
+	bool stencil = state.depth.stencil && stencil_addr;
+	const GPURenderState::StencilFace &face = state.depth.face[state.depth.backface && !front ? 1 : 0];
+	uint8_t old_stencil = 0;
+	uint32_t stencil_op_index = 0;
+	bool passed = true;
+	if (stencil) {
+		physmem->read(stencil_addr, &old_stencil, 1);
+		if (!compare(face.func, (float)(face.ref & face.mask), (float)(old_stencil & face.mask))) {
+			stencil_op_index = face.fail;
+			passed = false;
+		}
 	}
 
 	if (state.depth.clamp) z = std::max(state.depth.zmin, std::min(z, state.depth.zmax));
 	if (state.depth.clear) z = state.depth.clear_value;
-	else if (state.depth.test && !compare(state.depth.func, z, stored)) return false;
+	else if (passed && state.depth.test && !compare(state.depth.func, z, stored)) {
+		stencil_op_index = face.zfail;
+		passed = false;
+	}
+	if (passed) stencil_op_index = face.zpass;
 
-	if (state.depth.write || state.depth.clear) {
-		float unorm = std::max(0.0f, std::min(z, 1.0f));
-		switch (state.depth.format) {
-			case DEPTH_16:
-				raw = (raw & 0xFFFF0000) | (uint32_t)std::nearbyint(unorm * 65535.0f);
-				break;
-			case DEPTH_X8_24:
-			case DEPTH_8_24:
-				raw = (raw & 0xFF000000) | (uint32_t)std::nearbyint(unorm * 16777215.0f);
-				break;
-			default:
-				raw = as_bits(z);
-				break;
-		}
-		data[0] = raw;
-		data[1] = raw >> 8;
-		data[2] = raw >> 16;
-		data[3] = raw >> 24;
-		physmem->write(addr, data, state.depth.bpp == 16 ? 2 : 4);
+	if (stencil) {
+		uint8_t value = stencil_op(stencil_op_index, old_stencil, face.ref);
+		value = (value & face.write_mask) | (old_stencil & ~face.write_mask);
+		if (value != old_stencil) physmem->write(stencil_addr, &value, 1);
+	}
+	if (!passed) return false;
+
+	if ((state.depth.test && state.depth.write) || state.depth.clear) {
+		GPUDepthLayout::encode(state.depth.format, z, data);
+		physmem->write(depth_addr, data, depth_bytes);
 	}
 	return true;
 }
-
 static float blend_factor(uint32_t factor, int c, const float *src, const float *dst, const float *constant) {
 	switch (factor) {
 		case 0: return 0;
@@ -698,7 +942,7 @@ void GPURenderer::write_target(const GPURenderState::Target &target, int32_t x, 
 
 	GPUTextureUnit::Element element;
 	element.format = target.format;
-	element.srgb = target.number_type == NUMBER_SRGB;
+	element.srgb = target.srgb;
 	bool sign = target.number_type == NUMBER_SNORM || target.number_type == NUMBER_SSCALED || target.number_type == NUMBER_SINT;
 	for (int i = 0; i < 4; i++) element.format_signed[i] = sign;
 	if (target.number_type == NUMBER_UINT || target.number_type == NUMBER_SINT) element.num_format = GPUTextureUnit::NUM_INT;

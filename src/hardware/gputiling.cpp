@@ -188,17 +188,18 @@ uint32_t GPUTiling::linear_address(const Surface &surface, uint32_t x, uint32_t 
 	return surface.base + slice * slice_bytes + (y * surface.pitch + x) * surface.bpp / 8;
 }
 
-uint32_t GPUTiling::micro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice) const {
+uint32_t GPUTiling::micro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice, uint32_t tile_offset) const {
 	uint32_t thick = thickness(surface.tile_mode);
 	uint32_t micro_tile_bytes = (64 * thick * surface.bpp + 7) / 8;
 	uint32_t micro_tile_index = (y >> 3) * (surface.pitch >> 3) + (x >> 3);
 	uint32_t slice_bytes = (surface.pitch * surface.height * thick * surface.bpp + 7) / 8;
 	uint32_t slice_offset = slice_bytes * (slice / thick);
-	uint32_t pixel_offset = surface.bpp * pixel_index(x, y, slice, surface.bpp, surface.tile_mode, surface.tile_type);
-	return surface.base + slice_offset + micro_tile_index * micro_tile_bytes + pixel_offset / 8;
+	uint32_t pixel_offset = surface.bpp * pixel_index(x, y, slice, surface.bpp, surface.tile_mode, surface.tile_type) / 8;
+	if (tile_offset != NO_TILE_OFFSET) pixel_offset = tile_offset;
+	return surface.base + slice_offset + micro_tile_index * micro_tile_bytes + pixel_offset;
 }
 
-uint32_t GPUTiling::macro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice) const {
+uint32_t GPUTiling::macro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice, uint32_t tile_offset) const {
 	uint32_t group_bits = log2(group_bytes);
 	uint32_t pipe_bits = log2(num_pipes);
 	uint32_t bank_bits = log2(num_banks);
@@ -213,6 +214,7 @@ uint32_t GPUTiling::macro_tiled_address(const Surface &surface, uint32_t x, uint
 	uint32_t base = surface.base & ~0x7FF;
 
 	uint32_t elem_offset = bpp * pixel_index(x, y, slice, bpp, surface.tile_mode, surface.tile_type) / 8;
+	if (tile_offset != NO_TILE_OFFSET) elem_offset = tile_offset;
 
 	uint32_t pipe = pipe_from_coord(x, y);
 	uint32_t bank = bank_from_coord(x, y);
@@ -249,6 +251,15 @@ uint32_t GPUTiling::macro_tiled_address(const Surface &surface, uint32_t x, uint
 
 uint32_t GPUTiling::address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice) const {
 	if (surface.tile_mode <= LINEAR_ALIGNED) return linear_address(surface, x, y, slice);
-	if (surface.tile_mode <= TILED_1D_THICK) return micro_tiled_address(surface, x, y, slice);
-	return macro_tiled_address(surface, x, y, slice);
+	if (surface.tile_mode <= TILED_1D_THICK) return micro_tiled_address(surface, x, y, slice, NO_TILE_OFFSET);
+	return macro_tiled_address(surface, x, y, slice, NO_TILE_OFFSET);
+}
+
+uint32_t GPUTiling::micro_tile_index(const Surface &surface, uint32_t x, uint32_t y) const {
+	return pixel_index(x, y, 0, surface.bpp, surface.tile_mode, surface.tile_type);
+}
+
+uint32_t GPUTiling::micro_tile_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t offset) const {
+	if (surface.tile_mode <= TILED_1D_THICK) return micro_tiled_address(surface, x, y, 0, offset);
+	return macro_tiled_address(surface, x, y, 0, offset);
 }

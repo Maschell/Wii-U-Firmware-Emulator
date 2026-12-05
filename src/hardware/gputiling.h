@@ -66,10 +66,21 @@ public:
 	// Byte address of the element at (x, y) in the given slice
 	uint32_t address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice = 0) const;
 
+	// Index of the element at (x, y) inside its micro tile (tiled modes)
+	uint32_t micro_tile_index(const Surface &surface, uint32_t x, uint32_t y) const;
+
+	// Address of byte offset of the micro tile that holds (x, y), slice 0
+	// (tiled modes). For blocks with their own layout inside a micro tile:
+	// the depth block (GPUDepthLayout). Like the elements, the bytes of a
+	// micro tile need not be contiguous in memory (pipe interleave).
+	uint32_t micro_tile_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t offset) const;
+
 	static bool is_macro_tiled(uint32_t tile_mode);
 	static uint32_t thickness(uint32_t tile_mode);
 
 private:
+	static const uint32_t NO_TILE_OFFSET = 0xFFFFFFFF;
+
 	uint32_t pixel_index(uint32_t x, uint32_t y, uint32_t z, uint32_t bpp, uint32_t tile_mode, TileType type) const;
 	uint32_t pipe_from_coord(uint32_t x, uint32_t y) const;
 	uint32_t bank_from_coord(uint32_t x, uint32_t y) const;
@@ -77,8 +88,10 @@ private:
 	uint32_t bank_swapped_width(uint32_t tile_mode, uint32_t bpp, uint32_t pitch) const;
 
 	uint32_t linear_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice) const;
-	uint32_t micro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice) const;
-	uint32_t macro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice) const;
+	// tile_offset: byte offset inside the micro tile, or NO_TILE_OFFSET for the
+	// element at (x, y)
+	uint32_t micro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice, uint32_t tile_offset) const;
+	uint32_t macro_tiled_address(const Surface &surface, uint32_t x, uint32_t y, uint32_t slice, uint32_t tile_offset) const;
 
 	uint32_t num_pipes;
 	uint32_t num_banks;

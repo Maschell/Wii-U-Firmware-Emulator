@@ -445,7 +445,7 @@ GPUVulkanRenderer::Surface *GPUVulkanRenderer::find_color(const GPURenderState::
 		if (!s->depth && s->layout.base == target.base && s->layout.pitch == target.pitch &&
 			s->layout.height == target.height && s->layout.tile_mode == target.tile_mode &&
 			s->format == target.format && s->number_type == target.number_type && s->slice == target.slice &&
-			s->comp_swap == target.comp_swap && s->endian == target.endian)
+			s->comp_swap == target.comp_swap && s->endian == target.endian && s->element.srgb == target.srgb)
 		{
 			return use_surface(s);
 		}
@@ -467,7 +467,7 @@ GPUVulkanRenderer::Surface *GPUVulkanRenderer::find_color(const GPURenderState::
 
 	// Like GPURenderer::write_target
 	s->element.format = target.format;
-	s->element.srgb = target.number_type == NUMBER_SRGB;
+	s->element.srgb = target.srgb;
 	bool sign = target.number_type == NUMBER_SNORM || target.number_type == NUMBER_SSCALED || target.number_type == NUMBER_SINT;
 	for (int i = 0; i < 4; i++) s->element.format_signed[i] = sign;
 	if (target.number_type == NUMBER_UINT || target.number_type == NUMBER_SINT) s->element.num_format = GPUTextureUnit::NUM_INT;
@@ -516,21 +516,33 @@ GPUVulkanRenderer::Surface *GPUVulkanRenderer::find_depth(const GPURenderState::
 	create_image(&s->image, VK_FORMAT_D32_SFLOAT, depth.pitch, depth.height, 1, true, false);
 	s->image.texel_size = 4;
 	s->copy = false;
-	s->exact = depth.format != DEPTH_16 && depth.format != DEPTH_X8_24 && depth.format != DEPTH_8_24;
+	s->exact = GPUDepthLayout::depth_bytes(depth.format) == 4;
 	return add_surface(s);
+}
+
+// Bytes of one element in memory: the depth value for depth buffers
+static uint32_t element_bytes(const GPUVulkanRenderer::Surface *s) {
+	return s->depth ? GPUDepthLayout::depth_bytes(s->format) : s->layout.bpp / 8;
 }
 
 // Computes the address of every element once; the surface is loaded with
 // one read of its address range
 GPUVulkanRenderer::Surface *GPUVulkanRenderer::add_surface(Surface *s) {
 	uint32_t width = s->layout.pitch, height = s->layout.height;
-	uint32_t bytes = s->layout.bpp / 8;
+	uint32_t bytes = element_bytes(s);
 	std::vector<uint32_t> addresses((size_t)width * height);
 	s->addr_min = 0xFFFFFFFF;
 	s->addr_max = 0;
 	for (uint32_t y = 0; y < height; y++) {
 		for (uint32_t x = 0; x < width; x++) {
-			uint32_t addr = tiling->address(s->layout, x, y, s->slice);
+			uint32_t addr;
+			if (s->depth) {
+				uint32_t stencil; // not used: the Vulkan renderer has no stencil
+				GPUDepthLayout::address(tiling, s->layout, s->format, x, y, &addr, &stencil);
+			}
+			else {
+				addr = tiling->address(s->layout, x, y, s->slice);
+			}
 			addresses[(size_t)y * width + x] = addr;
 			s->addr_min = std::min(s->addr_min, addr);
 			s->addr_max = std::max(s->addr_max, addr + bytes);
@@ -595,32 +607,11 @@ void GPUVulkanRenderer::color_texel(const Surface *s, const uint8_t *element, ui
 // Image texel converted to the bytes in memory, like the software renderer
 // writes them. element holds the current bytes in memory.
 void GPUVulkanRenderer::memory_texel(const Surface *s, const uint8_t *texel, uint8_t *element) {
-	uint32_t bytes = s->layout.bpp / 8;
+	uint32_t bytes = element_bytes(s);
 	if (s->depth) {
-		// Like GPURenderer::depth_test
-		uint8_t data[4] = {0, 0, 0, 0};
-		memcpy(data, element, std::min(bytes, 4u));
-		uint32_t raw = data[0] | (data[1] << 8) | (data[2] << 16) | ((uint32_t)data[3] << 24);
 		float z;
 		memcpy(&z, texel, 4);
-		float unorm = std::max(0.0f, std::min(z, 1.0f));
-		switch (s->format) {
-			case DEPTH_16:
-				raw = (raw & 0xFFFF0000) | (uint32_t)std::nearbyint(unorm * 65535.0f);
-				break;
-			case DEPTH_X8_24:
-			case DEPTH_8_24:
-				raw = (raw & 0xFF000000) | (uint32_t)std::nearbyint(unorm * 16777215.0f);
-				break;
-			default:
-				raw = as_bits(z);
-				break;
-		}
-		data[0] = raw;
-		data[1] = raw >> 8;
-		data[2] = raw >> 16;
-		data[3] = raw >> 24;
-		memcpy(element, data, std::min(bytes, 4u));
+		GPUDepthLayout::encode(s->format, z, element);
 		return;
 	}
 
@@ -652,17 +643,7 @@ void GPUVulkanRenderer::upload_surface(Surface *s, const uint8_t *memory) {
 		const uint8_t *element = memory + s->offsets[i];
 		uint8_t *texel = staging.data + i * texel_size;
 		if (s->depth) {
-			// Like GPURenderer::depth_test
-			uint8_t data[4] = {0, 0, 0, 0};
-			memcpy(data, element, std::min(s->layout.bpp / 8, 4u));
-			uint32_t raw = data[0] | (data[1] << 8) | (data[2] << 16) | ((uint32_t)data[3] << 24);
-			float z;
-			switch (s->format) {
-				case DEPTH_16: z = (raw & 0xFFFF) / 65535.0f; break;
-				case DEPTH_X8_24:
-				case DEPTH_8_24: z = (raw & 0xFFFFFF) / 16777215.0f; break;
-				default: z = as_float(raw); break;
-			}
+			float z = GPUDepthLayout::decode(s->format, element);
 			memcpy(texel, &z, 4);
 		}
 		else {
@@ -702,15 +683,15 @@ void GPUVulkanRenderer::convert_back(const Surface *s, const uint8_t *pixels, ui
 // floats of the same sign this is the distance in ULPs). *tolerance is set
 // to the difference that still counts as rounding.
 static uint32_t element_difference(const GPUVulkanRenderer::Surface *s, const uint8_t *a, const uint8_t *b, uint32_t *tolerance) {
-	uint32_t bytes = s->layout.bpp / 8;
+	uint32_t bytes = element_bytes(s);
 	uint8_t x[16], y[16];
 	memcpy(x, a, bytes);
 	memcpy(y, b, bytes);
 	uint32_t unit = 1;
 	bool is_float = false;
 	if (s->depth) {
-		unit = std::min(bytes, 4u);
-		is_float = s->format != DEPTH_16 && s->format != DEPTH_X8_24 && s->format != DEPTH_8_24;
+		unit = bytes;
+		is_float = bytes == 4;
 	}
 	else {
 		swap_bytes(x, bytes, s->endian);
@@ -734,10 +715,6 @@ static uint32_t element_difference(const GPUVulkanRenderer::Surface *s, const ui
 			u = (int32_t)u;
 			v = (int32_t)v;
 		}
-		else if (s->depth && s->format != DEPTH_16) {
-			u &= 0xFFFFFF;
-			v &= 0xFFFFFF;
-		}
 		uint64_t d = u > v ? u - v : v - u;
 		diff = std::max(diff, (uint32_t)std::min<uint64_t>(d, 0xFFFFFFFF));
 	}
@@ -752,7 +729,7 @@ static uint32_t element_difference(const GPUVulkanRenderer::Surface *s, const ui
 bool GPUVulkanRenderer::compare(const Surface *s, const uint8_t *expected, const uint8_t *result) {
 	const GPURenderState::Scissor &r = s->dirty_rect;
 	uint32_t width = s->layout.pitch;
-	uint32_t bytes = s->layout.bpp / 8;
+	uint32_t bytes = element_bytes(s);
 	uint64_t total = 0, rounded = 0, different = 0;
 	uint32_t max_diff = 0;
 	int32_t first_x = -1, first_y = -1;

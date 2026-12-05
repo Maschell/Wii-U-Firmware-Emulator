@@ -19,6 +19,12 @@ static float as_float(uint32_t value) {
 	return f;
 }
 
+static uint32_t as_bits(float value) {
+	uint32_t u;
+	memcpy(&u, &value, 4);
+	return u;
+}
+
 // Scissor register pair: x in the low, y in the high half. The screen
 // scissor has 15 bit coordinates, the others 14 bit ones (bit 31 of the
 // window, generic and viewport scissor TL is WINDOW_OFFSET_DISABLE)
@@ -28,6 +34,87 @@ static void intersect(int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1, uint32
 	*y0 = std::max(*y0, (int32_t)((tl >> 16) & mask));
 	*x1 = std::min(*x1, (int32_t)(br & mask));
 	*y1 = std::min(*y1, (int32_t)((br >> 16) & mask));
+}
+
+
+uint32_t GPUDepthLayout::depth_bytes(uint32_t format) {
+	switch (format) {
+		case DEPTH_16: return 2;
+		case DEPTH_X8_24:
+		case DEPTH_8_24:
+		case DEPTH_X8_24_FLOAT:
+		case DEPTH_8_24_FLOAT: return 3;
+		default: return 4;
+	}
+}
+
+// The X8 formats have the same layout, their stencil part is not used [V]
+bool GPUDepthLayout::has_stencil(uint32_t format) {
+	return depth_bytes(format) == 3 || format == DEPTH_X24_8_32_FLOAT;
+}
+
+void GPUDepthLayout::address(const GPUTiling *tiling, const GPUTiling::Surface &surface, uint32_t format,
+	uint32_t x, uint32_t y, uint32_t *depth, uint32_t *stencil)
+{
+	if (!has_stencil(format) || surface.tile_mode < GPUTiling::TILED_1D_THIN1) {
+		// Linear depth buffers: not measured, one element per pixel [V]
+		*depth = tiling->address(surface, x, y);
+		*stencil = 0;
+		return;
+	}
+	uint32_t index = tiling->micro_tile_index(surface, x, y);
+	*stencil = tiling->micro_tile_address(surface, x, y, index);
+	*depth = tiling->micro_tile_address(surface, x, y, 64 + index * depth_bytes(format));
+}
+
+float GPUDepthLayout::decode(uint32_t format, const uint8_t *data) {
+	uint32_t raw = data[0] | (data[1] << 8);
+	if (depth_bytes(format) >= 3) raw |= data[2] << 16;
+	if (depth_bytes(format) == 4) raw |= (uint32_t)data[3] << 24;
+	switch (format) {
+		case DEPTH_16: return raw / 65535.0f;
+		case DEPTH_X8_24:
+		case DEPTH_8_24: return raw / 16777215.0f;
+		case DEPTH_X8_24_FLOAT:
+		case DEPTH_8_24_FLOAT: {
+			uint32_t exponent = raw >> 20, mantissa = raw & 0xFFFFF;
+			if (!exponent) return std::ldexp((float)mantissa, -14 - 20);
+			return std::ldexp((float)(mantissa | 0x100000), (int)exponent - 15 - 20);
+		}
+		default: return as_float(raw);
+	}
+}
+
+void GPUDepthLayout::encode(uint32_t format, float z, uint8_t *data) {
+	double unorm = std::max(0.0, std::min((double)z, 1.0));
+	uint32_t raw;
+	switch (format) {
+		case DEPTH_16: raw = (uint32_t)std::floor(unorm * 65535.0 + 0.5); break;
+		case DEPTH_X8_24:
+		case DEPTH_8_24: raw = (uint32_t)std::floor(unorm * 16777215.0 + 0.5); break;
+		case DEPTH_X8_24_FLOAT:
+		case DEPTH_8_24_FLOAT: {
+			// Rounding of the mantissa not measured: to nearest [V]
+			int exponent;
+			double mantissa = std::frexp(unorm, &exponent); // unorm = mantissa * 2^exponent, mantissa 0.5 - 1
+			exponent += 14;
+			if (unorm == 0) raw = 0;
+			else if (exponent <= 0) raw = (uint32_t)std::floor(std::ldexp(unorm, 14 + 20) + 0.5);
+			else {
+				raw = (uint32_t)std::floor(std::ldexp(mantissa, 21) + 0.5) - 0x100000;
+				if (raw == 0x100000) { // rounded up to the next power of two
+					raw = 0;
+					exponent++;
+				}
+				raw |= exponent << 20;
+			}
+			break;
+		}
+		default: raw = as_bits(z); break;
+	}
+	for (uint32_t i = 0; i < depth_bytes(format); i++) {
+		data[i] = raw >> (i * 8);
+	}
 }
 
 
@@ -53,7 +140,6 @@ void GPURenderState::read_targets(const uint32_t *regs, GPUWarnings &warnings) {
 	uint32_t target_mask = regs[CB_TARGET_MASK / 4];
 	uint32_t shader_mask = regs[CB_SHADER_MASK / 4];
 	uint32_t color_control = regs[CB_COLOR_CONTROL / 4];
-	bool per_mrt_blend = (color_control >> 7) & 1;
 
 	// SPECIAL_OP: 0 = normal, 1 = disable (no color writes, depth only)
 	uint32_t special_op = (color_control >> 4) & 7;
@@ -79,13 +165,21 @@ void GPURenderState::read_targets(const uint32_t *regs, GPUWarnings &warnings) {
 		t.endian = info & 3;
 		t.tile_mode = (info >> 8) & 0xF;
 		t.number_type = (info >> 12) & 7;
+		// DEGAMMA_ENABLE (3) treats UNORM COLOR_8_8_8_8 targets as sRGB [R] R6xx
+		// register reference; GX2ClearColor on GX2 SRGB_R8_G8_B8_A8 uses it
+		// [V console, gx2t_surfaces]
+		bool degamma = (color_control >> 3) & 1;
+		t.srgb = t.number_type == NUMBER_SRGB || (degamma && t.format == GPUTextureUnit::FMT_8_8_8_8 && t.number_type == NUMBER_UNORM);
 		t.comp_swap = (info >> 16) & 3;
 		t.pitch = ((size & 0x3FF) + 1) * 8;
 		t.height = (((size >> 10) & 0xFFFFF) + 1) * 64 / t.pitch;
 		t.slice = regs[CB_COLOR0_VIEW / 4 + i] & 0x7FF;
 		t.bpp = GPUTextureUnit::format_bits(t.format);
 		t.blend = (color_control >> (8 + i)) & 1;
-		t.blend_control = per_mrt_blend ? regs[CB_BLEND0_CONTROL / 4 + i] : regs[CB_BLEND_CONTROL / 4];
+		// R7xx blends with CB_BLENDn_CONTROL, PER_MRT_BLEND (7) and CB_BLEND_CONTROL
+		// are R600 only [R] mesa r600_state.c; GX2SetBlendControl writes only
+		// CB_BLENDn_CONTROL and blends [V console, gx2t_raster instances3]
+		t.blend_control = regs[CB_BLEND0_CONTROL / 4 + i];
 		if (!t.bpp) {
 			warnings.warn(0x03000000 | t.format, StringUtils::format("color buffer format 0x%X not implemented", t.format));
 			t.enabled = false;
@@ -98,13 +192,27 @@ void GPURenderState::read_depth(const uint32_t *regs, GPUWarnings &warnings) {
 	uint32_t info = regs[DB_DEPTH_INFO / 4];
 	uint32_t size = regs[DB_DEPTH_SIZE / 4];
 
-	if (control & 1) {
-		warnings.warn(0x04000000, "stencil test not implemented");
-	}
-
 	depth.test = (control >> 1) & 1;
 	depth.write = (control >> 2) & 1;
 	depth.func = (control >> 4) & 7;
+	// STENCIL_ENABLE (0), BACKFACE_ENABLE (7), STENCILFUNC (10-8), STENCILFAIL
+	// (13-11), STENCILZPASS (16-14), STENCILZFAIL (19-17), the same for back
+	// faces in 31-20; DB_STENCILREFMASK: STENCILREF (7-0), STENCILMASK (15-8),
+	// STENCILWRITEMASK (23-16) [R] radeon r600d.h
+	depth.stencil = control & 1;
+	depth.backface = (control >> 7) & 1;
+	for (int i = 0; i < 2; i++) {
+		StencilFace &face = depth.face[i];
+		uint32_t ops = control >> (8 + i * 12);
+		uint32_t refmask = regs[(i ? DB_STENCILREFMASK_BF : DB_STENCILREFMASK) / 4];
+		face.func = ops & 7;
+		face.fail = (ops >> 3) & 7;
+		face.zpass = (ops >> 6) & 7;
+		face.zfail = (ops >> 9) & 7;
+		face.ref = refmask & 0xFF;
+		face.mask = (refmask >> 8) & 0xFF;
+		face.write_mask = (refmask >> 16) & 0xFF;
+	}
 	depth.clear = regs[DB_RENDER_CONTROL / 4] & 1;
 	depth.clear_value = as_float(regs[DB_DEPTH_CLEAR / 4]);
 	// DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (16). GX2 sets it to clear color
@@ -123,12 +231,14 @@ void GPURenderState::read_depth(const uint32_t *regs, GPUWarnings &warnings) {
 		case DEPTH_16: depth.bpp = 16; break;
 		case DEPTH_X8_24:
 		case DEPTH_8_24:
+		case DEPTH_X8_24_FLOAT:
+		case DEPTH_8_24_FLOAT:
 		case DEPTH_32_FLOAT: depth.bpp = 32; break;
 		case DEPTH_X24_8_32_FLOAT: depth.bpp = 64; break;
 		default: depth.bpp = 0; break;
 	}
 
-	depth.enabled = depth.base && (depth.test || depth.clear);
+	depth.enabled = depth.base && (depth.test || depth.clear || depth.stencil);
 	if (depth.enabled && !depth.bpp) {
 		warnings.warn(0x05000000 | depth.format, StringUtils::format("depth format %i not implemented", depth.format));
 		depth.enabled = false;
@@ -146,7 +256,20 @@ void GPURenderState::read(const uint32_t *regs, GPUWarnings &warnings) {
 	subpixels = QUANT_SUBPIXELS[(regs[PA_SU_VTX_CNTL / 4] >> 3) & 7];
 	round_mode = (regs[PA_SU_VTX_CNTL / 4] >> 1) & 3;
 
+	// POLY_MODE (3), POLYMODE_FRONT_PTYPE (7-5), POLYMODE_BACK_PTYPE (10-8) [R]
+	// R6xx register reference
+	poly_mode = (mode >> 3) & 1;
+	poly_type[0] = (mode >> 5) & 7;
+	poly_type[1] = (mode >> 8) & 7;
+	// PA_SU_LINE_CNTL.WIDTH (15-0), PA_SU_POINT_SIZE HEIGHT (15-0) and WIDTH
+	// (31-16): half the size in 12.4 fixed point [R] R6xx register reference,
+	// sizes [V console, gx2t_raster lines_w3, points_12x4_limit8]
+	line_width = (regs[PA_SU_LINE_CNTL / 4] & 0xFFFF) / 8.0f;
+	point_height = (regs[PA_SU_POINT_SIZE / 4] & 0xFFFF) / 8.0f;
+	point_width = (regs[PA_SU_POINT_SIZE / 4] >> 16) / 8.0f;
+
 	vte_control = regs[PA_CL_VTE_CNTL / 4];
+	clip_control = regs[PA_CL_CLIP_CNTL / 4];
 	for (int i = 0; i < 6; i++) {
 		viewport[i] = as_float(regs[PA_CL_VPORT_XSCALE_0 / 4 + i]);
 	}
