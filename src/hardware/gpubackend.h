@@ -72,6 +72,7 @@ struct GPURenderState {
 		uint32_t func;
 		bool clear;
 		float clear_value;
+		bool shader_z; // z comes from the pixel shader export
 		bool clamp; // z is clamped to the viewport z range (zmin, zmax)
 		float zmin;
 		float zmax;

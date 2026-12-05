@@ -521,6 +521,9 @@ uint32_t GPUShaderTranslator::stack_top(Flow &flow) {
 	return m->op(S::OpLogicalOr, t_bool, {empty, top});
 }
 
+// TODO: parity with the interpreter (gx2t_shader, GX2_TEST_PLAN.md level 4):
+// loops, the integer KILLs, VTX_FETCH in texture clauses, depth export
+// (PIXEL 61) and the measured float semantics are missing here
 void GPUShaderTranslator::emit_cf(Flow &flow, uint32_t pc) {
 	uint64_t inst = read64(flow.program + pc * 8);
 	uint32_t word0 = inst & 0xFFFFFFFF;
@@ -730,6 +733,8 @@ void GPUShaderTranslator::emit_export(uint32_t word0, uint32_t word1) {
 
 bool GPUShaderTranslator::is_trans_only(const AluInst &inst) {
 	if (inst.op3) return false;
+	// The shifts are vector instructions, as in GPUShader::is_trans_only
+	if (inst.opcode >= OP2_ASHR_INT && inst.opcode <= OP2_LSHL_INT) return false;
 	return inst.opcode >= OP2_MOVA_GPR_INT + 1 && inst.opcode <= OP2_FLT_TO_UINT;
 }
 
@@ -1104,8 +1109,10 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 		case OP2_FLT_TO_INT: return flt_to_int(fa);
 		case OP2_INT_TO_FLT: return as_uint(m->op(S::OpConvertSToF, t_float, {ia}));
 		case OP2_UINT_TO_FLT: return as_uint(m->op(S::OpConvertUToF, t_float, {a}));
-		case OP2_SIN: return as_uint(fext(S::GLSL_Sin, fa));
-		case OP2_COS: return as_uint(fext(S::GLSL_Cos, fa));
+		// The angle is in revolutions (gpushader.cpp sin_cos; the fixed point steps
+		// of the hardware are not modelled here)
+		case OP2_SIN: return as_uint(fext(S::GLSL_Sin, fop(S::OpFMul, fa, cf(6.28318530717958647692f))));
+		case OP2_COS: return as_uint(fext(S::GLSL_Cos, fop(S::OpFMul, fa, cf(6.28318530717958647692f))));
 		case OP2_ASHR_INT: return as_uint(m->op(S::OpShiftRightArithmetic, t_int, {ia, uop(S::OpBitwiseAnd, b, c(31))}));
 		case OP2_LSHR_INT: return uop(S::OpShiftRightLogical, a, uop(S::OpBitwiseAnd, b, c(31)));
 		case OP2_LSHL_INT: return uop(S::OpShiftLeftLogical, a, uop(S::OpBitwiseAnd, b, c(31)));

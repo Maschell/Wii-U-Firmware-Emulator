@@ -219,6 +219,9 @@ void GPURenderState::read_depth(const uint32_t *regs, GPUWarnings &warnings) {
 	// buffers through a depth buffer at the same address: the clear color is
 	// the depth value, written unchanged.
 	depth.clamp = !((regs[DB_RENDER_OVERRIDE / 4] >> 16) & 1);
+	// DB_SHADER_CONTROL.Z_EXPORT_ENABLE (0): the pixel shader exports z
+	// (PIXEL 61) [R] radeon r600d.h; GX2 sets it for gl_FragDepth
+	depth.shader_z = regs[DB_SHADER_CONTROL / 4] & 1;
 	depth.zmin = as_float(regs[PA_SC_VPORT_ZMIN_0 / 4]);
 	depth.zmax = as_float(regs[PA_SC_VPORT_ZMAX_0 / 4]);
 	depth.base = regs[DB_DEPTH_BASE / 4] << 8;

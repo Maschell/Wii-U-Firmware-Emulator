@@ -54,15 +54,19 @@ static uint32_t as_bits(float value) {
 	return u;
 }
 
-static float half_to_float(uint32_t h) {
-	uint32_t sign = (h >> 15) & 1;
-	uint32_t exp = (h >> 10) & 0x1F;
-	uint32_t mant = h & 0x3FF;
+// Unsigned or signed float with a 5 bit exponent (16, 11 and 10 bit floats).
+// Every NaN gives 0xFFC00000 on the console, whatever its sign and payload;
+// denormals are kept [V gx2t_vertex: FLOAT_16 and 10_11_11_FLOAT vertex data].
+static uint32_t small_float_bits(uint32_t value, uint32_t mant_bits, bool has_sign) {
+	uint32_t sign = has_sign ? (value >> (mant_bits + 5)) & 1 : 0;
+	uint32_t exp = (value >> mant_bits) & 0x1F;
+	uint32_t mant = value & ((1u << mant_bits) - 1);
+	if (exp == 31 && mant) return 0xFFC00000;
 	float f;
-	if (exp == 0) f = std::ldexp((float)mant, -24);
-	else if (exp == 31) f = mant ? NAN : INFINITY;
-	else f = std::ldexp((float)(mant | 0x400), (int)exp - 25);
-	return sign ? -f : f;
+	if (exp == 0) f = std::ldexp((float)mant, -14 - (int)mant_bits);
+	else if (exp == 31) f = INFINITY;
+	else f = std::ldexp((float)(mant | (1u << mant_bits)), (int)exp - 15 - (int)mant_bits);
+	return as_bits(sign ? -f : f);
 }
 
 // IEEE half precision, rounding towards zero: the color block writes 0.6 into a
@@ -132,6 +136,9 @@ static const FormatInfo FORMATS[] = {
 	{GPUTextureUnit::FMT_24_8, {8, 24}, false},
 	{GPUTextureUnit::FMT_10_11_11, {11, 11, 10}, false},
 	{GPUTextureUnit::FMT_11_11_10, {10, 11, 11}, false},
+	// x and y 11 bit, z 10 bit floats from the lowest bit [V gx2t_vertex]
+	{GPUTextureUnit::FMT_10_11_11_FLOAT, {11, 11, 10}, true},
+	{GPUTextureUnit::FMT_11_11_10_FLOAT, {10, 11, 11}, true},
 	{GPUTextureUnit::FMT_2_10_10_10, {10, 10, 10, 2}, false},
 	{GPUTextureUnit::FMT_8_8_8_8, {8, 8, 8, 8}, false},
 	{GPUTextureUnit::FMT_10_10_10_2, {2, 10, 10, 10}, false},
@@ -218,7 +225,9 @@ bool GPUTextureUnit::decode(const Element &element, const uint8_t *data, uint32_
 		pos += bits;
 
 		if (info->is_float) {
-			result[c] = bits == 16 ? as_bits(half_to_float(value)) : value;
+			if (bits == 16) result[c] = small_float_bits(value, 10, true);
+			else if (bits == 11 || bits == 10) result[c] = small_float_bits(value, bits - 5, false);
+			else result[c] = value;
 			continue;
 		}
 
@@ -248,6 +257,7 @@ bool GPUTextureUnit::decode(const Element &element, const uint8_t *data, uint32_
 bool GPUTextureUnit::encode(const Element &element, const uint32_t *values, uint8_t *data) {
 	const FormatInfo *info = find_format(element.format);
 	if (!info) return false;
+	if (info->is_float && info->bits[0] != 16 && info->bits[0] != 32) return false; // 10_11_11 floats: not measured
 
 	uint32_t total = format_bits(element.format);
 	memset(data, 0, total / 8);
@@ -332,22 +342,55 @@ bool GPUTextureUnit::fetch_vertex(const uint32_t *regs, const VertexFetch &fetch
 	element.srgb = false;
 
 	uint32_t bytes = format_bits(element.format) / 8;
-	if (!bytes) {
+	uint32_t comp_bits[4];
+	bool is_float;
+	if (!bytes || !format_components(element.format, comp_bits, &is_float)) {
 		warn_once(0x02000000 | element.format, StringUtils::format("vertex format 0x%X not implemented", element.format).c_str());
 		return false;
 	}
 
-	uint32_t offset = fetch.index * stride + fetch.offset;
+	// Measured on the console with gx2t_vertex [V]:
+	// - Components narrower than 8 bits (4_4, the 2 bit field of
+	//   10_10_10_2) are unsigned also with FORMAT_COMP signed.
+	// - 32 bit integer components are not converted: NORM and SCALED give
+	//   the raw bits as INT does (SEL_1 still follows NUM_FORMAT).
+	for (int c = 0; c < 4; c++) {
+		if (comp_bits[c] && comp_bits[c] < 8) element.format_signed[c] = false;
+	}
+	bool raw32 = !is_float && comp_bits[0] == 32 && element.num_format != NUM_INT;
+	if (raw32) element.num_format = NUM_INT;
+
+	// The element address is aligned down to the element size, at most 4
+	// bytes (an 8_8 element at offset 7 reads bytes 6 and 7, a 32 bit
+	// element at 7 bytes 4-7), and the endian swap works on aligned memory
+	// words, not inside the element (8_8 with 8IN32 at offset 2 reads bytes
+	// 1 and 0) [V gx2t_vertex]. Elements of 8 bytes and more at unaligned
+	// offsets are not measured.
+	uint32_t align = bytes >= 4 ? 4 : bytes >= 2 ? 2 : 1;
+	uint32_t offset = (fetch.index * stride + fetch.offset) & ~(align - 1);
 	if (offset + bytes > size) {
 		// Out of bounds fetches return 0 [R]
 		result[0] = result[1] = result[2] = result[3] = 0;
 		return true;
 	}
 
+	uint32_t unit = endian == 1 ? 2 : endian == 2 ? 4 : endian == 3 ? 8 : 1;
+	uint32_t address = base + offset;
+	uint32_t first = address & ~(unit - 1);
+	uint32_t length = ((address + bytes + unit - 1) & ~(unit - 1)) - first;
+	uint8_t words[32];
+	physmem->read(first, words, length);
+	swap_bytes(words, length, endian);
 	uint8_t data[16];
-	physmem->read(base + offset, data, bytes);
-	swap_bytes(data, bytes, endian);
-	return decode(element, data, result);
+	memcpy(data, words + (address - first), bytes);
+	if (!decode(element, data, result)) return false;
+	if (raw32) {
+		// Components that are not in the format keep the NORM default
+		for (int c = 0; c < 4; c++) {
+			if (!comp_bits[c]) result[c] = c == 3 ? FLOAT_ONE : 0;
+		}
+	}
+	return true;
 }
 
 bool GPUTextureUnit::read_texture(const uint32_t *regs, uint32_t index, Texture *texture) {
@@ -578,33 +621,78 @@ bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fet
 		if (filter == 0) { // point
 			int32_t x = apply_clamp((int32_t)std::floor(u), w, clamp_x);
 			int32_t y = apply_clamp((int32_t)std::floor(v), h, clamp_y);
-			read_texel(texture, x, y, slice, color);
+			// The texel bits unchanged: integer texels above 2^24 must not go
+			// through a float (GX2CopySurface of a UINT_R32_G32_B32_A32
+			// surface keeps every bit on the console [V gx2t_vertex])
+			read_texel_raw(texture, x, y, slice, raw);
 		}
 		else { // bilinear
-			// The texel coordinate goes to fixed point with 8 fractional bits,
-			// and the console behaves as if it was a little below the exact
-			// value before the truncation [V]: a 2x scaled scan buffer copy
-			// (GX2, coordinates 0.25 and 0.75 texel) matches the console in
-			// every pixel this way (gx2t_surfaces), the exact coordinates give
-			// x.5 results that the console has 0.5 lower. Steps of 1/65536
-			// absorb the float error of the interpolated coordinate.
-			float fu = std::floor((std::nearbyint((u - 0.5f) * 65536.0f) - 1.0f) / 256.0f) / 256.0f;
-			float fv = std::floor((std::nearbyint((v - 0.5f) * 65536.0f) - 1.0f) / 256.0f) / 256.0f;
+			// The texel coordinate goes to fixed point with 8 fractional bits.
+			// Coordinates of a pixel shader behave as if they were a little
+			// below the exact value before the truncation [V]: a 2x scaled scan
+			// buffer copy (GX2, coordinates 0.25 and 0.75 texel) matches the
+			// console in every pixel this way (gx2t_surfaces), the exact
+			// coordinates give x.5 results that the console has 0.5 lower.
+			// Exact coordinates computed in a vertex shader are not lowered:
+			// x.0 texel coordinates weigh both texels 128/256 (gx2t_vertex
+			// vtf bilinear_between). Whether the interpolator or the texture
+			// unit makes the difference is open (levels 4 and 5). Steps of
+			// 1/65536 absorb the float error of the coordinate.
+			float bias = fetch.pixel_shader ? 1.0f : 0.0f;
+			float fu = std::floor((std::nearbyint((u - 0.5f) * 65536.0f) - bias) / 256.0f) / 256.0f;
+			float fv = std::floor((std::nearbyint((v - 0.5f) * 65536.0f) - bias) / 256.0f) / 256.0f;
 			int32_t x0 = (int32_t)std::floor(fu), y0 = (int32_t)std::floor(fv);
 			float ax = fu - x0, ay = fv - y0;
-			float t[4][4];
-			read_texel(texture, apply_clamp(x0, w, clamp_x), apply_clamp(y0, h, clamp_y), slice, t[0]);
-			read_texel(texture, apply_clamp(x0 + 1, w, clamp_x), apply_clamp(y0, h, clamp_y), slice, t[1]);
-			read_texel(texture, apply_clamp(x0, w, clamp_x), apply_clamp(y0 + 1, h, clamp_y), slice, t[2]);
-			read_texel(texture, apply_clamp(x0 + 1, w, clamp_x), apply_clamp(y0 + 1, h, clamp_y), slice, t[3]);
-			for (int c = 0; c < 4; c++) {
-				float top = t[0][c] + (t[1][c] - t[0][c]) * ax;
-				float bottom = t[2][c] + (t[3][c] - t[2][c]) * ax;
-				color[c] = top + (bottom - top) * ay;
+			// The weighted sum is exact before it is rounded to float once.
+			// For normalized integer texels the texture unit filters the codes:
+			// a RGBA8 texel pair 17 and 33 at weight 1/2 gives 25 / 255
+			// rounded (0x3DC8C8C9); filtering the converted floats gives the
+			// next float [V gx2t_vertex vtf bilinear_between].
+			double wx = ax, wy = ay;
+			double weight[4] = {(1 - wx) * (1 - wy), wx * (1 - wy), (1 - wx) * wy, wx * wy};
+			uint32_t comp_bits[4];
+			bool comp_float = true;
+			bool codes = texture.element.num_format == NUM_NORM && !texture.element.srgb &&
+				!is_compressed(texture.element.format) &&
+				format_components(texture.element.format, comp_bits, &comp_float) && !comp_float;
+			if (codes) {
+				Texture integer = texture;
+				integer.element.num_format = NUM_INT;
+				int32_t xs[4] = {x0, x0 + 1, x0, x0 + 1}, ys[4] = {y0, y0, y0 + 1, y0 + 1};
+				uint32_t code[4][4];
+				for (int k = 0; k < 4; k++) {
+					read_texel_raw(integer, apply_clamp(xs[k], w, clamp_x), apply_clamp(ys[k], h, clamp_y), slice, code[k]);
+				}
+				for (int c = 0; c < 4; c++) {
+					uint32_t bits = comp_bits[c];
+					if (!bits) {
+						color[c] = c == 3 ? 1.0f : 0.0f;
+						continue;
+					}
+					bool sign = integer.element.format_signed[c];
+					double sum = 0;
+					for (int k = 0; k < 4; k++) {
+						sum += weight[k] * (sign ? (double)(int32_t)code[k][c] : (double)code[k][c]);
+					}
+					double scale = sign ? (double)((1ull << (bits - 1)) - 1) : (double)((1ull << bits) - 1);
+					color[c] = (float)std::max(sum / scale, -1.0);
+				}
 			}
-		}
-		for (int c = 0; c < 4; c++) {
-			raw[c] = texture.element.num_format == NUM_INT ? (uint32_t)color[c] : as_bits(color[c]);
+			else {
+				float t[4][4];
+				read_texel(texture, apply_clamp(x0, w, clamp_x), apply_clamp(y0, h, clamp_y), slice, t[0]);
+				read_texel(texture, apply_clamp(x0 + 1, w, clamp_x), apply_clamp(y0, h, clamp_y), slice, t[1]);
+				read_texel(texture, apply_clamp(x0, w, clamp_x), apply_clamp(y0 + 1, h, clamp_y), slice, t[2]);
+				read_texel(texture, apply_clamp(x0 + 1, w, clamp_x), apply_clamp(y0 + 1, h, clamp_y), slice, t[3]);
+				for (int c = 0; c < 4; c++) {
+					double sum = 0;
+					for (int k = 0; k < 4; k++) sum += weight[k] * t[k][c];
+					color[c] = (float)sum;
+				}
+			}
+			for (int c = 0; c < 4; c++) {
+				raw[c] = texture.element.num_format == NUM_INT ? (uint32_t)color[c] : as_bits(color[c]);
+			}
 		}
 	}
 

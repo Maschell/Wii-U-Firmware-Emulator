@@ -93,6 +93,7 @@ public:
 		float coord[4];
 		uint32_t coord_bits[4]; // the same, as raw bits (LD)
 		bool normalized[4]; // COORD_TYPE
+		bool pixel_shader; // fetched by a pixel shader (interpolated coordinates)
 		int32_t offset[3]; // texels
 	};
 

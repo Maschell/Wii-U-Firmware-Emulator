@@ -39,6 +39,8 @@ public:
 		GPUVector pos[4];
 		GPUVector param[32];
 		GPUVector pixel[8];
+		uint32_t depth; // PIXEL 61, x
+		bool depth_written;
 		uint32_t pos_mask;
 		uint32_t param_mask;
 		uint32_t pixel_mask;
@@ -101,6 +103,11 @@ private:
 		CF_ALU_ELSE_AFTER = 15
 	};
 
+	// TEX_INST of a texture clause (the others: GPUTextureUnit::fetch_texture)
+	enum TexInst {
+		TEX_VTX_FETCH = 0
+	};
+
 	enum Op2 {
 		OP2_ADD = 0x00,
 		OP2_MUL = 0x01,
@@ -153,10 +160,16 @@ private:
 		OP2_SETNE_INT = 0x3D,
 		OP2_SETGT_UINT = 0x3E,
 		OP2_SETGE_UINT = 0x3F,
+		OP2_KILLGT_UINT = 0x40,
+		OP2_KILLGE_UINT = 0x41,
 		OP2_PRED_SETE_INT = 0x42,
 		OP2_PRED_SETGT_INT = 0x43,
 		OP2_PRED_SETGE_INT = 0x44,
 		OP2_PRED_SETNE_INT = 0x45,
+		OP2_KILLE_INT = 0x46,
+		OP2_KILLGT_INT = 0x47,
+		OP2_KILLGE_INT = 0x48,
+		OP2_KILLNE_INT = 0x49,
 		OP2_DOT4 = 0x50,
 		OP2_DOT4_IEEE = 0x51,
 		OP2_CUBE = 0x52,
@@ -230,6 +243,17 @@ private:
 
 	typedef Stack<AluInst, 5> AluGroup;
 
+	// One level of LOOP_START* / LOOP_END
+	struct Loop {
+		uint32_t start; // first instruction of the body
+		size_t stack; // depth of the branch stack at the loop start
+		uint32_t count; // iterations left (loop constant), not used by DX10 loops
+		bool dx10;
+		bool set_index; // LOOP_START: aL = init, aL += increment per iteration
+		int32_t increment;
+		int32_t saved_index;
+	};
+
 	struct State {
 		const Context *context;
 		Type type;
@@ -241,6 +265,7 @@ private:
 		bool predicate;
 		Stack<bool, 32> stack;
 		Stack<uint32_t, 32> calls;
+		Stack<Loop, 8> loops;
 		int32_t ar[4]; // address register
 		int32_t loop_index;
 		GPUVector pv;
@@ -253,6 +278,7 @@ private:
 	void exec_alu_clause(State &state, uint32_t addr, uint32_t count, uint32_t word0, uint32_t word1);
 	void exec_alu_group(State &state, AluGroup &group, const uint32_t *literals, const uint32_t *kcache);
 	void exec_vtx_clause(State &state, uint32_t addr, uint32_t count);
+	void exec_vtx_fetch(State &state, uint32_t word0, uint32_t word1, uint32_t word2);
 	void exec_tex_clause(State &state, uint32_t addr, uint32_t count);
 	void exec_export(State &state, uint32_t word0, uint32_t word1);
 

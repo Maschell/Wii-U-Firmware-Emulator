@@ -202,8 +202,15 @@ bool GPURenderer::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex
 	for (uint32_t i = 0; i < std::max<uint32_t>(num_gprs, 1); i++) {
 		gprs[i] = GPUVector{{0, 0, 0, 0}};
 	}
-	// [V] vertex id in R0.x, instance id in R0.w (R6xx fetch shader convention)
+	// [V] vertex id in R0.x, instance id in R0.w (R6xx fetch shader convention).
+	// R0.y and R0.z hold the instance id divided by VGT_INSTANCE_STEP_RATE_0
+	// and _1: GX2 fetch shaders read per instance attributes with a divisor
+	// other than 1 through them (fetch shader dumps and values of the
+	// gx2t_vertex inst_div2/3 cases on the console) [V]
 	gprs[0].v[0] = index + regs[VGT_INDX_OFFSET / 4];
+	uint32_t rate0 = regs[VGT_INSTANCE_STEP_RATE_0 / 4], rate1 = regs[VGT_INSTANCE_STEP_RATE_1 / 4];
+	gprs[0].v[1] = rate0 ? instance / rate0 : 0;
+	gprs[0].v[2] = rate1 ? instance / rate1 : 0;
 	gprs[0].v[3] = instance;
 
 	GPUShader::Exports exports;
@@ -211,6 +218,7 @@ bool GPURenderer::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex
 	exports.param_mask = 0;
 	exports.pixel_mask = 0;
 	exports.killed = false;
+	exports.depth_written = false;
 	shader.run(context, GPUShader::TYPE_VERTEX, vs_program, gprs.data(), &exports);
 
 	if (!(exports.pos_mask & 1)) {
@@ -792,6 +800,9 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 		// The interpolated value is rounded down to 12 fractional bits [V
 		// console, gx2t_raster: matches tri_list, clip_z_off, indexed_u16; in
 		// tri_strip 30 of 702 pixels are one step off]
+		// TODO: the console computes the barycentrics in float (gx2t_shader
+		// inter_*: up to 2^19 ULP off with this rounding, about 2^11
+		// without it, but level 2 needs it); find the hardware arithmetic
 		const double *b = (cntl >> 12) & 1 ? weight_linear : weight;
 		for (int c = 0; c < 4; c++) {
 			double value = 0;
@@ -818,6 +829,7 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 	exports.param_mask = 0;
 	exports.pixel_mask = 0;
 	exports.killed = false;
+	exports.depth_written = false;
 	shader.run(context, GPUShader::TYPE_PIXEL, ps_program, worker.gprs.data(), &exports);
 	if (exports.killed) return;
 
@@ -825,6 +837,8 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 		if (!compare(state.alpha_func, as_float(exports.pixel[0].v[3]), state.alpha_ref)) return;
 	}
 
+	// gl_FragDepth replaces the rasterized z before the depth test
+	if (state.depth.shader_z && exports.depth_written) z = as_float(exports.depth);
 	if (!depth_test(x, y, z, front)) return;
 
 	for (int i = 0; i < 8; i++) {
