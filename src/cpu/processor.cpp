@@ -76,7 +76,7 @@ void Processor::threadFunc(Processor *cpu) {
 
 void Processor::mainLoop() {
 	while (!paused && enabled) {
-		step();
+		stepBlock();
 	}
 }
 

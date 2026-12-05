@@ -64,6 +64,12 @@ public:
 		}
 	}
 
+	// Host address of RAM (not MMIO): the PPC JIT compares the
+	// instructions in place
+	char *hostPointer(uint32_t addr) {
+		return mem + addr;
+	}
+	
 	void read(uint32_t addr, void *buffer, size_t size);
 	void write(uint32_t addr, const void *buffer, size_t size);
 

@@ -9,7 +9,7 @@
 #include "cpu/ppc/ppccodegenerator.h"
 #include "cpu/ppc/ppcmmu.h"
 #include "cpu/processor.h"
-#include "cpu/jit.h"
+#include "cpu/ppc/ppcjit.h"
 
 #include "hardware/pi.h"
 #include "logger.h"
@@ -98,7 +98,9 @@ public:
 	void invalidateCode(uint32_t addr);
 	void invalidateTranslations();
 	
+	// Executes one instruction (debugger) or a block of instructions
 	JIT_ABI void step();
+	JIT_ABI void stepBlock();
 	void reset();
 	
 	PPCCore core;
@@ -107,7 +109,13 @@ public:
 	PPCSystemControl *control;
 	PPCSnoop *snoop;
 	
-	JIT<PPCCodeGenerator, uint32_t> jit;
+	PPCJIT jit;
+	
+	// State of the translated code that is running (PPCCodeGenerator)
+	uint32_t jitPageBase;
+	uint32_t jitBudget;
+	char *jitHostPage;
+	bool jitCodeChanged;
 	
 	#if STATS
 	uint64_t instrsExecuted;
@@ -118,7 +126,9 @@ public:
 	#endif
 
 private:
-	void updateTimer();
+	uint32_t execute(uint32_t limit);
+	void updateTimer(uint32_t instrs);
+	bool hasDebugPoints();
 	void checkDebugPoints();
 	void checkInterrupts();
 	void applySnoop();

@@ -9,6 +9,12 @@ enum Register {
 	RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI
 };
 
+// Condition codes of jcc and cmovcc
+enum Condition {
+	COND_O, COND_NO, COND_B, COND_AE, COND_E, COND_NE, COND_BE, COND_A,
+	COND_S, COND_NS, COND_P, COND_NP, COND_L, COND_GE, COND_LE, COND_G
+};
+
 
 class X86CodeGenerator {
 public:
@@ -129,6 +135,7 @@ public:
 	void compareImm32(Register reg, uint32_t value); // 5 or 6 bytes
 	
 	void testReg32(Register a, Register b); // 2 bytes
+	void testReg8(Register a, Register b); // 2 bytes, AL to BL
 	
 	void bitTestMem32(Register base, uint32_t offset, uint8_t bit); // 8+ bytes
 	void bitTestReg32(Register reg, uint8_t bit); // 4 bytes
@@ -136,7 +143,31 @@ public:
 	void bitTestSetMem32(Register base, uint32_t offset, uint8_t bit); // 8+ bytes
 	void bitTestResetMem32(Register base, uint32_t offset, uint8_t bit); // 8+ bytes
 	void bitTestResetReg32(Register reg, uint8_t bit); // 4 bytes
-	
+
+	void cmpRegReg32(Register reg, Register other); // 2 bytes
+	void cmpRegMem32(Register reg, Register base, uint32_t offset); // 6+ bytes
+	void cmpMemImm32(Register base, uint32_t offset, uint32_t value); // 10+ bytes
+	void cmpMemReg32(Register base, uint32_t offset, Register reg); // 6+ bytes
+	void subMemImm8(Register base, uint32_t offset, uint8_t value); // 7+ bytes
+	void subRegMem32(Register reg, Register base, uint32_t offset); // 6+ bytes
+	void andRegMem32(Register reg, Register base, uint32_t offset); // 6+ bytes
+	void orRegMem32(Register reg, Register base, uint32_t offset); // 6+ bytes
+	void xorRegMem32(Register reg, Register base, uint32_t offset); // 6+ bytes
+	void imulRegMem32(Register reg, Register base, uint32_t offset); // 7+ bytes
+	void imulRegImm32(Register reg, Register source, uint32_t value); // 6 bytes
+	void movsx8(Register dest, Register source); // 3 bytes, source AL to BL
+	void movsx16(Register dest, Register source); // 3 bytes
+	void cmov(Condition cond, Register dest, Register source); // 3 bytes
+	void storeMemImm8(Register base, uint32_t offset, uint8_t value); // 7+ bytes
+	void leaRip64(Register reg); // 7 bytes, displacement filled in by patchRel32
+	void jumpReg64(Register reg); // 2 bytes
+
+	// Jumps with a 32 bit displacement that is filled in later by
+	// patchRel32. They return the position of the displacement.
+	size_t jumpRel32(); // 5 bytes
+	size_t jumpIfRel32(Condition cond); // 6 bytes
+	void patchRel32(size_t pos, size_t target);
+
 private:
 	void reserve(size_t size);
 	

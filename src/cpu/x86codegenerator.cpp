@@ -473,6 +473,11 @@ void X86CodeGenerator::testReg32(Register a, Register b) {
 	u8(0xC0 | (b << 3) | a);
 }
 
+void X86CodeGenerator::testReg8(Register a, Register b) {
+	u8(0x84);
+	u8(0xC0 | (b << 3) | a);
+}
+
 void X86CodeGenerator::bitTestReg32(Register reg, uint8_t bit) {
 	u8(0x0F);
 	u8(0xBA);
@@ -506,4 +511,118 @@ void X86CodeGenerator::bitTestResetReg32(Register reg, uint8_t bit) {
 	u8(0xBA);
 	u8(0xF0 | reg);
 	u8(bit);
+}
+
+void X86CodeGenerator::cmpRegReg32(Register reg, Register other) {
+	u8(0x39);
+	u8(0xC0 | (other << 3) | reg);
+}
+
+void X86CodeGenerator::cmpRegMem32(Register reg, Register base, uint32_t offset) {
+	u8(0x3B);
+	displace(reg << 3, base, offset);
+}
+
+void X86CodeGenerator::cmpMemImm32(Register base, uint32_t offset, uint32_t value) {
+	u8(0x81);
+	displace(0x38, base, offset);
+	u32(value);
+}
+
+void X86CodeGenerator::cmpMemReg32(Register base, uint32_t offset, Register reg) {
+	u8(0x39);
+	displace(reg << 3, base, offset);
+}
+
+void X86CodeGenerator::subMemImm8(Register base, uint32_t offset, uint8_t value) {
+	u8(0x83);
+	displace(0x28, base, offset);
+	u8(value);
+}
+
+void X86CodeGenerator::subRegMem32(Register reg, Register base, uint32_t offset) {
+	u8(0x2B);
+	displace(reg << 3, base, offset);
+}
+
+void X86CodeGenerator::andRegMem32(Register reg, Register base, uint32_t offset) {
+	u8(0x23);
+	displace(reg << 3, base, offset);
+}
+
+void X86CodeGenerator::orRegMem32(Register reg, Register base, uint32_t offset) {
+	u8(0x0B);
+	displace(reg << 3, base, offset);
+}
+
+void X86CodeGenerator::xorRegMem32(Register reg, Register base, uint32_t offset) {
+	u8(0x33);
+	displace(reg << 3, base, offset);
+}
+
+void X86CodeGenerator::imulRegMem32(Register reg, Register base, uint32_t offset) {
+	u8(0x0F);
+	u8(0xAF);
+	displace(reg << 3, base, offset);
+}
+
+void X86CodeGenerator::imulRegImm32(Register reg, Register source, uint32_t value) {
+	u8(0x69);
+	u8(0xC0 | (reg << 3) | source);
+	u32(value);
+}
+
+void X86CodeGenerator::movsx8(Register dest, Register source) {
+	u8(0x0F);
+	u8(0xBE);
+	u8(0xC0 | (dest << 3) | source);
+}
+
+void X86CodeGenerator::movsx16(Register dest, Register source) {
+	u8(0x0F);
+	u8(0xBF);
+	u8(0xC0 | (dest << 3) | source);
+}
+
+void X86CodeGenerator::cmov(Condition cond, Register dest, Register source) {
+	u8(0x0F);
+	u8(0x40 + cond);
+	u8(0xC0 | (dest << 3) | source);
+}
+
+void X86CodeGenerator::storeMemImm8(Register base, uint32_t offset, uint8_t value) {
+	u8(0xC6);
+	displace(0, base, offset);
+	u8(value);
+}
+
+void X86CodeGenerator::leaRip64(Register reg) {
+	rex();
+	u8(0x8D);
+	u8(0x05 | (reg << 3));
+	u32(0);
+}
+
+void X86CodeGenerator::jumpReg64(Register reg) {
+	u8(0xFF);
+	u8(0xE0 | reg);
+}
+
+size_t X86CodeGenerator::jumpRel32() {
+	u8(0xE9);
+	size_t pos = offset;
+	u32(0);
+	return pos;
+}
+
+size_t X86CodeGenerator::jumpIfRel32(Condition cond) {
+	u8(0x0F);
+	u8(0x80 + cond);
+	size_t pos = offset;
+	u32(0);
+	return pos;
+}
+
+void X86CodeGenerator::patchRel32(size_t pos, size_t target) {
+	*(uint32_t *)(buffer + pos) = (uint32_t)(target - (pos + 4));
 }

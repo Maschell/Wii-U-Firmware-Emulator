@@ -4,6 +4,7 @@
 #include "cpu/x86codegenerator.h"
 
 #include "common/exceptions.h"
+#include "common/endian.h"
 
 #include "common/platform.h"
 
@@ -15,6 +16,11 @@
 
 #define REG(i) (offsetof(PPCProcessor, core.regs) + (i) * 4)
 #define SPR(r) (offsetof(PPCProcessor, core.sprs[PPCCore::r]))
+
+#define PAGEBASE offsetof(PPCProcessor, jitPageBase)
+#define BUDGET offsetof(PPCProcessor, jitBudget)
+#define HOSTPAGE offsetof(PPCProcessor, jitHostPage)
+#define CODECHANGED offsetof(PPCProcessor, jitCodeChanged)
 
 
 
@@ -54,8 +60,12 @@ JIT_ABI void updateMetrics(PPCProcessor *cpu, PPCInstruction instr) {
 }
 #endif
 
+// The memory helpers get the page offset of the next instruction: the pc is
+// only stored when the code leaves the page, but a DSI needs it.
 template <class T>
-static JIT_ABI bool loadMemory(PPCProcessor *cpu, uint32_t addr, uint32_t *ptr) {
+static JIT_ABI bool loadMemory(PPCProcessor *cpu, uint32_t addr, uint32_t *ptr, uint32_t next) {
+	cpu->core.pc = cpu->jitPageBase + next;
+	
 	T value;
 	if (!cpu->read<T>(addr, &value)) {
 		return false;
@@ -65,39 +75,135 @@ static JIT_ABI bool loadMemory(PPCProcessor *cpu, uint32_t addr, uint32_t *ptr) 
 }
 
 template <class T>
-static JIT_ABI bool storeMemory(PPCProcessor *cpu, uint32_t addr, uint32_t value) {
+static JIT_ABI bool storeMemory(PPCProcessor *cpu, uint32_t addr, uint32_t value, uint32_t next) {
+	cpu->core.pc = cpu->jitPageBase + next;
 	return cpu->write<T>(addr, value);
 }
 
-JIT_ABI bool storeLong(PPCProcessor *cpu, uint32_t addr, uint64_t value) {
-	return cpu->write<uint64_t>(addr, value);
-}
 
-
-PPCCodeGenerator::PPCCodeGenerator() : generator(0x8000) {
-	generator.seek(0x400 * 5);
+PPCCodeGenerator::PPCCodeGenerator() : generator(0x20000) {
 	index = 0;
+	codeSize = 0;
+	isolatedInstr = false;
 }
 
 char *PPCCodeGenerator::get() {
-	generator.seek(0);
-	for (int i = 0; i < index; i++) {
-		generator.jumpRel(offsets[i]);
-	}
 	return generator.get();
 }
 
 size_t PPCCodeGenerator::size() {
-	return generator.size();
+	return codeSize;
 }
 
-void PPCCodeGenerator::generate(uint32_t value) {
-	PPCInstruction instr;
-	instr.value = value;
+void PPCCodeGenerator::generatePage(const uint32_t *words) {
+	// Pass 1: which instructions run on their own (generateIsolated)
+	for (int i = 0; i < 0x400; i++) {
+		PPCInstruction instr;
+		instr.value = words[i];
+		
+		index = i;
+		isolatedInstr = false;
+		generator.seek(0);
+		generateInstr(instr);
+		isolated[i] = isolatedInstr;
+	}
+	fixups.clear();
 	
-	offsets[index] = generator.tell() - (index + 1) * 5;
-	generateInstr(instr);
-	index++;
+	// Pass 2: the code. The entry table (a 5 byte jump per instruction)
+	// comes first.
+	generator.seek(0x400 * 5);
+	for (int i = 0; i < 0x400; i++) {
+		PPCInstruction instr;
+		instr.value = words[i];
+		index = i;
+		
+		labels[i] = generator.tell();
+		if (isolated[i]) {
+			// Reached from the previous instruction or a branch in the page:
+			// the code leaves the page before it.
+			generator.movImm32(RAX, i * 4);
+			jumpTo(TO_EXIT, 0);
+		}
+		entries[i] = generator.tell();
+		
+		// checkCode: before an instruction runs, compare it with the word
+		// it was translated from and translate its page again if the word
+		// changed. The instruction cache is not snooped,
+		// so code written as data without icbi runs once the old
+		// lines are gone. Aroma patches kernel code that way (KernelCopyData
+		// with the MMU off).
+		uint32_t swapped = words[i];
+		Endian::swap(&swapped);
+		generator.cmpMemImm32(RSI, i * 4, swapped);
+		jumpIf(COND_NE, TO_MISMATCH_STUB, i);
+		
+		generateInstr(instr);
+	}
+	
+	// Stubs that leave the page: EAX = page offset of the pc
+	for (int i = 0; i < 0x400; i++) {
+		nextStubs[i] = generator.tell();
+		generator.movImm32(RAX, i * 4 + 4);
+		jumpTo(TO_EXIT, 0);
+		
+		mismatchStubs[i] = generator.tell();
+		generator.movImm32(RAX, i * 4);
+		jumpTo(TO_MISMATCH, 0);
+	}
+	
+	// An instruction raised an exception (the pc is already set) or changed
+	// the pc
+	exceptionExit = generator.tell();
+	generator.subMemImm8(RDI, BUDGET, 1);
+	generator.ret();
+	
+	exitCommon = generator.tell();
+	generator.addRegMem32(RAX, RDI, PAGEBASE);
+	generator.storeMem32(RDI, PC, RAX);
+	generator.ret();
+	
+	// The instruction differs from the word it was translated from: the
+	// processor translates the page again and continues there
+	mismatchCommon = generator.tell();
+	generator.addRegMem32(RAX, RDI, PAGEBASE);
+	generator.storeMem32(RDI, PC, RAX);
+	generator.storeMemImm8(RDI, CODECHANGED, 1);
+	generator.ret();
+	
+	codeSize = generator.tell();
+	
+	for (const Fixup &fixup : fixups) {
+		size_t target = 0;
+		if (fixup.kind == TO_LABEL) target = labels[fixup.index];
+		else if (fixup.kind == TO_NEXT_STUB) target = nextStubs[fixup.index];
+		else if (fixup.kind == TO_MISMATCH_STUB) target = mismatchStubs[fixup.index];
+		else if (fixup.kind == TO_EXCEPTION) target = exceptionExit;
+		else if (fixup.kind == TO_EXIT) target = exitCommon;
+		else if (fixup.kind == TO_MISMATCH) target = mismatchCommon;
+		generator.patchRel32(fixup.pos, target);
+	}
+	
+	generator.seek(0);
+	for (int i = 0; i < 0x400; i++) {
+		size_t pos = generator.jumpRel32();
+		generator.patchRel32(pos, entries[i]);
+	}
+}
+
+void PPCCodeGenerator::jumpTo(FixupKind kind, int index) {
+	Fixup fixup = {generator.jumpRel32(), kind, index};
+	fixups.push_back(fixup);
+}
+
+void PPCCodeGenerator::jumpIf(Condition cond, FixupKind kind, int index) {
+	Fixup fixup = {generator.jumpIfRel32(cond), kind, index};
+	fixups.push_back(fixup);
+}
+
+// EAX = virtual address of the next instruction
+void PPCCodeGenerator::loadNextPC(Register reg) {
+	generator.loadMem32(reg, RDI, PAGEBASE);
+	generator.addRegImm32(reg, index * 4 + 4);
 }
 
 void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
@@ -123,7 +229,7 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 		else if (type == 560) generateUnimplemented(instr);
 		else if (type == 592) generateUnimplemented(instr);
 		else if (type == 624) generateUnimplemented(instr);
-		else if (type == 1014) generator.ret(); // dcbz_l
+		else if (type == 1014) endInstr(); // dcbz_l
 		else if (((instr.value >> 1) & 0x3F) == 6) generateUnimplemented(instr); // psq_lx
 		else if (((instr.value >> 1) & 0x3F) == 7) generateUnimplemented(instr); // psq_stx
 		else if (((instr.value >> 1) & 0x3F) == 38) generateUnimplemented(instr); // psq_lux
@@ -149,32 +255,32 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 			}
 		}
 	}
-	else if (type == 7) generateUnimplemented(instr);
-	else if (type == 8) generateUnimplemented(instr);
-	else if (type == 10) generateUnimplemented(instr);
-	else if (type == 11) generateUnimplemented(instr);
-	else if (type == 12) generateUnimplemented(instr);
-	else if (type == 13) generateUnimplemented(instr);
+	else if (type == 7) generateMulli(instr);
+	else if (type == 8) generateSubfic(instr);
+	else if (type == 10) generateCompare(instr, false, true);
+	else if (type == 11) generateCompare(instr, true, true);
+	else if (type == 12) generateAddic(instr, false);
+	else if (type == 13) generateAddic(instr, true);
 	else if (type == 14) generateAddi(instr);
 	else if (type == 15) generateAddis(instr);
 	else if (type == 16) generateBc(instr);
-	else if (type == 17) generateUnimplemented(instr);
+	else if (type == 17) generateIsolated(instr); // sc
 	else if (type == 18) generateB(instr);
 	else if (type == 19) {
 		int type = instr.opcode2();
 		if (type == 0) generateUnimplemented(instr); // mcrf
-		else if (type == 16) generateUnimplemented(instr);
-		else if (type == 33) generateUnimplemented(instr);
-		else if (type == 50) generateUnimplemented(instr);
-		else if (type == 129) generateUnimplemented(instr);
-		else if (type == 150) generator.ret(); // isync
-		else if (type == 193) generateUnimplemented(instr);
-		else if (type == 225) generateUnimplemented(instr);
-		else if (type == 257) generateUnimplemented(instr);
-		else if (type == 289) generateUnimplemented(instr);
-		else if (type == 417) generateUnimplemented(instr);
-		else if (type == 449) generateUnimplemented(instr);
-		else if (type == 528) generateUnimplemented(instr);
+		else if (type == 16) generateBclr(instr);
+		else if (type == 33) generateCrLogical(instr, CR_NOR);
+		else if (type == 50) generateIsolated(instr); // rfi
+		else if (type == 129) generateCrLogical(instr, CR_ANDC);
+		else if (type == 150) endInstr(); // isync
+		else if (type == 193) generateCrLogical(instr, CR_XOR);
+		else if (type == 225) generateCrLogical(instr, CR_NAND);
+		else if (type == 257) generateCrLogical(instr, CR_AND);
+		else if (type == 289) generateCrLogical(instr, CR_EQV);
+		else if (type == 417) generateCrLogical(instr, CR_ORC);
+		else if (type == 449) generateCrLogical(instr, CR_OR);
+		else if (type == 528) generateBcctr(instr);
 		else {
 			generateError(instr);
 		}
@@ -190,65 +296,65 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 	else if (type == 29) generateAndis(instr);
 	else if (type == 31) {
 		int type = instr.opcode2();
-		if (type == 0) generateUnimplemented(instr);
+		if (type == 0) generateCompare(instr, true, false);
 		else if (type == 8) generateUnimplemented(instr);
 		else if (type == 10) generateUnimplemented(instr);
 		else if (type == 11) generateUnimplemented(instr);
-		else if (type == 19) generateUnimplemented(instr);
+		else if (type == 19) generateMfcr(instr);
 		else if (type == 20) generateUnimplemented(instr);
-		else if (type == 23) generateUnimplemented(instr);
+		else if (type == 23) generateLoadx<uint32_t>(instr);
 		else if (type == 24) generateUnimplemented(instr);
 		else if (type == 26) generateUnimplemented(instr);
-		else if (type == 28) generateUnimplemented(instr);
-		else if (type == 32) generateUnimplemented(instr);
-		else if (type == 40) generateUnimplemented(instr);
-		else if (type == 54) generator.ret(); // dcbst
+		else if (type == 28) generateLogical(instr, LOGIC_AND);
+		else if (type == 32) generateCompare(instr, false, false);
+		else if (type == 40) generateSubf(instr);
+		else if (type == 54) endInstr(); // dcbst
 		else if (type == 55) generateUnimplemented(instr);
-		else if (type == 60) generateUnimplemented(instr);
+		else if (type == 60) generateLogical(instr, LOGIC_ANDC);
 		else if (type == 75) generateUnimplemented(instr);
 		else if (type == 83) generateUnimplemented(instr);
-		else if (type == 86) generator.ret(); // dcbf
-		else if (type == 87) generateUnimplemented(instr);
-		else if (type == 104) generateUnimplemented(instr);
+		else if (type == 86) endInstr(); // dcbf
+		else if (type == 87) generateLoadx<uint8_t>(instr);
+		else if (type == 104) generateNeg(instr);
 		else if (type == 119) generateUnimplemented(instr);
-		else if (type == 124) generateUnimplemented(instr);
+		else if (type == 124) generateLogical(instr, LOGIC_NOR);
 		else if (type == 136) generateUnimplemented(instr);
 		else if (type == 138) generateUnimplemented(instr);
-		else if (type == 144) generateUnimplemented(instr);
-		else if (type == 146) generateUnimplemented(instr);
+		else if (type == 144) generateMtcrf(instr);
+		else if (type == 146) generateIsolated(instr); // mtmsr
 		else if (type == 150) generateUnimplemented(instr);
-		else if (type == 151) generateUnimplemented(instr);
+		else if (type == 151) generateStorex<uint32_t>(instr);
 		else if (type == 183) generateUnimplemented(instr);
 		else if (type == 200) generateUnimplemented(instr);
 		else if (type == 202) generateUnimplemented(instr);
 		else if (type == 232) generateUnimplemented(instr); // subfme
-		else if (type == 246) generator.ret(); // dcbtst
-		else if (type == 278) generator.ret(); // dcbt
-		else if (type == 284) generateUnimplemented(instr); // eqv
-		else if (type == 476) generateUnimplemented(instr); // nand
+		else if (type == 246) endInstr(); // dcbtst
+		else if (type == 278) endInstr(); // dcbt
+		else if (type == 284) generateLogical(instr, LOGIC_EQV);
+		else if (type == 476) generateLogical(instr, LOGIC_NAND);
 		else if (type == 790) generateUnimplemented(instr); // lhbrx
 		else if (type == 918) generateUnimplemented(instr); // sthbrx
-		else if (type == 210) generateUnimplemented(instr);
-		else if (type == 215) generateUnimplemented(instr);
+		else if (type == 210) generateIsolated(instr); // mtsr
+		else if (type == 215) generateStorex<uint8_t>(instr);
 		else if (type == 234) generateUnimplemented(instr);
-		else if (type == 235) generateUnimplemented(instr);
+		else if (type == 235) generateMullw(instr);
 		else if (type == 247) generateUnimplemented(instr);
 		else if (type == 266) generateAdd(instr);
-		else if (type == 279) generateUnimplemented(instr);
-		else if (type == 306) generateUnimplemented(instr);
+		else if (type == 279) generateLoadx<uint16_t>(instr);
+		else if (type == 306) generateIsolated(instr); // tlbie
 		else if (type == 311) generateUnimplemented(instr);
-		else if (type == 316) generateUnimplemented(instr);
-		else if (type == 339) generateUnimplemented(instr);
-		else if (type == 343) generateUnimplemented(instr);
-		else if (type == 371) generateUnimplemented(instr);
+		else if (type == 316) generateLogical(instr, LOGIC_XOR);
+		else if (type == 339) generateMfspr(instr);
+		else if (type == 343) generateLoadx<int16_t>(instr);
+		else if (type == 371) generateIsolated(instr); // mftb
 		else if (type == 375) generateUnimplemented(instr);
-		else if (type == 407) generateUnimplemented(instr);
-		else if (type == 412) generateUnimplemented(instr);
+		else if (type == 407) generateStorex<uint16_t>(instr);
+		else if (type == 412) generateLogical(instr, LOGIC_ORC);
 		else if (type == 439) generateUnimplemented(instr);
-		else if (type == 444) generateUnimplemented(instr);
+		else if (type == 444) generateLogical(instr, LOGIC_OR);
 		else if (type == 459) generateUnimplemented(instr);
-		else if (type == 467) generateUnimplemented(instr);
-		else if (type == 470) generator.ret(); // dcbi
+		else if (type == 467) generateMtspr(instr);
+		else if (type == 470) endInstr(); // dcbi
 		else if (type == 491) generateUnimplemented(instr);
 		else if (type == 534) generateLwbrx(instr);
 		else if (type == 535) generateUnimplemented(instr);
@@ -256,7 +362,7 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 		else if (type == 567) generateUnimplemented(instr);
 		else if (type == 595) generateUnimplemented(instr);
 		else if (type == 597) generateUnimplemented(instr);
-		else if (type == 598) generator.ret(); // sync
+		else if (type == 598) endInstr(); // sync
 		else if (type == 599) generateUnimplemented(instr);
 		else if (type == 631) generateUnimplemented(instr);
 		else if (type == 662) generateStwbrx(instr);
@@ -266,11 +372,11 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 		else if (type == 727) generateUnimplemented(instr);
 		else if (type == 759) generateUnimplemented(instr);
 		else if (type == 792) generateUnimplemented(instr);
-		else if (type == 824) generateUnimplemented(instr);
-		else if (type == 854) generator.ret(); // eieio
-		else if (type == 922) generateUnimplemented(instr);
-		else if (type == 954) generateUnimplemented(instr);
-		else if (type == 982) generateUnimplemented(instr);
+		else if (type == 824) generateSrawi(instr);
+		else if (type == 854) endInstr(); // eieio
+		else if (type == 922) generateExts(instr, false);
+		else if (type == 954) generateExts(instr, true);
+		else if (type == 982) generateIsolated(instr); // icbi
 		else if (type == 983) generateUnimplemented(instr);
 		else if (type == 1014) generateUnimplemented(instr);
 		else {
@@ -281,16 +387,16 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 	else if (type == 33) generateLoadu<uint32_t>(instr);
 	else if (type == 34) generateLoad<uint8_t>(instr);
 	else if (type == 35) generateLoadu<uint8_t>(instr);
-	else if (type == 36) generateUnimplemented(instr);
-	else if (type == 37) generateUnimplemented(instr);
-	else if (type == 38) generateUnimplemented(instr);
-	else if (type == 39) generateUnimplemented(instr);
+	else if (type == 36) generateStore<uint32_t>(instr);
+	else if (type == 37) generateStoreu<uint32_t>(instr);
+	else if (type == 38) generateStore<uint8_t>(instr);
+	else if (type == 39) generateStoreu<uint8_t>(instr);
 	else if (type == 40) generateLoad<uint16_t>(instr);
 	else if (type == 41) generateLoadu<uint16_t>(instr);
 	else if (type == 42) generateLoad<int16_t>(instr);
 	else if (type == 43) generateLoadu<int16_t>(instr);
-	else if (type == 44) generateUnimplemented(instr);
-	else if (type == 45) generateUnimplemented(instr);
+	else if (type == 44) generateStore<uint16_t>(instr);
+	else if (type == 45) generateStoreu<uint16_t>(instr);
 	else if (type == 46) generateUnimplemented(instr);
 	else if (type == 47) generateUnimplemented(instr);
 	else if (type == 48) generateUnimplemented(instr);
@@ -361,34 +467,101 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 
 #if METRICS
 void PPCCodeGenerator::generateMetricsUpdate(PPCInstruction instr) {
-	generator.pushReg64(RDI);
 	generator.movImm32(RSI, instr.value);
-	generator.callAbs(RAX, (uint64_t)updateMetrics);
-	generator.popReg64(RDI);
+	callHelper((uint64_t)updateMetrics);
 }
 #endif
 
 void PPCCodeGenerator::generateError(PPCInstruction instr) {
+	isolatedInstr = true;
+	loadNextPC(RAX);
+	generator.storeMem32(RDI, PC, RAX);
+	generator.subMemImm8(RDI, BUDGET, 1);
 	generator.movImm32(RSI, instr.value);
 	generator.jumpAbs(RAX, (uint64_t)throwInstr);
 }
 
-void PPCCodeGenerator::generateUnimplemented(PPCInstruction instr) {
-	PPCInstrFunc func = instr.decode();
-	generator.movImm32(RSI, instr.value);
-	if (func && !instr.isFloatingPoint()) {
+// Puts the interpreter function of the instruction in EDX (null: the
+// instruction goes through PPCInstruction::execute)
+static uint64_t interpreterCall(PPCInstruction instr, uint64_t *func) {
+	PPCInstrFunc decoded = instr.decode();
+	if (decoded && !instr.isFloatingPoint()) {
 		// Same as PPCInstruction::execute: only floating point
 		// instructions depend on MSR[FP]
-		generator.movImm64(RDX, (uint64_t)func);
-		generator.jumpAbs(RAX, (uint64_t)executeFunc);
+		*func = (uint64_t)decoded;
+		return (uint64_t)executeFunc;
 	}
-	else {
-		generator.jumpAbs(RAX, (uint64_t)executeInstr);
+	*func = 0;
+	return (uint64_t)executeInstr;
+}
+
+// An instruction without fast path that may run in the middle of a block:
+// it only changes registers and memory. If it raised an exception or
+// branched, the code leaves the page.
+void PPCCodeGenerator::generateUnimplemented(PPCInstruction instr) {
+	uint64_t func;
+	uint64_t helper = interpreterCall(instr, &func);
+	
+	loadNextPC(RAX);
+	generator.storeMem32(RDI, PC, RAX);
+	generator.movImm32(RSI, instr.value);
+	if (func) generator.movImm64(RDX, func);
+	callHelper(helper);
+	
+	loadNextPC(RAX);
+	generator.cmpMemReg32(RDI, PC, RAX);
+	jumpIf(COND_NE, TO_EXCEPTION, 0);
+	endInstr();
+}
+
+// An instruction that changes the state the translated code depends on (MSR,
+// translation, code) or reads or writes the timebase or the decrementer,
+// which only advance at the end of a block (PPCProcessor::updateTimer). It
+// always starts a block of its own: the code of the previous instruction
+// leaves the page before it.
+void PPCCodeGenerator::generateIsolated(PPCInstruction instr) {
+	isolatedInstr = true;
+	
+	uint64_t func;
+	uint64_t helper = interpreterCall(instr, &func);
+	
+	loadNextPC(RAX);
+	generator.storeMem32(RDI, PC, RAX);
+	generator.subMemImm8(RDI, BUDGET, 1);
+	generator.movImm32(RSI, instr.value);
+	if (func) generator.movImm64(RDX, func);
+	generator.jumpAbs(RAX, helper);
+}
+
+// The instruction is done: continue with the next one unless the budget is
+// used up or the page ends
+void PPCCodeGenerator::endInstr() {
+	generator.subMemImm8(RDI, BUDGET, 1);
+	jumpIf(COND_E, TO_NEXT_STUB, index);
+	if (index == 0x3FF) {
+		jumpTo(TO_NEXT_STUB, index);
 	}
 }
 
-template <class T>
-void PPCCodeGenerator::generateLoad(PPCInstruction instr) {
+// Calls a helper (System V ABI). RSI holds the host address of the page
+// for checkCode, the helper may change it.
+void PPCCodeGenerator::callHelper(uint64_t func) {
+	generator.pushReg64(RDI);
+	generator.callAbs(RAX, func);
+	generator.popReg64(RDI);
+	generator.loadMem64(RSI, RDI, HOSTPAGE);
+}
+
+// Calls a memory helper and leaves the page if it raised an exception
+void PPCCodeGenerator::callMemoryHelper(uint64_t func) {
+	generator.movImm32(RCX, index * 4 + 4);
+	callHelper(func);
+	generator.testReg8(RAX, RAX);
+	jumpIf(COND_E, TO_EXCEPTION, 0);
+}
+
+// ESI = (rA|0) + d
+void PPCCodeGenerator::generateAddressD(PPCInstruction instr) {
 	if (instr.rA()) {
 		generator.loadMem32(RSI, RDI, REG(instr.rA()));
 		generator.addRegImm32(RSI, instr.d());
@@ -396,77 +569,176 @@ void PPCCodeGenerator::generateLoad(PPCInstruction instr) {
 	else {
 		generator.movImm32(RSI, instr.d());
 	}
+}
+
+// ESI = (rA|0) + rB
+void PPCCodeGenerator::generateAddressX(PPCInstruction instr) {
+	generator.loadMem32(RSI, RDI, REG(instr.rB()));
+	if (instr.rA()) {
+		generator.addRegMem32(RSI, RDI, REG(instr.rA()));
+	}
+}
+
+template <class T>
+void PPCCodeGenerator::generateLoad(PPCInstruction instr) {
+	generateAddressD(instr);
 	generator.lea64(RDX, RDI, REG(instr.rD()));
-	generator.jumpAbs(RAX, (uint64_t)loadMemory<T>);
+	callMemoryHelper((uint64_t)loadMemory<T>);
+	endInstr();
 }
 
 template <class T>
 void PPCCodeGenerator::generateLoadu(PPCInstruction instr) {
-	generator.pushReg64(RDI);
 	generator.loadMem32(RSI, RDI, REG(instr.rA()));
 	generator.addRegImm32(RSI, instr.d());
 	generator.lea64(RDX, RDI, REG(instr.rD()));
-	generator.callAbs(RAX, (uint64_t)loadMemory<T>);
-	generator.popReg64(RDI);
-	generator.testReg32(RAX, RAX);
-	generator.jumpIfNotZero(1);
-	generator.ret();
+	callMemoryHelper((uint64_t)loadMemory<T>);
 	generator.addMemImm32(RDI, REG(instr.rA()), instr.d());
-	generator.ret();
+	endInstr();
 }
 
-void PPCCodeGenerator::generateConditionCheck(PPCInstruction instr) {
+template <class T>
+void PPCCodeGenerator::generateLoadx(PPCInstruction instr) {
+	generateAddressX(instr);
+	generator.lea64(RDX, RDI, REG(instr.rD()));
+	callMemoryHelper((uint64_t)loadMemory<T>);
+	endInstr();
+}
+
+template <class T>
+void PPCCodeGenerator::generateStore(PPCInstruction instr) {
+	generateAddressD(instr);
+	generator.loadMem32(RDX, RDI, REG(instr.rS()));
+	callMemoryHelper((uint64_t)storeMemory<T>);
+	endInstr();
+}
+
+template <class T>
+void PPCCodeGenerator::generateStoreu(PPCInstruction instr) {
+	generator.loadMem32(RSI, RDI, REG(instr.rA()));
+	generator.addRegImm32(RSI, instr.d());
+	generator.loadMem32(RDX, RDI, REG(instr.rS()));
+	callMemoryHelper((uint64_t)storeMemory<T>);
+	generator.addMemImm32(RDI, REG(instr.rA()), instr.d());
+	endInstr();
+}
+
+template <class T>
+void PPCCodeGenerator::generateStorex(PPCInstruction instr) {
+	generateAddressX(instr);
+	generator.loadMem32(RDX, RDI, REG(instr.rS()));
+	callMemoryHelper((uint64_t)storeMemory<T>);
+	endInstr();
+}
+
+void PPCCodeGenerator::generateLwbrx(PPCInstruction instr) {
+	generateAddressX(instr);
+	generator.lea64(RDX, RDI, REG(instr.rD()));
+	callMemoryHelper((uint64_t)loadMemory<uint32_t>);
+	generator.loadMem32(RAX, RDI, REG(instr.rD()));
+	generator.swap32(RAX);
+	generator.storeMem32(RDI, REG(instr.rD()), RAX);
+	endInstr();
+}
+
+void PPCCodeGenerator::generateStwbrx(PPCInstruction instr) {
+	generateAddressX(instr);
+	generator.loadMem32(RDX, RDI, REG(instr.rS()));
+	generator.swap32(RDX);
+	callMemoryHelper((uint64_t)storeMemory<uint32_t>);
+	endInstr();
+}
+
+// Jumps over the rest of the branch if the condition (bo, bi) is false. The
+// CTR is decremented like in the opcode 16 fast path. Returns the positions
+// of the jumps that have to be patched to the not taken path.
+int PPCCodeGenerator::generateConditionCheck(PPCInstruction instr, size_t *jumps) {
+	int count = 0;
 	int bo = instr.bo();
 	if (!(bo & 4)) {
 		generator.decMem32(RDI, SPR(CTR));
-		if (bo & 2) {
-			generator.jumpIfZero(1);
-		}
-		else {
-			generator.jumpIfNotZero(1);
-		}
-		generator.ret();
+		jumps[count++] = generator.jumpIfRel32(bo & 2 ? COND_NE : COND_E);
 	}
 	if (!(bo & 0x10)) {
 		generator.bitTestMem32(RDI, CR, 31 - instr.bi());
-		if (bo & 8) {
-			generator.jumpIfCarry(1);
-		}
-		else {
-			generator.jumpIfNotCarry(1);
-		}
-		generator.ret();
+		jumps[count++] = generator.jumpIfRel32(bo & 8 ? COND_AE : COND_B);
 	}
+	return count;
+}
+
+// The branch is taken: continue at the target if it is in the page and the
+// budget allows it, else leave the page
+void PPCCodeGenerator::generateBranchTaken(bool absolute, int displacement) {
+	if (absolute) {
+		generator.subMemImm8(RDI, BUDGET, 1);
+		generator.storeMemImm32(RDI, PC, displacement);
+		generator.ret();
+		return;
+	}
+	
+	int target = index * 4 + displacement;
+	generator.subMemImm8(RDI, BUDGET, 1);
+	if (target >= 0 && target < 0x1000) {
+		jumpIf(COND_NE, TO_LABEL, target / 4);
+	}
+	generator.movImm32(RAX, target);
+	jumpTo(TO_EXIT, 0);
 }
 
 void PPCCodeGenerator::generateB(PPCInstruction instr) {
 	if (instr.lk()) {
-		generator.loadMem32(RAX, RDI, PC);
+		loadNextPC(RAX);
 		generator.storeMem32(RDI, SPR(LR), RAX);
 	}
-	if (instr.aa()) {
-		generator.storeMemImm32(RDI, PC, instr.li());
-	}
-	else {
-		generator.addMemImm32(RDI, PC, instr.li() - 4);
-	}
-	generator.ret();
+	generateBranchTaken(instr.aa(), instr.li());
 }
 
 void PPCCodeGenerator::generateBc(PPCInstruction instr) {
 	if (instr.lk()) {
-		generator.loadMem32(RAX, RDI, PC);
+		loadNextPC(RAX);
 		generator.storeMem32(RDI, SPR(LR), RAX);
 	}
 	
-	generateConditionCheck(instr);
-	if (instr.aa()) {
-		generator.storeMemImm32(RDI, PC, instr.bd());
+	size_t jumps[2];
+	int count = generateConditionCheck(instr, jumps);
+	generateBranchTaken(instr.aa(), instr.bd());
+	for (int i = 0; i < count; i++) {
+		generator.patchRel32(jumps[i], generator.tell());
 	}
-	else {
-		generator.addMemImm32(RDI, PC, instr.bd() - 4);
+	endInstr();
+}
+
+// bclr and bcctr. The interpreter (checkCondition) decrements the CTR in a
+// different way than the opcode 16 fast path, so the forms that decrement
+// the CTR stay in the interpreter.
+void PPCCodeGenerator::generateBranchSpr(PPCInstruction instr, uint32_t spr) {
+	if (!(instr.bo() & 4)) {
+		generateUnimplemented(instr);
+		return;
 	}
+	
+	size_t jumps[2];
+	int count = generateConditionCheck(instr, jumps);
+	generator.loadMem32(RAX, RDI, spr);
+	if (instr.lk()) {
+		loadNextPC(RDX);
+		generator.storeMem32(RDI, SPR(LR), RDX);
+	}
+	generator.storeMem32(RDI, PC, RAX);
+	generator.subMemImm8(RDI, BUDGET, 1);
 	generator.ret();
+	for (int i = 0; i < count; i++) {
+		generator.patchRel32(jumps[i], generator.tell());
+	}
+	endInstr();
+}
+
+void PPCCodeGenerator::generateBclr(PPCInstruction instr) {
+	generateBranchSpr(instr, SPR(LR));
+}
+
+void PPCCodeGenerator::generateBcctr(PPCInstruction instr) {
+	generateBranchSpr(instr, SPR(CTR));
 }
 
 void PPCCodeGenerator::generateAddi(PPCInstruction instr) {
@@ -478,7 +750,7 @@ void PPCCodeGenerator::generateAddi(PPCInstruction instr) {
 	else {
 		generator.storeMemImm32(RDI, REG(instr.rD()), instr.simm());
 	}
-	generator.ret();
+	endInstr();
 }
 
 void PPCCodeGenerator::generateAddis(PPCInstruction instr) {
@@ -490,7 +762,45 @@ void PPCCodeGenerator::generateAddis(PPCInstruction instr) {
 	else {
 		generator.storeMemImm32(RDI, REG(instr.rD()), instr.simm() << 16);
 	}
-	generator.ret();
+	endInstr();
+}
+
+// EAX holds the result: store it to rD and update CR0 if rc
+void PPCCodeGenerator::generateResult(int reg, bool rc) {
+	generator.storeMem32(RDI, REG(reg), RAX);
+	if (rc) {
+		generator.testReg32(RAX, RAX);
+		generateCRField(0, true);
+	}
+	endInstr();
+}
+
+// Sets LT, GT and EQ of a CR field from the flags of a compare (or test),
+// keeps SO (like the interpreter, which never copies XER[SO]).
+// Clobbers ECX and EDX.
+void PPCCodeGenerator::generateCRField(int field, bool isSigned) {
+	int shift = 4 * field;
+	generator.movImm32(RCX, PPCCore::EQ >> shift);
+	generator.movImm32(RDX, PPCCore::GT >> shift);
+	generator.cmov(isSigned ? COND_G : COND_A, RCX, RDX);
+	generator.movImm32(RDX, PPCCore::LT >> shift);
+	generator.cmov(isSigned ? COND_L : COND_B, RCX, RDX);
+	generator.loadMem32(RDX, RDI, CR);
+	generator.andImm32(RDX, ~(0xE0000000 >> shift));
+	generator.orReg32(RDX, RCX);
+	generator.storeMem32(RDI, CR, RDX);
+}
+
+void PPCCodeGenerator::generateCompare(PPCInstruction instr, bool isSigned, bool immediate) {
+	generator.loadMem32(RAX, RDI, REG(instr.rA()));
+	if (immediate) {
+		generator.compareImm32(RAX, isSigned ? instr.simm() : instr.uimm());
+	}
+	else {
+		generator.cmpRegMem32(RAX, RDI, REG(instr.rB()));
+	}
+	generateCRField(instr.crfD(), isSigned);
+	endInstr();
 }
 
 void PPCCodeGenerator::generateRlwimi(PPCInstruction instr) {
@@ -502,8 +812,7 @@ void PPCCodeGenerator::generateRlwimi(PPCInstruction instr) {
 	generator.loadMem32(RDX, RDI, REG(instr.rA()));
 	generator.andImm32(RDX, ~mask);
 	generator.orReg32(RAX, RDX);
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generateFlagsUpdate(instr.rc());
+	generateResult(instr.rA(), instr.rc());
 }
 
 void PPCCodeGenerator::generateRlwinm(PPCInstruction instr) {
@@ -512,8 +821,7 @@ void PPCCodeGenerator::generateRlwinm(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.rolImm32(RAX, instr.sh());
 	generator.andImm32(RAX, mask);
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generateFlagsUpdate(instr.rc());
+	generateResult(instr.rA(), instr.rc());
 }
 
 void PPCCodeGenerator::generateRlwnm(PPCInstruction instr) {
@@ -523,118 +831,223 @@ void PPCCodeGenerator::generateRlwnm(PPCInstruction instr) {
 	generator.loadMem32(RCX, RDI, REG(instr.rB()));
 	generator.rolReg32(RAX);
 	generator.andImm32(RAX, mask);
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generateFlagsUpdate(instr.rc());
+	generateResult(instr.rA(), instr.rc());
 }
 
 void PPCCodeGenerator::generateOri(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.orImm32(RAX, instr.uimm());
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generator.ret();
+	generateResult(instr.rA(), false);
 }
 
 void PPCCodeGenerator::generateOris(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.orImm32(RAX, instr.uimm() << 16);
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generator.ret();
+	generateResult(instr.rA(), false);
 }
 
 void PPCCodeGenerator::generateXori(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.xorImm32(RAX, instr.uimm());
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generator.ret();
+	generateResult(instr.rA(), false);
 }
 
 void PPCCodeGenerator::generateXoris(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.xorImm32(RAX, instr.uimm() << 16);
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generator.ret();
+	generateResult(instr.rA(), false);
 }
 
 void PPCCodeGenerator::generateAndi(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.andImm32(RAX, instr.uimm());
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generateFlagsUpdate(true);
+	generateResult(instr.rA(), true);
 }
 
 void PPCCodeGenerator::generateAndis(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.andImm32(RAX, instr.uimm() << 16);
-	generator.storeMem32(RDI, REG(instr.rA()), RAX);
-	generateFlagsUpdate(true);
+	generateResult(instr.rA(), true);
+}
+
+void PPCCodeGenerator::generateLogical(PPCInstruction instr, LogicalOp op) {
+	if (op == LOGIC_ANDC || op == LOGIC_ORC) {
+		generator.loadMem32(RAX, RDI, REG(instr.rB()));
+		generator.notReg32(RAX);
+		if (op == LOGIC_ANDC) generator.andRegMem32(RAX, RDI, REG(instr.rS()));
+		else generator.orRegMem32(RAX, RDI, REG(instr.rS()));
+	}
+	else {
+		generator.loadMem32(RAX, RDI, REG(instr.rS()));
+		if (op == LOGIC_AND || op == LOGIC_NAND) generator.andRegMem32(RAX, RDI, REG(instr.rB()));
+		else if (op == LOGIC_OR || op == LOGIC_NOR) generator.orRegMem32(RAX, RDI, REG(instr.rB()));
+		else generator.xorRegMem32(RAX, RDI, REG(instr.rB()));
+		if (op == LOGIC_NAND || op == LOGIC_NOR || op == LOGIC_EQV) {
+			generator.notReg32(RAX);
+		}
+	}
+	generateResult(instr.rA(), instr.rc());
+}
+
+void PPCCodeGenerator::generateExts(PPCInstruction instr, bool byte) {
+	generator.loadMem32(RAX, RDI, REG(instr.rS()));
+	if (byte) generator.movsx8(RAX, RAX);
+	else generator.movsx16(RAX, RAX);
+	generateResult(instr.rA(), instr.rc());
 }
 
 void PPCCodeGenerator::generateAdd(PPCInstruction instr) {
 	generator.loadMem32(RAX, RDI, REG(instr.rA()));
 	generator.addRegMem32(RAX, RDI, REG(instr.rB()));
-	generator.storeMem32(RDI, REG(instr.rD()), RAX);
-	generateFlagsUpdate(instr.rc());
+	generateResult(instr.rD(), instr.rc());
 }
 
-void PPCCodeGenerator::generateLwbrx(PPCInstruction instr) {
-	generator.pushReg64(RDI);
-	if (instr.rA()) {
-		generator.loadMem32(RSI, RDI, REG(instr.rA()));
-		generator.addRegMem32(RSI, RDI, REG(instr.rB()));
+void PPCCodeGenerator::generateSubf(PPCInstruction instr) {
+	generator.loadMem32(RAX, RDI, REG(instr.rB()));
+	generator.subRegMem32(RAX, RDI, REG(instr.rA()));
+	generateResult(instr.rD(), instr.rc());
+}
+
+void PPCCodeGenerator::generateNeg(PPCInstruction instr) {
+	generator.loadMem32(RAX, RDI, REG(instr.rA()));
+	generator.negReg32(RAX);
+	generateResult(instr.rD(), instr.rc());
+}
+
+void PPCCodeGenerator::generateMullw(PPCInstruction instr) {
+	generator.loadMem32(RAX, RDI, REG(instr.rA()));
+	generator.imulRegMem32(RAX, RDI, REG(instr.rB()));
+	generateResult(instr.rD(), instr.rc());
+}
+
+void PPCCodeGenerator::generateMulli(PPCInstruction instr) {
+	generator.loadMem32(RAX, RDI, REG(instr.rA()));
+	generator.imulRegImm32(RAX, RAX, instr.simm());
+	generateResult(instr.rD(), false);
+}
+
+// XER[CA] = carry flag. Clobbers ECX and EDX.
+void PPCCodeGenerator::generateCarryUpdate() {
+	generator.sbbRegReg32(RCX, RCX);
+	generator.andImm32(RCX, PPCCore::CA);
+	generator.loadMem32(RDX, RDI, SPR(XER));
+	generator.andImm32(RDX, ~PPCCore::CA);
+	generator.orReg32(RDX, RCX);
+	generator.storeMem32(RDI, SPR(XER), RDX);
+}
+
+void PPCCodeGenerator::generateAddic(PPCInstruction instr, bool rc) {
+	generator.loadMem32(RAX, RDI, REG(instr.rA()));
+	generator.addRegImm32(RAX, instr.simm());
+	generateCarryUpdate();
+	generateResult(instr.rD(), rc);
+}
+
+void PPCCodeGenerator::generateSubfic(PPCInstruction instr) {
+	// ~rA + simm + 1 carries if simm >= rA (unsigned), i.e. if simm - rA
+	// does not borrow
+	generator.movImm32(RAX, instr.simm());
+	generator.subRegMem32(RAX, RDI, REG(instr.rA()));
+	generator.flipCarry();
+	generateCarryUpdate();
+	generateResult(instr.rD(), false);
+}
+
+void PPCCodeGenerator::generateSrawi(PPCInstruction instr) {
+	int sh = instr.sh();
+	generator.loadMem32(RAX, RDI, REG(instr.rS()));
+	if (sh) {
+		// CA = rS < 0 and one of the shifted out bits is set
+		generator.movReg32(RCX, RAX);
+		generator.sarImm32(RCX, 31);
+		generator.andReg32(RCX, RAX);
+		generator.andImm32(RCX, (1u << sh) - 1);
+		generator.sarImm32(RAX, sh);
+		generator.negReg32(RCX); // CF = ECX != 0
+		generateCarryUpdate();
 	}
 	else {
-		generator.loadMem32(RSI, RDI, REG(instr.rB()));
+		generator.andMemImm32(RDI, SPR(XER), ~PPCCore::CA);
 	}
-	generator.lea64(RDX, RDI, REG(instr.rD()));
-	generator.callAbs(RAX, (uint64_t)loadMemory<uint32_t>);
-	generator.popReg64(RDI);
-	generator.testReg32(RAX, RAX);
-	generator.jumpIfNotZero(1);
-	generator.ret();
-	generator.loadMem32(RAX, RDI, REG(instr.rD()));
-	generator.swap32(RAX);
-	generator.storeMem32(RDI, REG(instr.rD()), RAX);
-	generator.ret();
+	generateResult(instr.rA(), instr.rc());
 }
 
-void PPCCodeGenerator::generateStwbrx(PPCInstruction instr) {
-	if (instr.rA()) {
-		generator.loadMem32(RSI, RDI, REG(instr.rA()));
-		generator.addRegMem32(RSI, RDI, REG(instr.rB()));
-	}
-	else {
-		generator.loadMem32(RSI, RDI, REG(instr.rB()));
-	}
-	generator.loadMem32(RDX, RDI, REG(instr.rS()));
-	generator.swap32(RDX);
-	generator.jumpAbs(RAX, (uint64_t)storeMemory<uint32_t>);
+void PPCCodeGenerator::generateCrLogical(PPCInstruction instr, CrOp op) {
+	// EAX = bit crbA, ECX = bit crbB (in bit 0)
+	generator.loadMem32(RDX, RDI, CR);
+	generator.movReg32(RAX, RDX);
+	if (31 - instr.crbA()) generator.shrImm32(RAX, 31 - instr.crbA());
+	generator.movReg32(RCX, RDX);
+	if (31 - instr.crbB()) generator.shrImm32(RCX, 31 - instr.crbB());
+	if (op == CR_ANDC || op == CR_ORC) generator.notReg32(RCX);
+	if (op == CR_AND || op == CR_NAND || op == CR_ANDC) generator.andReg32(RAX, RCX);
+	else if (op == CR_OR || op == CR_NOR || op == CR_ORC) generator.orReg32(RAX, RCX);
+	else generator.xorReg32(RAX, RCX);
+	if (op == CR_NAND || op == CR_NOR || op == CR_EQV) generator.notReg32(RAX);
+	generator.andImm32(RAX, 1);
+	if (31 - instr.crbD()) generator.shlImm32(RAX, 31 - instr.crbD());
+	generator.andImm32(RDX, ~(0x80000000u >> instr.crbD()));
+	generator.orReg32(RDX, RAX);
+	generator.storeMem32(RDI, CR, RDX);
+	endInstr();
 }
 
-void PPCCodeGenerator::generateFlagsUpdate(bool rc) {
-	if (rc) {
-		generator.jumpIfSign(40);
-		generator.jumpIfZero(19); // 2 bytes
-		
-		// ~N & ~Z
-		generator.andMemImm32(RDI, CR, 0x5FFFFFFF); // 10 bytes
-		generator.bitTestSetMem32(RDI, CR, 30); // 8 bytes
-		generator.ret(); // 1 byte
-		
-		// ~N & Z
-		generator.andMemImm32(RDI, CR, 0x3FFFFFFF); // 10 bytes
-		generator.bitTestSetMem32(RDI, CR, 29); // 8 bytes
-		generator.ret(); // 1 byte
-		
-		generator.jumpIfZero(19); // 2 bytes
-		
-		// N & ~Z
-		generator.andMemImm32(RDI, CR, 0x9FFFFFFF);
-		generator.bitTestSetMem32(RDI, CR, 31);
-		generator.ret();
-		
-		// N & Z
-		generator.orMemImm32(RDI, CR, 0xA0000000);
-		generator.bitTestResetMem32(RDI, CR, 30);
+void PPCCodeGenerator::generateMfcr(PPCInstruction instr) {
+	generator.loadMem32(RAX, RDI, CR);
+	generateResult(instr.rD(), false);
+}
+
+void PPCCodeGenerator::generateMtcrf(PPCInstruction instr) {
+	uint32_t mask = 0;
+	for (int i = 7; i >= 0; i--) {
+		mask <<= 4;
+		if (instr.crm() & (1 << i)) {
+			mask |= 0xF;
+		}
 	}
-	generator.ret();
+	
+	generator.loadMem32(RAX, RDI, REG(instr.rS()));
+	generator.andImm32(RAX, mask);
+	generator.loadMem32(RDX, RDI, CR);
+	generator.andImm32(RDX, ~mask);
+	generator.orReg32(RDX, RAX);
+	generator.storeMem32(RDI, CR, RDX);
+	endInstr();
+}
+
+// The SPRs that mfspr / mtspr read and write without side effects. The
+// time base and the decrementer are not in the list: they advance with
+// every instruction (PPCProcessor::updateTimer).
+bool PPCCodeGenerator::isPlainSpr(PPCInstruction instr, bool write) {
+	PPCCore::SPR spr = convertSpr(instr.spr());
+	if (spr == PPCCore::LR || spr == PPCCore::CTR || spr == PPCCore::XER) {
+		return true;
+	}
+	if (!write) {
+		return spr == PPCCore::SRR0 || spr == PPCCore::SRR1;
+	}
+	return false;
+}
+
+void PPCCodeGenerator::generateMfspr(PPCInstruction instr) {
+	if (!isPlainSpr(instr, false)) {
+		generateIsolated(instr);
+		return;
+	}
+	
+	PPCCore::SPR spr = convertSpr(instr.spr());
+	generator.loadMem32(RAX, RDI, offsetof(PPCProcessor, core.sprs) + spr * 4);
+	generateResult(instr.rD(), false);
+}
+
+void PPCCodeGenerator::generateMtspr(PPCInstruction instr) {
+	if (!isPlainSpr(instr, true)) {
+		generateIsolated(instr);
+		return;
+	}
+	
+	PPCCore::SPR spr = convertSpr(instr.spr());
+	generator.loadMem32(RAX, RDI, REG(instr.rS()));
+	generator.storeMem32(RDI, offsetof(PPCProcessor, core.sprs) + spr * 4, RAX);
+	endInstr();
 }

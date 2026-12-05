@@ -45,6 +45,9 @@ public:
 	// XMM6-15 around every call into the JIT, i.e. on every instruction.
 	// The switch now happens once, when the thread enters mainLoop.
 	virtual JIT_ABI void step() = 0;
+	// Called by the thread of the processor: executes one instruction or
+	// more (PPCProcessor: a block, see PPCCodeGenerator)
+	virtual JIT_ABI void stepBlock() { step(); }
 
 	#if BREAKPOINTS
 	bool isBreakpoint(uint32_t addr);

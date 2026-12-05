@@ -1,6 +1,8 @@
 
 #pragma once
 
+#include "cpu/ppc/ppccore.h"
+
 #include <cstdint>
 
 
@@ -79,3 +81,6 @@ struct PPCInstruction {
 	PPCInstrFunc decode();
 	void execute(PPCProcessor *cpu);
 };
+
+// The index of the SPR in PPCCore::sprs (mfspr, mtspr, mftb)
+PPCCore::SPR convertSpr(int spr);

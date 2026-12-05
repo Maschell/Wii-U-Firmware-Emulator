@@ -10,10 +10,7 @@
 PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, PPCSnoop *snoop, int index) :
 	Processor(emulator, index + 1, true),
 	mmu(&emulator->physmem, &core),
-	// checkCode: the instruction cache is not snooped,
-	// so code written as data without icbi runs once the old lines are gone.
-	// Aroma patches kernel code that way (KernelCopyData with the MMU off).
-	jit(&emulator->physmem, this, true)
+	jit(&emulator->physmem)
 {
 	this->reservation = reservation;
 	this->control = control;
@@ -41,6 +38,11 @@ void PPCProcessor::reset() {
 	#endif
 	
 	timer = 0;
+	
+	jitPageBase = 0;
+	jitBudget = 0;
+	jitHostPage = nullptr;
+	jitCodeChanged = false;
 
 	batsLogged.clear();
 }
@@ -140,35 +142,104 @@ void PPCProcessor::applySnoop() {
 }
 
 void PPCProcessor::step() {
+	// 0 if the code of the page was translated again
+	while (!execute(1));
+}
+
+void PPCProcessor::stepBlock() {
+	#if PPC_BLOCK_JIT
+	execute(100);
+	#else
+	execute(1);
+	#endif
+}
+
+// The pc of the syslog tap in checkDebugPoints
+static const uint32_t DEBUG_POINT = 0xFFF1AB34;
+
+bool PPCProcessor::hasDebugPoints() {
+	#if BREAKPOINTS
+	if (!breakpoints.empty()) return true;
+	#endif
+	
+	#if WATCHPOINTS
+	for (int write = 0; write < 2; write++) {
+		for (int virt = 0; virt < 2; virt++) {
+			if (!watchpoints[write][virt].empty()) return true;
+		}
+	}
+	#endif
+	
+	return false;
+}
+
+// Executes up to limit instructions in the JIT code of one page (at least
+// one unless the code had to be translated again). The block stops before the
+// timer would raise the decrementer exception or check the interrupts, so
+// both happen after the same instruction as with one instruction per call.
+// Returns the number of instructions.
+uint32_t PPCProcessor::execute(uint32_t limit) {
 	if (snoop->pending(index - 1)) {
 		applySnoop();
 	}
 
 	uint32_t addr = core.pc;
+	uint32_t instrs = 1;
 	
 	bool supervisor = !(core.msr & 0x4000);
 	if (mmu.translate(&addr, MemoryAccess::Instruction, supervisor)) {
-		#if STATS
-		instrsExecuted++;
-		#endif
+		uint32_t budget = limit;
+		if (budget > (uint32_t)(100 - timer)) {
+			budget = 100 - timer;
+		}
 		
-		core.pc += 4;
-		jit.execute(addr);
+		// DEC becomes -1 after DEC + 1 instructions
+		uint64_t decrementer = (uint64_t)core.sprs[PPCCore::DEC] + 1;
+		if (budget > decrementer) {
+			budget = decrementer;
+		}
+		
+		// The pc must be checked after every instruction
+		if ((core.pc & ~0xFFF) == (DEBUG_POINT & ~0xFFF) || hasDebugPoints()) {
+			budget = 1;
+		}
+		
+		jitPageBase = core.pc & ~0xFFF;
+		jitBudget = budget;
+		jitHostPage = physmem->hostPointer(addr & ~0xFFF);
+		
+		PPCJIT::Entry entry = jit.lookup(addr);
+		entry(this, jitHostPage);
+		
+		instrs = budget - jitBudget;
+		
+		if (jitCodeChanged) {
+			jitCodeChanged = false;
+			jit.invalidateBlock(addr);
+			if (!instrs) return 0;
+		}
+		
+		#if STATS
+		instrsExecuted += instrs;
+		jit.instrsExecuted += instrs;
+		#endif
 	}
 	else {
 		core.triggerException(PPCCore::ISI);
 	}
 	
-	updateTimer();
+	updateTimer(instrs);
 	checkDebugPoints();
 	
 	#if BREAKPOINTS
 	checkBreakpoints(core.pc);
 	#endif
+	
+	return instrs;
 }
 
 void PPCProcessor::checkDebugPoints() {
-	if (core.pc == 0xFFF1AB34) {
+	if (core.pc == DEBUG_POINT) {
 		uint32_t addr = core.regs[6];
 		uint32_t length = core.regs[7];
 		mmu.translate(&addr, MemoryAccess::DataRead, true);
@@ -184,18 +255,20 @@ void PPCProcessor::checkDebugPoints() {
 	}
 }
 
-void PPCProcessor::updateTimer() {
-	core.sprs[PPCCore::TBL]++;
-	if (core.sprs[PPCCore::TBL] == 0) {
-		core.sprs[PPCCore::TBU]++;
-	}
+// One timebase tick per instruction. execute ends a block at the instruction
+// that makes DEC -1 or the timer 100.
+void PPCProcessor::updateTimer(uint32_t instrs) {
+	uint64_t tb = ((uint64_t)core.sprs[PPCCore::TBU] << 32) | core.sprs[PPCCore::TBL];
+	tb += instrs;
+	core.sprs[PPCCore::TBL] = (uint32_t)tb;
+	core.sprs[PPCCore::TBU] = tb >> 32;
 	
-	core.sprs[PPCCore::DEC]--;
-	if (core.sprs[PPCCore::DEC] == -1) {
+	core.sprs[PPCCore::DEC] -= instrs;
+	if (core.sprs[PPCCore::DEC] == 0xFFFFFFFF) {
 		core.triggerException(PPCCore::Decrementer);
 	}
 	
-	timer++;
+	timer += instrs;
 	if (timer == 100) {
 		checkInterrupts();
 		timer = 0;
