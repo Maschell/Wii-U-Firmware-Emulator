@@ -1466,7 +1466,7 @@ void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t co
 
 
 // Window coordinates of the position export, like GPURenderer::shade_vertex
-void GPUShaderTranslator::window_position(uint32_t *wx, uint32_t *wy, uint32_t *wz, uint32_t *winv_w) {
+void GPUShaderTranslator::window_position(const Config &config, uint32_t *wx, uint32_t *wy, uint32_t *wz, uint32_t *winv_w) {
 	uint32_t pos = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_pos, c(0)}));
 	uint32_t x = as_float(m->op(S::OpCompositeExtract, t_uint, {pos, 0}));
 	uint32_t y = as_float(m->op(S::OpCompositeExtract, t_uint, {pos, 1}));
@@ -1487,8 +1487,28 @@ void GPUShaderTranslator::window_position(uint32_t *wx, uint32_t *wy, uint32_t *
 	x = m->op(S::OpFAdd, t_float, {m->op(S::OpFMul, t_float, {x, data_float(c(DD_VIEWPORT))}), data_float(c(DD_VIEWPORT + 1))});
 	y = m->op(S::OpFAdd, t_float, {m->op(S::OpFMul, t_float, {y, data_float(c(DD_VIEWPORT + 2))}), data_float(c(DD_VIEWPORT + 3))});
 	z = m->op(S::OpFAdd, t_float, {m->op(S::OpFMul, t_float, {z, data_float(c(DD_VIEWPORT + 4))}), data_float(c(DD_VIEWPORT + 5))});
-	*wx = x;
-	*wy = y;
+
+	// Snapped to the subpixel grid like GPURenderState::snap
+	uint32_t subpixels = data_float(c(DD_SUBPIXELS));
+	auto snap = [&](uint32_t value) {
+		uint32_t scaled = m->op(S::OpFMul, t_float, {value, subpixels});
+		uint32_t lower = m->ext(S::GLSL_Floor, t_float, {scaled});
+		switch (config.round_mode) {
+			case 0: scaled = lower; break;
+			case 1: scaled = m->ext(S::GLSL_Floor, t_float, {m->op(S::OpFAdd, t_float, {scaled, cf(0.5f)})}); break;
+			case 2: scaled = m->ext(S::GLSL_RoundEven, t_float, {scaled}); break;
+			default: {
+				uint32_t half = m->op(S::OpFMul, t_float, {lower, cf(0.5f)});
+				uint32_t lower_odd = m->op(S::OpFUnordNotEqual, t_bool, {m->ext(S::GLSL_Floor, t_float, {half}), half});
+				uint32_t keep = m->op(S::OpLogicalOr, t_bool, {m->op(S::OpFOrdEqual, t_bool, {scaled, lower}), lower_odd});
+				scaled = m->op(S::OpSelect, t_float, {keep, lower, m->op(S::OpFAdd, t_float, {lower, cf(1)})});
+				break;
+			}
+		}
+		return m->op(S::OpFDiv, t_float, {scaled, subpixels});
+	};
+	*wx = snap(x);
+	*wy = snap(y);
 	*wz = z;
 	*winv_w = inv_w;
 }
@@ -1544,7 +1564,7 @@ void GPUShaderTranslator::translate_vertex_shader(const GPURenderState &state, c
 		store(gpr_pointer(c(0), 0), m->op(S::OpIAdd, t_uint, {index, data(c(DD_INDEX_OFFSET))}));
 		store(gpr_pointer(c(0), 3), instance);
 		m->op(S::OpFunctionCall, t_void, {guest});
-		window_position(&shaded.pos[0], &shaded.pos[1], &shaded.pos[2], &shaded.pos[3]);
+		window_position(config, &shaded.pos[0], &shaded.pos[1], &shaded.pos[2], &shaded.pos[3]);
 		for (uint32_t i = 0; i < state.ps_input_count; i++) {
 			if (!outputs[i]) continue;
 			uint32_t param = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_param, c(ps_input_param[i])}));
@@ -1560,7 +1580,7 @@ void GPUShaderTranslator::translate_vertex_shader(const GPURenderState &state, c
 	else {
 		// RECTLIST: three corners of a screen aligned rectangle per three
 		// indices, drawn as the triangles (c, a, b) and (a, d, b) where c is
-		// the corner with the right angle and d = a + b - c (like
+		// the corner with the right angle and d = a + (b - c) (like
 		// GPURenderer::draw_rect)
 		uint32_t rect = m->op(S::OpUDiv, t_uint, {vertex, c(6)});
 		uint32_t k = m->op(S::OpUMod, t_uint, {vertex, c(6)});
@@ -1594,10 +1614,10 @@ void GPUShaderTranslator::translate_vertex_shader(const GPURenderState &state, c
 			value = choose(type, m->op(S::OpIEqual, t_bool, {index, c(0)}), values[0], value);
 			return value;
 		};
-		// Vertex k of (c, a, b, a, d, b), d = a + b - c
+		// Vertex k of (c, a, b, a, d, b), d = a + (b - c)
 		auto vertex_value = [&](uint32_t type, const uint32_t *values) {
 			uint32_t cv = pick(type, values, 0), av = pick(type, values, 1), bv = pick(type, values, 2);
-			uint32_t dv = m->op(S::OpFSub, type, {m->op(S::OpFAdd, type, {av, bv}), cv});
+			uint32_t dv = m->op(S::OpFAdd, type, {av, m->op(S::OpFSub, type, {bv, cv})});
 			uint32_t value = bv;
 			value = choose(type, m->op(S::OpIEqual, t_bool, {k, c(4)}), dv, value);
 			value = choose(type, m->op(S::OpLogicalOr, t_bool, {

@@ -242,8 +242,8 @@ bool GPURenderer::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex
 	if (state.vte_control & 16) z *= state.viewport[4];
 	if (state.vte_control & 32) z += state.viewport[5];
 
-	vertex->x = x;
-	vertex->y = y;
+	vertex->x = state.snap(x);
+	vertex->y = state.snap(y);
 	vertex->z = z;
 	vertex->inv_w = inv_w;
 	vertex->param_mask = exports.param_mask;
@@ -365,14 +365,15 @@ void GPURenderer::draw_rect(const Vertex *v0, const Vertex *v1, const Vertex *v2
 	const Vertex *c = v[corner], *a = v[(corner + 1) % 3], *b = v[(corner + 2) % 3];
 
 	Vertex d;
-	d.x = a->x + b->x - c->x;
-	d.y = a->y + b->y - c->y;
-	d.z = a->z + b->z - c->z;
-	d.inv_w = a->inv_w + b->inv_w - c->inv_w;
+	// a + (b - c): no overflow for large values (clear colors as depth)
+	d.x = a->x + (b->x - c->x);
+	d.y = a->y + (b->y - c->y);
+	d.z = a->z + (b->z - c->z);
+	d.inv_w = a->inv_w + (b->inv_w - c->inv_w);
 	d.param_mask = a->param_mask & b->param_mask & c->param_mask;
 	for (int p = 0; p < 32; p++) {
 		for (int i = 0; i < 4; i++) {
-			d.param[p].v[i] = as_bits(as_float(a->param[p].v[i]) + as_float(b->param[p].v[i]) - as_float(c->param[p].v[i]));
+			d.param[p].v[i] = as_bits(as_float(a->param[p].v[i]) + (as_float(b->param[p].v[i]) - as_float(c->param[p].v[i])));
 		}
 	}
 
@@ -425,12 +426,35 @@ void GPURenderer::rasterize() {
 	extra_vertices.clear();
 }
 
+// A window coordinate on a grid with scale points per pixel. The range
+// keeps the edge functions of rasterize_triangle inside 64 bits.
+static int64_t fixed_coordinate(float value, int64_t scale) {
+	double limit = (double)(1 << 27);
+	double scaled = std::nearbyint((double)value * scale);
+	return (int64_t)std::max(-limit, std::min(limit, scaled));
+}
+
 // Shades the pixels of the rows y with y % rows == row
 void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, int row, int rows) {
 	const Vertex *v0 = triangle.v[0], *v1 = triangle.v[1], *v2 = triangle.v[2];
 	bool rect = triangle.rect;
-	float area = (v1->x - v0->x) * (v2->y - v0->y) - (v1->y - v0->y) * (v2->x - v0->x);
-	if (area == 0 || std::isnan(area)) return;
+
+	// The coverage test runs on the subpixel grid in integers like in the
+	// hardware: in floats the edge functions of long edges far from the
+	// origin round, and pixels on or near an edge go to the wrong side.
+	// The grid is twice as fine as the vertex grid, so that pixel centers
+	// at half a pixel are on it too.
+	const Vertex *corners[3] = {v0, v1, v2};
+	int64_t scale = (int64_t)state.subpixels * 2;
+	int64_t fx[3], fy[3];
+	for (int i = 0; i < 3; i++) {
+		if (std::isnan(corners[i]->x) || std::isnan(corners[i]->y)) return;
+		fx[i] = fixed_coordinate(corners[i]->x, scale);
+		fy[i] = fixed_coordinate(corners[i]->y, scale);
+	}
+	int64_t fixed_area = (fx[1] - fx[0]) * (fy[2] - fy[0]) - (fy[1] - fy[0]) * (fx[2] - fx[0]);
+	if (fixed_area == 0) return;
+	float area = (float)fixed_area / (float)(scale * scale);
 
 	// [V] window coordinates have y pointing down, so a triangle that is
 	// counter-clockwise on the screen has a negative area here
@@ -442,9 +466,12 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 	}
 
 	const Vertex *v[3] = {v0, v1, v2};
+	int order[3] = {0, 1, 2};
 	if (area < 0) {
 		std::swap(v[1], v[2]);
+		std::swap(order[1], order[2]);
 		area = -area;
+		fixed_area = -fixed_area;
 	}
 
 	float minx = std::min({v[0]->x, v[1]->x, v[2]->x});
@@ -462,28 +489,29 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 	// Edge i is opposite of vertex i. Pixels on an edge belong to the
 	// triangle on one side only (top-left rule).
 	struct Edge {
-		float a, b, c;
+		int64_t a, b, c;
 		bool inclusive;
 	};
 	Edge edges[3];
 	for (int i = 0; i < 3; i++) {
-		const Vertex *p = v[(i + 1) % 3], *q = v[(i + 2) % 3];
-		float dx = q->x - p->x, dy = q->y - p->y;
+		int p = order[(i + 1) % 3], q = order[(i + 2) % 3];
+		int64_t dx = fx[q] - fx[p], dy = fy[q] - fy[p];
 		edges[i].a = -dy;
 		edges[i].b = dx;
-		edges[i].c = dy * p->x - dx * p->y;
+		edges[i].c = dy * fx[p] - dx * fy[p];
 		edges[i].inclusive = dy < 0 || (dy == 0 && dx > 0);
 	}
+	int64_t center = (int64_t)(state.pixel_center * scale);
 
 	const Vertex *provoking = state.provoking_last ? v2 : v0;
 	const Vertex *ordered[4] = {v[0], v[1], v[2], provoking};
 
 	int32_t first = y0 + ((row - y0 % rows) % rows + rows) % rows;
 	for (int32_t y = first; y < y1; y += rows) {
-		float py = y + state.pixel_center;
+		int64_t py = y * scale + center;
 		for (int32_t x = x0; x < x1; x++) {
-			float px = x + state.pixel_center;
-			float w[3];
+			int64_t px = x * scale + center;
+			int64_t w[3];
 			bool inside = true;
 			for (int i = 0; i < 3 && inside; i++) {
 				w[i] = edges[i].a * px + edges[i].b * py + edges[i].c;
@@ -491,8 +519,10 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 			}
 			if (!inside) continue;
 
-			float bary_linear[3] = {w[0] / area, w[1] / area, w[2] / area};
-			float z = bary_linear[0] * v[0]->z + bary_linear[1] * v[1]->z + bary_linear[2] * v[2]->z;
+			float bary_linear[3];
+			for (int i = 0; i < 3; i++) bary_linear[i] = (float)((double)w[i] / (double)fixed_area);
+			// Plane equation form: a constant z (a clear value) stays exact
+			float z = v[0]->z + bary_linear[1] * (v[1]->z - v[0]->z) + bary_linear[2] * (v[2]->z - v[0]->z);
 
 			float bary[3];
 			float sum = 0;
@@ -604,18 +634,19 @@ bool GPURenderer::depth_test(int32_t x, int32_t y, float z) {
 		default: stored = as_float(raw); break;
 	}
 
+	if (state.depth.clamp) z = std::max(state.depth.zmin, std::min(z, state.depth.zmax));
 	if (state.depth.clear) z = state.depth.clear_value;
 	else if (state.depth.test && !compare(state.depth.func, z, stored)) return false;
 
 	if (state.depth.write || state.depth.clear) {
-		z = std::max(0.0f, std::min(z, 1.0f));
+		float unorm = std::max(0.0f, std::min(z, 1.0f));
 		switch (state.depth.format) {
 			case DEPTH_16:
-				raw = (raw & 0xFFFF0000) | (uint32_t)std::nearbyint(z * 65535.0f);
+				raw = (raw & 0xFFFF0000) | (uint32_t)std::nearbyint(unorm * 65535.0f);
 				break;
 			case DEPTH_X8_24:
 			case DEPTH_8_24:
-				raw = (raw & 0xFF000000) | (uint32_t)std::nearbyint(z * 16777215.0f);
+				raw = (raw & 0xFF000000) | (uint32_t)std::nearbyint(unorm * 16777215.0f);
 				break;
 			default:
 				raw = as_bits(z);

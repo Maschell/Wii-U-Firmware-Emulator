@@ -389,11 +389,11 @@ Ref<Node> Parser::parse_atom(Ref<TokenList> tokens) {
 
 
 Ref<Node> ExpressionParser::parse(std::string text) {
-	TokenList tokens;
+	Ref<TokenList> tokens = new TokenList();
 	
 	Tokenizer tokenizer;
 	Parser parser;
 	
-	tokenizer.parse(text, &tokens);
-	return parser.parse(&tokens);
+	tokenizer.parse(text, tokens);
+	return parser.parse(tokens);
 }

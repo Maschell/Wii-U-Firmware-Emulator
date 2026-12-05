@@ -60,6 +60,9 @@ struct GPURenderState {
 		uint32_t func;
 		bool clear;
 		float clear_value;
+		bool clamp; // z is clamped to the viewport z range (zmin, zmax)
+		float zmin;
+		float zmax;
 		uint32_t base;
 		uint32_t pitch;
 		uint32_t height;
@@ -79,6 +82,9 @@ struct GPURenderState {
 	// shader input i reads, or -1 (the input gets its default value)
 	int vs_param(uint32_t input, uint32_t param_mask) const;
 
+	// Window coordinate of a vertex snapped to the subpixel grid
+	float snap(float value) const;
+
 	Target targets[8];
 	DepthBuffer depth;
 	Scissor scissor; // inside of the bound surfaces
@@ -87,6 +93,8 @@ struct GPURenderState {
 	bool front_ccw;
 	bool provoking_last;
 	float pixel_center;
+	float subpixels; // PA_SU_VTX_CNTL.QUANT_MODE: 16 = 1/16 pixel
+	uint32_t round_mode; // PA_SU_VTX_CNTL.ROUND_MODE
 	uint32_t vte_control;
 	float viewport[6];
 	bool alpha_test;

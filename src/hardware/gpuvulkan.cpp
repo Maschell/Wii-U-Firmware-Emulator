@@ -10,6 +10,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 
 #include <cmath>
@@ -602,14 +603,14 @@ void GPUVulkanRenderer::memory_texel(const Surface *s, const uint8_t *texel, uin
 		uint32_t raw = data[0] | (data[1] << 8) | (data[2] << 16) | ((uint32_t)data[3] << 24);
 		float z;
 		memcpy(&z, texel, 4);
-		z = std::max(0.0f, std::min(z, 1.0f));
+		float unorm = std::max(0.0f, std::min(z, 1.0f));
 		switch (s->format) {
 			case DEPTH_16:
-				raw = (raw & 0xFFFF0000) | (uint32_t)std::nearbyint(z * 65535.0f);
+				raw = (raw & 0xFFFF0000) | (uint32_t)std::nearbyint(unorm * 65535.0f);
 				break;
 			case DEPTH_X8_24:
 			case DEPTH_8_24:
-				raw = (raw & 0xFF000000) | (uint32_t)std::nearbyint(z * 16777215.0f);
+				raw = (raw & 0xFF000000) | (uint32_t)std::nearbyint(unorm * 16777215.0f);
 				break;
 			default:
 				raw = as_bits(z);
@@ -1081,6 +1082,24 @@ GPUVulkanRenderer::Program *GPUVulkanRenderer::program(const uint32_t *regs, con
 	return result;
 }
 
+// The depth block clamps z to PA_SC_VPORT_ZMIN/ZMAX_0, or not at all with
+// DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP. Vulkan clamps to the depth range
+// of the viewport, 0 - 1 because the vertex shader outputs the window z,
+// unless VK_EXT_depth_clamp_control gives another range. Returns false for
+// the range 0 - 1.
+bool GPUVulkanRenderer::depth_clamp_range(const GPURenderState &state, VkDepthClampRangeEXT *range) {
+	range->minDepthClamp = state.depth.clamp ? state.depth.zmin : -FLT_MAX;
+	range->maxDepthClamp = state.depth.clamp ? state.depth.zmax : FLT_MAX;
+	if (range->minDepthClamp == 0.0f && range->maxDepthClamp == 1.0f) return false;
+	bool inside = range->minDepthClamp >= 0.0f && range->maxDepthClamp <= 1.0f;
+	if (!vk.depth_clamp_control || (!inside && !vk.depth_range_unrestricted)) {
+		warn_once(0x0D000000, "depth clamp range other than 0 - 1 without VK_EXT_depth_clamp_control and "
+			"VK_EXT_depth_range_unrestricted");
+		return false;
+	}
+	return true;
+}
+
 VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Config &config, const Surface *const *colors,
 	const Surface *depth, bool rect)
 {
@@ -1088,6 +1107,9 @@ VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Confi
 	for (uint32_t i = 0; i < 8; i++) {
 		if (colors[i]) color_count = i + 1;
 	}
+
+	VkDepthClampRangeEXT range = {0.0f, 1.0f};
+	bool clamp_range = depth && depth_clamp_range(state, &range);
 
 	// Everything that the pipeline is created from
 	std::vector<uint32_t> key;
@@ -1099,6 +1121,9 @@ VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Confi
 	key.push_back(depth ? 1 : 0);
 	if (depth) {
 		key.push_back(state.depth.test | (state.depth.write << 1) | (state.depth.clear << 2) | (state.depth.func << 4));
+		key.push_back(clamp_range);
+		key.push_back(as_bits(range.minDepthClamp));
+		key.push_back(as_bits(range.maxDepthClamp));
 	}
 	key.push_back(color_count);
 	for (uint32_t i = 0; i < color_count; i++) {
@@ -1129,12 +1154,17 @@ VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Confi
 	viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
 	viewport.viewportCount = 1;
 	viewport.scissorCount = 1;
+	VkPipelineViewportDepthClampControlCreateInfoEXT clamp_control = {};
+	clamp_control.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
+	clamp_control.depthClampMode = VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+	clamp_control.pDepthClampRange = &range;
+	if (clamp_range) viewport.pNext = &clamp_control;
 
 	// Window coordinates have y pointing down like Vulkan framebuffer
 	// coordinates, so the winding is the same. Rectangles are never culled.
 	VkPipelineRasterizationStateCreateInfo raster = {};
 	raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-	raster.depthClampEnable = VK_TRUE; // the software renderer does not clip against z
+	raster.depthClampEnable = VK_TRUE; // the software renderer does not clip against z, see depth_clamp_range
 	raster.polygonMode = VK_POLYGON_MODE_FILL;
 	raster.cullMode = VK_CULL_MODE_NONE;
 	if (!rect) {
@@ -1261,6 +1291,7 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	config.depth_clear = state.depth.enabled && state.depth.clear;
 	config.alpha_test = state.alpha_test;
 	config.alpha_func = state.alpha_test ? state.alpha_func : 0;
+	config.round_mode = state.round_mode;
 	Program *prog = program(regs, config);
 	const Translator::Program &code = prog->code;
 
@@ -1350,6 +1381,7 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	words[Translator::DD_BOOL_PS] = regs[SQ_BOOL_CONST_0 / 4];
 	words[Translator::DD_BOOL_VS] = regs[SQ_BOOL_CONST_0 / 4 + 1];
 	words[Translator::DD_INDEX_OFFSET] = regs[VGT_INDX_OFFSET / 4];
+	words[Translator::DD_SUBPIXELS] = as_bits(state.subpixels);
 	for (size_t i = 0; i < buffers.size(); i++) {
 		words[Translator::DD_BUFFERS + i * 4] = buffer_offsets[i];
 		words[Translator::DD_BUFFERS + i * 4 + 1] = buffers[i].size;

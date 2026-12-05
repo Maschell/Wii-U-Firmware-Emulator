@@ -45,6 +45,7 @@ public:
 		DD_BOOL_PS = 13, // SQ_BOOL_CONST
 		DD_BOOL_VS = 14,
 		DD_INDEX_OFFSET = 15, // VGT_INDX_OFFSET
+		DD_SUBPIXELS = 16, // PA_SU_VTX_CNTL.QUANT_MODE as GPURenderState::subpixels
 		DD_BUFFERS = 32, // per vertex buffer: byte offset in the draw data, size, stride, unused
 		DD_TEXTURES = 96, // per texture: width, height, depth, mip levels
 		DD_CFILE = 256, // SQ_ALU_CONSTANT, 512 vectors
@@ -72,6 +73,7 @@ public:
 		uint8_t depth_clear; // the pixel shader writes the depth clear value
 		uint8_t alpha_test; // SX_ALPHA_TEST_CONTROL: enable
 		uint8_t alpha_func;
+		uint8_t round_mode; // PA_SU_VTX_CNTL.ROUND_MODE
 	};
 
 	// Two constant cache windows of an ALU clause
@@ -192,7 +194,7 @@ private:
 	void translate_vertex_shader(const GPURenderState &state, const Config &config, std::vector<uint32_t> *spirv);
 	void translate_pixel_shader(const GPURenderState &state, const Config &config, std::vector<uint32_t> *spirv);
 	void init_state();
-	void window_position(uint32_t *x, uint32_t *y, uint32_t *z, uint32_t *inv_w);
+	void window_position(const Config &config, uint32_t *x, uint32_t *y, uint32_t *z, uint32_t *inv_w);
 
 	void warn(uint32_t key, const char *message);
 

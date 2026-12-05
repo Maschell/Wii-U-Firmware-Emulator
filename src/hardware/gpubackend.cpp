@@ -9,7 +9,7 @@
 #include "common/stringutils.h"
 
 #include <algorithm>
-
+#include <cmath>
 #include <cstring>
 
 
@@ -107,6 +107,12 @@ void GPURenderState::read_depth(const uint32_t *regs, GPUWarnings &warnings) {
 	depth.func = (control >> 4) & 7;
 	depth.clear = regs[DB_RENDER_CONTROL / 4] & 1;
 	depth.clear_value = as_float(regs[DB_DEPTH_CLEAR / 4]);
+	// DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (16). GX2 sets it to clear color
+	// buffers through a depth buffer at the same address: the clear color is
+	// the depth value, written unchanged.
+	depth.clamp = !((regs[DB_RENDER_OVERRIDE / 4] >> 16) & 1);
+	depth.zmin = as_float(regs[PA_SC_VPORT_ZMIN_0 / 4]);
+	depth.zmax = as_float(regs[PA_SC_VPORT_ZMAX_0 / 4]);
 	depth.base = regs[DB_DEPTH_BASE / 4] << 8;
 	depth.format = info & 7;
 	depth.tile_mode = (info >> 15) & 0xF;
@@ -136,6 +142,9 @@ void GPURenderState::read(const uint32_t *regs, GPUWarnings &warnings) {
 	front_ccw = !((mode >> 2) & 1);
 	provoking_last = (mode >> 19) & 1;
 	pixel_center = (regs[PA_SU_VTX_CNTL / 4] & 1) ? 0.5f : 0.0f;
+	static const float QUANT_SUBPIXELS[] = {16, 8, 4, 2, 1, 256, 1024, 4096};
+	subpixels = QUANT_SUBPIXELS[(regs[PA_SU_VTX_CNTL / 4] >> 3) & 7];
+	round_mode = (regs[PA_SU_VTX_CNTL / 4] >> 1) & 3;
 
 	vte_control = regs[PA_CL_VTE_CNTL / 4];
 	for (int i = 0; i < 6; i++) {
@@ -201,6 +210,21 @@ void GPURenderState::read(const uint32_t *regs, GPUWarnings &warnings) {
 }
 
 // SPI_PS_INPUT_CNTL_n selects the parameter by semantic: SEMANTIC (7-0)
+// The setup unit converts the window coordinates to fixed point with
+// QUANT_MODE fractional bits (GX2: 1/256, truncated). Truncation of the
+// fixed point value rounds towards minus infinity [V].
+float GPURenderState::snap(float value) const {
+	float scaled = value * subpixels;
+	float lower = std::floor(scaled);
+	switch (round_mode) {
+		case 0: scaled = lower; break;
+		case 1: scaled = std::floor(scaled + 0.5f); break;
+		case 2: scaled = std::nearbyint(scaled); break; // the default rounding mode rounds to even
+		default: scaled = scaled == lower || std::fmod(lower, 2.0f) != 0 ? lower : lower + 1; break;
+	}
+	return scaled / subpixels;
+}
+
 int GPURenderState::vs_param(uint32_t input, uint32_t param_mask) const {
 	uint32_t semantic = ps_input_cntl[input] & 0xFF;
 	for (int p = 0; p < 32; p++) {

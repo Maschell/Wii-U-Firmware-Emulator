@@ -17,6 +17,7 @@
 	F(vkGetPhysicalDeviceQueueFamilyProperties) \
 	F(vkGetPhysicalDeviceMemoryProperties) \
 	F(vkGetPhysicalDeviceFormatProperties) \
+	F(vkEnumerateDeviceExtensionProperties) \
 	F(vkCreateDevice) \
 	F(vkGetDeviceProcAddr)
 
@@ -79,7 +80,8 @@
 
 // A Vulkan 1.3 device with one graphics queue and the function pointers to
 // use it. The features that the GPU renderer needs (dynamic rendering, depth
-// clamp, independent blend) are required.
+// clamp, independent blend) are required. VK_EXT_depth_clamp_control and
+// VK_EXT_depth_range_unrestricted are enabled if the device has them.
 class VulkanDevice {
 public:
 	VulkanDevice();
@@ -108,6 +110,8 @@ public:
 	uint32_t queue_family;
 	VkPhysicalDeviceProperties properties;
 	VkPhysicalDeviceMemoryProperties memory_properties;
+	bool depth_clamp_control; // VK_EXT_depth_clamp_control is enabled
+	bool depth_range_unrestricted; // VK_EXT_depth_range_unrestricted is enabled
 
 private:
 	void *library;

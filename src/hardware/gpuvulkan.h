@@ -164,6 +164,8 @@ private:
 	VkSampler sampler(const uint32_t *regs, uint32_t index);
 	bool build_indices(const uint32_t *regs, const Draw &draw, uint32_t prim, std::vector<uint32_t> &indices);
 	Program *program(const uint32_t *regs, const GPUShaderTranslator::Config &config);
+	// Depth clamp range of the pipeline if it is not 0 - 1
+	bool depth_clamp_range(const GPURenderState &state, VkDepthClampRangeEXT *range);
 	VkPipeline pipeline(Program *program, const GPUShaderTranslator::Config &config, const Surface *const *colors,
 		const Surface *depth, bool rect);
 
