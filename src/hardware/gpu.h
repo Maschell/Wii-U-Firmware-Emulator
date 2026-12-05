@@ -426,24 +426,28 @@ private:
 };
 
 
-// HDP_MAP_BASE:
-//   23 -  0: address >> 8
-// 
-// HDP_MAP_END:
-//   23 -  0: address >> 8
-// 
-// HDP_INPUT_ADDR:
-//   27 -  0: address >> 8
-// 	 
+// Tiling aperture handles of the HDP. The CPU sees a surface linearly through
+// a window of the aperture (physical 0xD0000000), the HDP translates each
+// access into the tiled surface. Register meanings [RE tcl.rpl
+// TCLAllocTilingAperture 0x0200D9FC (debug), called by gx2.rpl
+// GX2AllocateTilingApertureEx 0x020610B4 with the AddrLib surface info]:
+//
+// HDP_MAP_BASE: offset of the window in the aperture >> 8
+// HDP_MAP_END: offset of the last byte of the window >> 8 (TCL makes it
+//   at least MAP_BASE + 1)
+// HDP_INPUT_ADDR: physical address of the surface >> 8, with the pipe/bank
+//   swizzle in bits 0-2 (GX2 XORs it into the address)
 // HDP_CONFIG:
-//   16 -  7: bytes per pixel (log)
-//    6 -  5: swap mode
-//    4 -  0: tile mode << 1
-// 
+//    9 -  7: bytes per element: 0 = 1, 1 = 2, 2 = 4, 3 = 8, 4 = 16
+//    6 -  5: endian swap (GX2 endian mode through a table that maps 0-3 to
+//            0-3 in tcl.rpl debug and retail; GX2 maps mode 3 to 0)
+//    4 -  1: tile mode (ARRAY_MODE)
 // HDP_DIMENSIONS:
-//   29 -  8: image mask
-//    7 -  0: row mask
-
+//   29 - 10: number of 8x8 element tiles of the surface - 1
+//    9 -  0: pitch in 8 element tiles - 1
+//
+// TCL reads MAP_BASE back to free a window (TCLFreeTilingAperture
+// 0x0200DD28).
 class HDPHandle {
 public:
 	enum Register {
@@ -459,7 +463,15 @@ public:
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
 	
-	bool check(uint32_t addr);
+	// offset: offset in the aperture
+	bool check(uint32_t offset);
+	
+	// Physical address of the byte at the given offset in the aperture, or
+	// false if it lies outside of the surface
+	bool translate(const GPUTiling *tiling, uint32_t offset, uint32_t *address);
+	
+	uint32_t bytes_per_element();
+	uint32_t swap_mode();
 	
 private:
 	uint32_t map_base;
@@ -482,9 +494,14 @@ public:
 		HDP_HANDLE_START = 0xC202C10,
 		HDP_HANDLE_END = 0xC202F10,
 		
+		// TCL manages 0x20000000 bytes of aperture from 0xD0000000 [RE
+		// tcl.rpl, HEAPF init after the handles are cleared]. Only the
+		// first 32 MB are decoded here.
 		HDP_TILING_START = 0xD0000000,
 		HDP_TILING_END = 0xD2000000
 	};
+	
+	HDPController(PhysicalMemory *physmem, const GPUTiling *tiling);
 	
 	void reset();
 	
@@ -492,9 +509,19 @@ public:
 	void write(uint32_t addr, uint32_t value);
 	
 private:
-	HDPHandle *find_handle(uint32_t addr);
+	HDPHandle *find_handle(uint32_t offset);
+	uint32_t swap(uint32_t value, uint32_t mode);
+	void report_unmapped(const char *access, uint32_t addr);
+	
+	PhysicalMemory *physmem;
+	const GPUTiling *tiling;
 	
 	HDPHandle handles[32];
+	
+	// An access outside of every window is reported only once: programs
+	// access the aperture in tight loops, and a warning per access floods
+	// the log under the GPU lock and starves the ARM thread.
+	bool unmapped_reported;
 };
 
 

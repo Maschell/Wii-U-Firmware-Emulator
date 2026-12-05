@@ -1044,9 +1044,21 @@ void DMAController::write(uint32_t addr, uint32_t value) {
 }
 
 
-void HDPHandle::reset() {}
+void HDPHandle::reset() {
+	map_base = 0;
+	map_end = 0;
+	input_addr = 0;
+	config = 0;
+	dimensions = 0;
+}
 
+// [V] The registers read back as written. TCL relies on it for MAP_BASE.
 uint32_t HDPHandle::read(uint32_t addr) {
+	if (addr == HDP_MAP_BASE) return map_base;
+	if (addr == HDP_MAP_END) return map_end;
+	if (addr == HDP_INPUT_ADDR) return input_addr;
+	if (addr == HDP_CONFIG) return config;
+	if (addr == HDP_DIMENSIONS) return dimensions;
 	Logger::warning("Unknown hdp handle read: 0x%X", addr);
 	return 0;
 }
@@ -1062,15 +1074,59 @@ void HDPHandle::write(uint32_t addr, uint32_t value) {
 	}
 }
 
-bool HDPHandle::check(uint32_t addr) {
-	return map_base != map_end && addr >= map_base && addr <= map_end;
+bool HDPHandle::check(uint32_t offset) {
+	uint32_t block = offset >> 8;
+	return map_base != map_end && block >= map_base && block <= map_end;
 }
 
+uint32_t HDPHandle::bytes_per_element() {
+	return 1 << ((config >> 7) & 7);
+}
+
+uint32_t HDPHandle::swap_mode() {
+	return (config >> 5) & 3;
+}
+
+// [V] The window shows the surface row by row with the pitch of
+// HDP_DIMENSIONS: TCL allocates pitch * height * bytes per element for it.
+// The micro tile order is that of a displayable surface (HDP_CONFIG has no
+// field for it), the same that the texture units use for thin surfaces here.
+bool HDPHandle::translate(const GPUTiling *tiling, uint32_t offset, uint32_t *address) {
+	uint32_t bytes = bytes_per_element();
+	uint32_t pitch_tiles = (dimensions & 0x3FF) + 1;
+	uint32_t tiles = ((dimensions >> 10) & 0xFFFFF) + 1;
+	
+	GPUTiling::Surface surface;
+	surface.base = input_addr << 8;
+	surface.pitch = pitch_tiles * 8;
+	surface.height = tiles / pitch_tiles * 8;
+	surface.bpp = bytes * 8;
+	surface.tile_mode = (config >> 1) & 0xF;
+	surface.tile_type = GPUTiling::TILE_DISPLAYABLE;
+	
+	uint32_t linear = offset - (map_base << 8);
+	uint32_t element = linear / bytes;
+	uint32_t x = element % surface.pitch;
+	uint32_t y = element / surface.pitch;
+	if (y >= surface.height) {
+		return false;
+	}
+	
+	*address = tiling->address(surface, x, y) + linear % bytes;
+	return true;
+}
+
+
+HDPController::HDPController(PhysicalMemory *physmem, const GPUTiling *tiling) {
+	this->physmem = physmem;
+	this->tiling = tiling;
+}
 
 void HDPController::reset() {
 	for (int i = 0; i < 32; i++) {
 		handles[i].reset();
 	}
+	unmapped_reported = false;
 }
 
 uint32_t HDPController::read(uint32_t addr) {
@@ -1079,13 +1135,21 @@ uint32_t HDPController::read(uint32_t addr) {
 		return handles[addr / 0x18].read(addr % 0x18);
 	}
 	else if (HDP_TILING_START <= addr && addr < HDP_TILING_END) {
-		HDPHandle *handle = find_handle(addr - HDP_TILING_START);
+		uint32_t offset = addr - HDP_TILING_START;
+		HDPHandle *handle = find_handle(offset);
 		if (!handle) {
+			report_unmapped("read", addr);
 			return 0;
 		}
 		
-		Logger::warning("Tiling aperture not implemented");
-		return 0;
+		uint32_t value = 0;
+		for (int i = 0; i < 4; i++) {
+			uint32_t target;
+			if (handle->translate(tiling, offset + i, &target)) {
+				value |= physmem->read<uint8_t>(target) << (24 - i * 8);
+			}
+		}
+		return swap(value, handle->swap_mode());
 	}
 	Logger::warning("Unknown hdp read: 0x%X", addr);
 	return 0;
@@ -1096,14 +1160,52 @@ void HDPController::write(uint32_t addr, uint32_t value) {
 		addr -= HDP_HANDLE_START;
 		handles[addr / 0x18].write(addr % 0x18, value);
 	}
+	else if (HDP_TILING_START <= addr && addr < HDP_TILING_END) {
+		uint32_t offset = addr - HDP_TILING_START;
+		HDPHandle *handle = find_handle(offset);
+		if (!handle) {
+			report_unmapped("write", addr);
+			return;
+		}
+		
+		value = swap(value, handle->swap_mode());
+		for (int i = 0; i < 4; i++) {
+			uint32_t target;
+			if (handle->translate(tiling, offset + i, &target)) {
+				physmem->write<uint8_t>(target, value >> (24 - i * 8));
+			}
+		}
+	}
 	else {
 		Logger::warning("Unknown hdp write: 0x%X (0x%08X)", addr, value);
 	}
 }
 
-HDPHandle *HDPController::find_handle(uint32_t addr) {
+// Endian swap of the data between the CPU and the surface. The CPU writes
+// big endian, the bytes go to the aperture offsets in the order of the bus.
+// [R] radeon (r600 ENDIAN_*, linux r600d.h): 0 none, 1 8in16, 2 8in32,
+// 3 8in64; [V] that the HDP uses the same coding. GX2 only uses 0-2 [RE
+// GX2AllocateTilingApertureEx], 8in64 is not emulated.
+uint32_t HDPController::swap(uint32_t value, uint32_t mode) {
+	if (mode == 1) {
+		return ((value & 0xFF00FF00) >> 8) | ((value & 0x00FF00FF) << 8);
+	}
+	if (mode == 2) {
+		return Endian::swap32(value);
+	}
+	return value;
+}
+
+void HDPController::report_unmapped(const char *access, uint32_t addr) {
+	if (!unmapped_reported) {
+		Logger::warning("HDP tiling aperture %s outside of every window: 0x%X (further ones are not reported)", access, addr);
+		unmapped_reported = true;
+	}
+}
+
+HDPHandle *HDPController::find_handle(uint32_t offset) {
 	for (int i = 0; i < 32; i++) {
-		if (handles[i].check(addr)) {
+		if (handles[i].check(offset)) {
 			return &handles[i];
 		}
 	}
@@ -1196,7 +1298,8 @@ GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock, cons
 	dc0("TV"),
 	dc1("DRC"),
 	cp(physmem, clock, &tiling, backend),
-	dma(physmem)
+	dma(physmem),
+	hdp(physmem, &tiling)
 {
 	this->physmem = physmem;
 	this->clock = clock;
