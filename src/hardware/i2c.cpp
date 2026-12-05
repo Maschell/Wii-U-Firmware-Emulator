@@ -110,6 +110,20 @@ void HDMIController::write(int slave, Buffer data) {
 		uint8_t value = data.get()[1];
 		if (slave == 0x38 && cmd == 0x07) reset();
 		else if (slave == 0x38 && cmd == 0x98) {} // Interrupt control
+		else if (slave == 0x38 && cmd == 0x11) {
+			// [RE] tve.rpl FUN_02017148 (TVE mode set, analog output): writes
+			// 0x95 here and then polls 0x96 without a timeout until the bits
+			// 0x14 are set; the only other write (FUN_02017668, 0x04) is not
+			// waited for. [V] the bits 0x04 and 0x10 of this register start
+			// something that reports completion in the same bits of 0x96;
+			// completion is immediate (no timing known).
+			interrupt_info[6] |= value & 0x14;
+		}
+		else if (slave == 0x38 && cmd == 0x96) {
+			// [RE] FUN_02017148 writes the value it read back after the poll.
+			// [V] write 1 to clear, as for an interrupt status register.
+			interrupt_info[6] &= ~value;
+		}
 		else if (slave == 0x3D && cmd == 0x89) {
 			interrupt_info[0] |= 0x10;
 		}
