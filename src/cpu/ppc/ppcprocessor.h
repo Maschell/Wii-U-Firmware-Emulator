@@ -98,7 +98,7 @@ public:
 	void invalidateCode(uint32_t addr);
 	void invalidateTranslations();
 	
-	void step();
+	JIT_ABI void step();
 	void reset();
 	
 	PPCCore core;

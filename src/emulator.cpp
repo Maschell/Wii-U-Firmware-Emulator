@@ -140,5 +140,10 @@ void Emulator::printStatus(double seconds) {
 		line += StringUtils::format(" instrs=%i", ppc[i].instrsExecuted);
 		#endif
 	}
+	// Emulated time (EmulatedClock): compared with the wall clock it shows
+	// how fast the emulation runs (1000 ms per second is real time)
+	line += StringUtils::format(
+		" | clock %ims", (int)(hardware.clock.now() * 1000 / EmulatedClock::FREQUENCY)
+	);
 	Sys::out->write("%s\n", line);
 }

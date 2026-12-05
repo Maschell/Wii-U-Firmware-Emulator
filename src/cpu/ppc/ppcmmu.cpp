@@ -5,36 +5,22 @@
 PPCMMU::PPCMMU(PhysicalMemory *physmem, PPCCore *core) {
 	this->physmem = physmem;
 	this->core = core;
+	
+	BATResult invalid = {0, BAT_NO_MATCH}; // generation 0 is never current
+	batResults.assign(3 * 2 * 0x8000, invalid);
 }
 
 void PPCMMU::reset() {
 	cache.reset();
 }
 
-bool PPCMMU::translate(uint32_t *addr, MemoryAccess type, bool supervisor) {
-	if (!translateVirtual(addr, type, supervisor)) {
-		return false;
-	}
-	translatePhysical(addr);
-	return true;
-}
-
-void PPCMMU::translatePhysical(uint32_t *addr) {
-	if (*addr >= 0xFFE00000) {
-		*addr = *addr - 0xFFE00000 + 0x08000000;
-	}
-}
-
-bool PPCMMU::translateVirtual(uint32_t *addr, MemoryAccess type, bool supervisor) {
+// Translation is enabled and the address missed the MMUCache
+bool PPCMMU::translateUncached(uint32_t *addr, MemoryAccess type, bool supervisor) {
 	if (type == MemoryAccess::Instruction) {
-		if (!(core->msr & 0x20)) return true;
-		if (cache.translate(addr, type, supervisor)) return true;
-		if (translateBAT(addr, PPCCore::IBAT0U, type, supervisor)) return true;
+		if (translateBATCached(addr, PPCCore::IBAT0U, type, supervisor)) return true;
 	}
 	else {
-		if (!(core->msr & 0x10)) return true;
-		if (cache.translate(addr, type, supervisor)) return true;
-		if (translateBAT(addr, PPCCore::DBAT0U, type, supervisor)) return true;
+		if (translateBATCached(addr, PPCCore::DBAT0U, type, supervisor)) return true;
 	}
 	
 	uint32_t segment = core->sr[*addr >> 28];
@@ -54,6 +40,25 @@ bool PPCMMU::translateVirtual(uint32_t *addr, MemoryAccess type, bool supervisor
 	}
 	
 	return false;
+}
+
+bool PPCMMU::translateBATCached(uint32_t *addr, int bat, MemoryAccess type, bool supervisor) {
+	BATResult &result = batResults[((int)type * 2 + supervisor) * 0x8000 + (*addr >> 17)];
+	if (result.generation != cache.generation) {
+		bool found = translateBAT(addr, bat, type, supervisor);
+		result.block = found ? *addr >> 17 : BAT_NO_MATCH;
+		result.generation = cache.generation;
+		return found;
+	}
+	
+	if (result.block == BAT_NO_MATCH) {
+		return false;
+	}
+	
+	// The same as translateBAT
+	cache.update(type, supervisor, *addr, result.block << 17, 0x1FFFF);
+	*addr = (*addr & 0x1FFFF) | (result.block << 17);
+	return true;
 }
 
 bool PPCMMU::translateBAT(uint32_t *addr, int bat, MemoryAccess type, bool supervisor) {

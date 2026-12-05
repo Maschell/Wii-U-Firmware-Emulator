@@ -3,6 +3,8 @@
 
 #include "config.h"
 
+#include "common/platform.h"
+
 #include <vector>
 #include <thread>
 #include <cstdint>
@@ -38,7 +40,11 @@ public:
 	static thread_local Processor *current;
 	
 	virtual void reset() = 0;
-	virtual void step() = 0;
+	// Executes one instruction. System V ABI (JIT_ABI) like the generated
+	// code it calls: with the Microsoft ABI GCC would save and restore
+	// XMM6-15 around every call into the JIT, i.e. on every instruction.
+	// The switch now happens once, when the thread enters mainLoop.
+	virtual JIT_ABI void step() = 0;
 
 	#if BREAKPOINTS
 	bool isBreakpoint(uint32_t addr);
@@ -62,18 +68,36 @@ protected:
 	Hardware *hardware;
 	int index;
 	
+	// Called for every instruction / memory access: the list is only
+	// searched if the debugger has set a breakpoint or watchpoint
 	#if BREAKPOINTS
-	void checkBreakpoints(uint32_t addr);
+	void checkBreakpoints(uint32_t addr) {
+		if (!breakpoints.empty()) {
+			checkBreakpointList(addr);
+		}
+	}
 	#endif
 	
 	#if WATCHPOINTS
-	void checkWatchpoints(bool write, bool virt, uint32_t addr, int size);
+	void checkWatchpoints(bool write, bool virt, uint32_t addr, int size) {
+		if (!watchpoints[write][virt].empty()) {
+			checkWatchpointList(write, virt, addr, size);
+		}
+	}
 	#endif
 
 private:
+	#if BREAKPOINTS
+	void checkBreakpointList(uint32_t addr);
+	#endif
+	
+	#if WATCHPOINTS
+	void checkWatchpointList(bool write, bool virt, uint32_t addr, int size);
+	#endif
+	
 	static void threadFunc(Processor *cpu);
 	
-	void mainLoop();
+	JIT_ABI void mainLoop();
 	
 	std::thread thread;
 	bool threaded;

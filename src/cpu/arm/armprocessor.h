@@ -74,7 +74,7 @@ public:
 	}
 	
 	void reset();
-	void step();
+	JIT_ABI void step();
 	
 	bool coprocessorRead(int coproc, int opc, uint32_t *value, int rn, int rm, int type);
 	bool coprocessorWrite(int coproc, int opc, uint32_t value, int rn, int rm, int type);

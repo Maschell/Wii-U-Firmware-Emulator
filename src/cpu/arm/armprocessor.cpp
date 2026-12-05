@@ -213,6 +213,7 @@ bool ARMProcessor::coprocessorWrite(int coproc, int opc, uint32_t value, int rn,
 		else if (rn == 2) { // Translation table base
 			if (type == 0) {
 				core.ttbr = value;
+				mmu.changeTable();
 				return true;
 			}
 		}

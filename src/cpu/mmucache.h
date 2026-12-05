@@ -22,7 +22,26 @@ public:
 	void invalidate();
 	void update(MemoryAccess type, bool supervisor, uint32_t vaddr, uint32_t paddr, uint32_t mask);
 	
-	bool translate(uint32_t *addr, MemoryAccess type, bool supervisor);
+	// Called on every instruction fetch and memory access (inline)
+	bool translate(uint32_t *addr, MemoryAccess type, bool supervisor) {
+		int index = (int)type * 2 + supervisor;
+		uint32_t mask = entries[index].mask;
+		if ((*addr & ~mask) == entries[index].vaddr) {
+			*addr = (*addr & mask) | entries[index].paddr;
+			#if STATS
+			hits++;
+			#endif
+			return true;
+		}
+		#if STATS
+		misses++;
+		#endif
+		return false;
+	}
+	
+	// Incremented by every invalidate(): lets other translation caches
+	// (PPCMMU::translateBATCached) drop their entries at the same time
+	uint64_t generation;
 	
 	#if STATS
 	uint64_t hits;

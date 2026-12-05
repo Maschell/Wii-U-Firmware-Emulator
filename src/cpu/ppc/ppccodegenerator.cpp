@@ -34,6 +34,16 @@ JIT_ABI void executeInstr(PPCProcessor *cpu, PPCInstruction instr) {
 	instr.execute(cpu);
 }
 
+// An instruction without fast path whose interpreter function was looked
+// up when the page was translated (decode at run time is skipped)
+JIT_ABI void executeFunc(PPCProcessor *cpu, PPCInstruction instr, PPCInstrFunc func) {
+	#if STATS
+	cpu->jit.instrsExecuted--;
+	#endif
+	
+	func(&instr, cpu);
+}
+
 JIT_ABI void throwInstr(PPCProcessor *cpu, PPCInstruction instr) {
 	runtime_error("PPC instruction: 0x%08X (at 0x%08X)", instr.value, cpu->core.pc);
 }
@@ -364,8 +374,17 @@ void PPCCodeGenerator::generateError(PPCInstruction instr) {
 }
 
 void PPCCodeGenerator::generateUnimplemented(PPCInstruction instr) {
+	PPCInstrFunc func = instr.decode();
 	generator.movImm32(RSI, instr.value);
-	generator.jumpAbs(RAX, (uint64_t)executeInstr);
+	if (func && !instr.isFloatingPoint()) {
+		// Same as PPCInstruction::execute: only floating point
+		// instructions depend on MSR[FP]
+		generator.movImm64(RDX, (uint64_t)func);
+		generator.jumpAbs(RAX, (uint64_t)executeFunc);
+	}
+	else {
+		generator.jumpAbs(RAX, (uint64_t)executeInstr);
+	}
 }
 
 template <class T>

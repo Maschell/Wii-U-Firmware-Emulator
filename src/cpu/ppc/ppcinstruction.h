@@ -5,6 +5,9 @@
 
 
 class PPCProcessor;
+struct PPCInstruction;
+
+typedef void (*PPCInstrFunc)(PPCInstruction *instr, PPCProcessor *cpu);
 
 struct PPCInstruction {
 	uint32_t value;
@@ -71,5 +74,8 @@ struct PPCInstruction {
 	inline int psx_w() { return (value >> 10) & 1; }
 	inline int psx_i() { return (value >> 7) & 7; }
 	
+	// Uses the floating point registers (needs MSR[FP])
+	bool isFloatingPoint();
+	PPCInstrFunc decode();
 	void execute(PPCProcessor *cpu);
 };

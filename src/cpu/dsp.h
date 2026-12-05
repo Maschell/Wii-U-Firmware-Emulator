@@ -160,7 +160,7 @@ public:
 	DSPInterpreter(Emulator *emulator);
 	
 	void reset();
-	void step();
+	JIT_ABI void step();
 
 	uint16_t readreg(int reg);
 

@@ -81,7 +81,7 @@ void Processor::mainLoop() {
 }
 
 #if BREAKPOINTS
-void Processor::checkBreakpoints(uint32_t pc) {
+void Processor::checkBreakpointList(uint32_t pc) {
 	if (isBreakpoint(pc)) {
 		Sys::out->write("Breakpoint hit at 0x%X\n", pc);
 		
@@ -109,7 +109,7 @@ void Processor::removeBreakpoint(uint32_t addr) {
 #endif
 
 #if WATCHPOINTS
-void Processor::checkWatchpoints(bool write, bool virt, uint32_t addr, int length) {
+void Processor::checkWatchpointList(bool write, bool virt, uint32_t addr, int length) {
 	if (isWatchpoint(write, virt, addr, length)) {
 		Sys::out->write(
 			"Watchpoint (%s) hit at %s address 0x%X\n",
