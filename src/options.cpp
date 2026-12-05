@@ -73,8 +73,11 @@ bool Options::parse(int argc, const char *argv[]) {
 		else if (strcmp(arg, "--coldboot") == 0 && hasValue) {
 			coldbootTitle = argv[++i];
 			if (coldbootTitle != "menu" && coldbootTitle != "hs") {
-				if (coldbootTitle.size() != 16 || coldbootTitle.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
-				coldbootTitleId = strtoull(coldbootTitle.c_str(), nullptr, 16);
+				// 0005001010040200 or 00050010-10040200
+				std::string hex = coldbootTitle;
+				if (hex.size() == 17 && hex[8] == '-') hex.erase(8, 1);
+				if (hex.size() != 16 || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+				coldbootTitleId = strtoull(hex.c_str(), nullptr, 16);
 			}
 		}
 		else {
@@ -156,7 +159,12 @@ void Options::printUsage(const char *program) {
 		"    --replace-rpx <name>=<file>\n"
 		"                           debug aid (HLE): the RPX <name> of the foreground\n"
 		"                           application is read from <file> (safe.rpx=t.rpx\n"
-		"                           runs t.rpx in place of Health & Safety)\n",
+		"                           runs t.rpx in place of Health & Safety)\n"
+		"    --coldboot menu|hs|<title id>\n"
+		"                           debug aid (HLE): IOS-MCP boots this title instead\n"
+		"                           of default_title_id of system.xml; menu and hs\n"
+		"                           keep the region of system.xml, a title id has 16\n"
+		"                           hex digits (0005001010040200 or 00050010-10040200)\n",
 		std::string(program)
 	);
 }

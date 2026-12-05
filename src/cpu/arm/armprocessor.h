@@ -10,7 +10,7 @@
 #include "logger.h"
 #include "enum.h"
 #include "config.h"
-#include "common/buffer.h"
+#include "hacks/armhacks.h"
 
 #include <cstdint>
 
@@ -115,8 +115,6 @@ private:
 	void updateTimer();
 	
 	void checkDebugPoints();
-	void replaceLoadFile();
-	void overrideColdbootTitle();
 	void checkInterrupts();
 	
 	int timer;
@@ -125,6 +123,6 @@ private:
 	FileLogger console;
 	FileLogger syslog;
 
-	// --replace-rpx: the file, read again whenever the loader starts at pos 0
-	Buffer replacementFile;
+	// [HACK] HLE debug aids (--replace-rpx, --coldboot), off by default
+	ARMHacks hacks;
 };

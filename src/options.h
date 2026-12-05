@@ -88,13 +88,14 @@ public:
 	std::string logDir;
 
 	// --replace-rpx <name>=<file>: debug aid (HLE), IOS-MCP serves the RPX <name>
-	// of the foreground application from <file> (ARMProcessor::replaceLoadFile)
+	// of the foreground application from <file> (ARMHacks::replaceLoadFile, src/hacks)
 	std::string replaceRpxName;
 	std::string replaceRpxFile;
 
 	// --coldboot menu|hs|<title id>: debug aid (HLE), IOS-MCP boots this title
-	// instead of default_title_id of system.xml (ARMProcessor::overrideColdbootTitle).
-	// coldbootTitleId is only used for a title id (16 hex digits).
+	// instead of default_title_id of system.xml (ARMHacks::overrideColdbootTitle, src/hacks).
+	// coldbootTitleId is only used for a title id (16 hex digits, optionally
+	// with a '-' after the first 8, as in 00050010-10040200).
 	std::string coldbootTitle;
 	uint64_t coldbootTitleId;
 };
