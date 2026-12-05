@@ -21,6 +21,7 @@ Options::Options() {
 	window = false;
 	gpuBackend = "sw";
 	rtcPowerLoss = false;
+	coldbootTitleId = 0;
 }
 
 bool Options::parse(int argc, const char *argv[]) {
@@ -61,6 +62,20 @@ bool Options::parse(int argc, const char *argv[]) {
 		else if (strcmp(arg, "--rtc-power-loss") == 0) rtcPowerLoss = true;
 		else if (strcmp(arg, "--otp") == 0 && hasValue) {
 			otpFile = argv[++i];
+		}
+		else if (strcmp(arg, "--replace-rpx") == 0 && hasValue) {
+			std::string value = argv[++i];
+			size_t sep = value.find('=');
+			if (sep == std::string::npos || sep == 0 || sep + 1 == value.size()) return false;
+			replaceRpxName = value.substr(0, sep);
+			replaceRpxFile = value.substr(sep + 1);
+		}
+		else if (strcmp(arg, "--coldboot") == 0 && hasValue) {
+			coldbootTitle = argv[++i];
+			if (coldbootTitle != "menu" && coldbootTitle != "hs") {
+				if (coldbootTitle.size() != 16 || coldbootTitle.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+				coldbootTitleId = strtoull(coldbootTitle.c_str(), nullptr, 16);
+			}
 		}
 		else {
 			return false;
@@ -137,7 +152,11 @@ void Options::printUsage(const char *program) {
 		"                           keyboard drives the GamePad (Windows only)\n"
 		"    --rtc-power-loss       the RTC lost its battery power before this power\n"
 		"                           on (boot0 then loads boot1 from the SD card)\n"
-		"    --otp <file>           the console's OTP (default <console>/otp.bin)\n",
+		"    --otp <file>           the console's OTP (default <console>/otp.bin)\n"
+		"    --replace-rpx <name>=<file>\n"
+		"                           debug aid (HLE): the RPX <name> of the foreground\n"
+		"                           application is read from <file> (safe.rpx=t.rpx\n"
+		"                           runs t.rpx in place of Health & Safety)\n",
 		std::string(program)
 	);
 }

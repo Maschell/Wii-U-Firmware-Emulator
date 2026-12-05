@@ -6,10 +6,24 @@
 #include "strings.h"
 
 #include "common/exceptions.h"
+#include "common/fileutils.h"
 #include "common/logger.h"
 #include "common/sys.h"
 
+#include <algorithm>
 #include <cstring>
+
+
+// MCP_LoadFile in IOS-MCP (IOSU 5.5.x, [R] MochaPayload), see replaceLoadFile
+static const uint32_t MCP_LOAD_FILE = 0x0501CAA8;
+
+// Readers of the default title id in IOS-MCP (IOSU 5.5.x, [RE] watchpoint on
+// MCP_DEFAULT_TITLE_ID), see overrideColdbootTitle
+static const uint32_t MCP_READ_DEFAULT_TITLE_1 = 0x0501E41C;
+static const uint32_t MCP_READ_DEFAULT_TITLE_2 = 0x0502D3A0;
+
+// default_title_id of /sys/config/system.xml in the data of IOS-MCP (64 bit)
+static const uint32_t MCP_DEFAULT_TITLE_ID = 0x050B817C;
 
 
 ARMProcessor::ARMProcessor(Emulator *emulator) :
@@ -93,6 +107,111 @@ void ARMProcessor::step() {
 	#endif
 }
 
+// [HACK] Debug aid (HLE), only active with
+// --replace-rpx <name>=<file>: the IOS-MCP file loader serves the RPX <name>
+// of the foreground application from a host file, so a test program can run
+// in place of, for example, Health & Safety (safe.rpx) without installing it.
+// Same place as the RPX redirection of MochaPayload ([R] Mocha ios_mcp
+// mcp_loadfile.c): MCP_LoadFile at 0x0501CAA8 (Thumb, IOSU 5.5.x) handles
+// the load file ioctl. Its argument is the IPC message; the request (ioctl
+// buffer_in) has the read position at 0x10, the Cafe OS process id at 0x18
+// and the file name at 0x28. The data goes into buffer_io, at most
+// length_io bytes, and the function returns the number of bytes read.
+void ARMProcessor::replaceLoadFile() {
+	const std::string &name = emulator->options.replaceRpxName;
+
+	uint32_t msg = core.regs[ARMCore::R0];
+	if (!mmu.translate(&msg, MemoryAccess::DataRead, true)) return;
+	uint32_t request = physmem->read<uint32_t>(msg + 0x28);
+	uint32_t output = physmem->read<uint32_t>(msg + 0x30);
+	uint32_t length = physmem->read<uint32_t>(msg + 0x34);
+	if (!mmu.translate(&request, MemoryAccess::DataRead, true)) return;
+
+	uint32_t pos = physmem->read<uint32_t>(request + 0x10);
+	uint32_t pid = physmem->read<uint32_t>(request + 0x18);
+	std::string file = physmem->read<std::string>(request + 0x28);
+	if (pid != 7 || file != name) return; // 7 = foreground application
+
+	if (pos == 0 || replacementFile.size() == 0) {
+		replacementFile = FileUtils::load(emulator->options.replaceRpxFile);
+	}
+
+	uint32_t size = 0;
+	if (pos < replacementFile.size()) {
+		size = std::min<uint32_t>(length, replacementFile.size() - pos);
+	}
+	for (uint32_t done = 0; done < size;) {
+		// The output buffer is virtual memory of IOS-MCP: copy page by page
+		uint32_t addr = output + done;
+		uint32_t chunk = std::min<uint32_t>(size - done, 0x1000 - (addr & 0xFFF));
+		if (!mmu.translate(&addr, MemoryAccess::DataWrite, true)) {
+			Logger::warning("--replace-rpx: output buffer 0x%08X not mapped", output + done);
+			return;
+		}
+		physmem->write(addr, replacementFile.get() + pos + done, chunk);
+		done += chunk;
+	}
+
+	Logger::info(
+		"--replace-rpx: %s at 0x%X: 0x%X bytes from %s", file.c_str(), pos, size,
+		emulator->options.replaceRpxFile.c_str()
+	);
+
+	// Return from MCP_LoadFile with the number of bytes read
+	uint32_t lr = core.regs[ARMCore::LR];
+	core.regs[ARMCore::R0] = size;
+	core.setThumb(lr & 1);
+	core.regs[ARMCore::PC] = lr & ~1;
+}
+
+// [HACK] Debug aid (HLE), only active with
+// --coldboot <title>: the title that IOS-MCP boots is changed without editing
+// /sys/config/system.xml, to switch quickly between the Wii U Menu and Health
+// & Safety (Aroma). Same patch as [R] PayloadFromRPX instant_patches.c, which
+// writes the title id to 0x050B817C of IOS-MCP. [RE] (watchpoint, IOSU 5.5.x):
+// IOS-MCP parses system.xml byte by byte into its data (0x0503C8B8, default_os_id
+// at 0x050B8174, default_title_id at 0x050B817C, big endian 64 bit) and reads
+// the title id afterwards at 0x0501E41C (LR 0x050424E7) and at 0x0502D3A0
+// (LR 0x0502B8A3). Before each of these reads the value is overwritten.
+// "menu" and "hs" keep the region of the title in system.xml (Wii U Menu
+// 00050010-1004x000, Health & Safety 00050010-1004Ex00, x = region).
+void ARMProcessor::overrideColdbootTitle() {
+	const Options &options = emulator->options;
+
+	uint32_t addr = MCP_DEFAULT_TITLE_ID;
+	if (!mmu.translate(&addr, MemoryAccess::DataWrite, true)) {
+		Logger::warning("--coldboot: default title id 0x%08X not mapped", MCP_DEFAULT_TITLE_ID);
+		return;
+	}
+	uint32_t high = physmem->read<uint32_t>(addr);
+	uint32_t low = physmem->read<uint32_t>(addr + 4);
+
+	uint64_t title = options.coldbootTitleId;
+	if (options.coldbootTitle == "menu" || options.coldbootTitle == "hs") {
+		uint32_t base = low & ~0xF00;
+		if (high != 0x00050010 || (base != 0x10040000 && base != 0x1004E000)) {
+			Logger::warning(
+				"--coldboot %s: the title in system.xml (%08X-%08X) is neither the Wii U Menu nor Health & Safety, its region is unknown",
+				options.coldbootTitle.c_str(), high, low
+			);
+			return;
+		}
+		uint32_t region = low & 0xF00;
+		uint32_t id = options.coldbootTitle == "menu" ? 0x10040000 : 0x1004E000;
+		title = 0x0005001000000000ULL | id | region;
+	}
+
+	uint32_t newHigh = title >> 32;
+	uint32_t newLow = (uint32_t)title;
+	if (high == newHigh && low == newLow) return;
+
+	physmem->write<uint32_t>(addr, newHigh);
+	physmem->write<uint32_t>(addr + 4, newLow);
+	Logger::info(
+		"--coldboot: default title %08X-%08X replaced by %08X-%08X", high, low, newHigh, newLow
+	);
+}
+
 void ARMProcessor::checkDebugPoints() {
 	if (core.regs[ARMCore::PC] == 0xD400AEC) {
 		std::string message = physmem->read<std::string>(core.regs[ARMCore::R0]);
@@ -135,6 +254,15 @@ void ARMProcessor::checkDebugPoints() {
 				Logger::warning("Unknown semihosting operation: %i", op);
 			}
 		}
+	}
+	else if (core.regs[ARMCore::PC] == MCP_LOAD_FILE && core.isThumb() && !emulator->options.replaceRpxFile.empty()) {
+		replaceLoadFile();
+	}
+	else if (
+		(core.regs[ARMCore::PC] == MCP_READ_DEFAULT_TITLE_1 || core.regs[ARMCore::PC] == MCP_READ_DEFAULT_TITLE_2) &&
+		core.isThumb() && !emulator->options.coldbootTitle.empty()
+	) {
+		overrideColdbootTitle();
 	}
 	#if SYSLOG
 	else if (core.regs[ARMCore::PC] == 0x5055294) {

@@ -2,6 +2,7 @@
 
 #include "common/imagefile.h"
 
+#include <cstdint>
 #include <string>
 
 
@@ -85,4 +86,15 @@ public:
 	// the scanout dumps. Default: logs, or <consoleDir>/logs if --console
 	// was given, so that several consoles can run at the same time.
 	std::string logDir;
+
+	// --replace-rpx <name>=<file>: debug aid (HLE), IOS-MCP serves the RPX <name>
+	// of the foreground application from <file> (ARMProcessor::replaceLoadFile)
+	std::string replaceRpxName;
+	std::string replaceRpxFile;
+
+	// --coldboot menu|hs|<title id>: debug aid (HLE), IOS-MCP boots this title
+	// instead of default_title_id of system.xml (ARMProcessor::overrideColdbootTitle).
+	// coldbootTitleId is only used for a title id (16 hex digits).
+	std::string coldbootTitle;
+	uint64_t coldbootTitleId;
 };

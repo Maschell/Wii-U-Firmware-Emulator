@@ -10,6 +10,7 @@
 #include "logger.h"
 #include "enum.h"
 #include "config.h"
+#include "common/buffer.h"
 
 #include <cstdint>
 
@@ -114,6 +115,8 @@ private:
 	void updateTimer();
 	
 	void checkDebugPoints();
+	void replaceLoadFile();
+	void overrideColdbootTitle();
 	void checkInterrupts();
 	
 	int timer;
@@ -121,4 +124,7 @@ private:
 	ConsoleLogger printer;
 	FileLogger console;
 	FileLogger syslog;
+
+	// --replace-rpx: the file, read again whenever the loader starts at pos 0
+	Buffer replacementFile;
 };
