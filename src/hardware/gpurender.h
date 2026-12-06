@@ -99,13 +99,18 @@ private:
 	void draw_rect(const Vertex *v0, const Vertex *v1, const Vertex *v2);
 	void rasterize();
 	void rasterize_triangle(const Triangle &triangle, Worker &worker, int row, int rows);
-	void shade_pixel(Worker &worker, int32_t x, int32_t y, float z, const float *bary, const double *weight,
-		const double *weight_linear, const Vertex *const *v, bool front);
+	void shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uint32_t coverage, const float *sample_z, const float *bary,
+		const double *weight, const double *weight_linear, const Vertex *const *v, bool front);
 
 	void setup_state();
 
-	bool depth_test(int32_t x, int32_t y, float z, bool front);
-	void write_target(const GPURenderState::Target &target, int32_t x, int32_t y, const GPUVector &color);
+	bool depth_test(int32_t x, int32_t y, uint32_t sample, float z, bool front);
+	void copy_depth(int32_t x, int32_t y);
+	void resolve_pixel(int32_t x, int32_t y);
+	void expand_pixel(int32_t x, int32_t y);
+	uint32_t alpha_to_mask(int32_t x, int32_t y, float alpha) const;
+	void write_target(const GPURenderState::Target &target, int32_t x, int32_t y, uint32_t sample, const GPUVector &color);
+	GPUVector read_target(const GPURenderState::Target &target, int32_t x, int32_t y, uint32_t sample);
 
 	void log_draw(const Draw &draw);
 	void warn_once(uint32_t key, const char *message);

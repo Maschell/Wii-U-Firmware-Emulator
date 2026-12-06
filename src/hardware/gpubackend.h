@@ -53,6 +53,12 @@ struct GPURenderState {
 		uint32_t mask; // channel write mask (CB_TARGET_MASK & CB_SHADER_MASK)
 		bool blend;
 		uint32_t blend_control;
+		uint32_t rop3; // CB_COLOR_CONTROL.ROP3, 0xCC = copy
+		uint32_t samples; // MSAA samples of the surface (PA_SC_AA_CONFIG)
+		bool fmask; // CB_COLOR*_INFO.TILE_MODE 2: fragments with FMASK and CMASK (aux buffer)
+		uint32_t fmask_base; // CB_COLOR*_FRAG
+		uint32_t cmask_base; // CB_COLOR*_TILE
+		uint32_t fmask_tile_max; // CB_COLOR*_MASK.FMASK_TILE_MAX
 	};
 
 	struct StencilFace {
@@ -72,6 +78,9 @@ struct GPURenderState {
 		uint32_t func;
 		bool clear;
 		float clear_value;
+		bool stencil_clear;
+		uint8_t stencil_clear_value;
+		bool copy; // DEPTH_COPY or STENCIL_COPY: the draw copies the buffer to color target 0
 		bool shader_z; // z comes from the pixel shader export
 		bool clamp; // z is clamped to the viewport z range (zmin, zmax)
 		float zmin;
@@ -82,6 +91,7 @@ struct GPURenderState {
 		uint32_t format;
 		uint32_t tile_mode;
 		uint32_t bpp;
+		uint32_t samples; // MSAA samples (PA_SC_AA_CONFIG)
 		bool stencil; // STENCIL_ENABLE
 		bool backface; // BACKFACE_ENABLE: back faces use the _BF fields
 		StencilFace face[2]; // front, back
@@ -101,8 +111,25 @@ struct GPURenderState {
 	// Window coordinate of a vertex snapped to the subpixel grid
 	float snap(float value) const;
 
+	// CB_COLOR_CONTROL.SPECIAL_OP [R] R6xx register reference
+	enum SpecialOp {
+		SPECIAL_NORMAL = 0,
+		SPECIAL_DISABLE = 1, // no color writes
+		SPECIAL_EXPAND_SAMPLES = 6, // GX2ExpandAAColorBuffer: every sample of target 0 written
+		SPECIAL_RESOLVE_BOX = 7 // GX2ResolveAAColorBuffer: target 0 (samples) -> target 1
+	};
+
 	Target targets[8];
 	DepthBuffer depth;
+	uint32_t special_op;
+	// MSAA: PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES, the sample positions of
+	// PA_SC_AA_SAMPLE_LOCS_MCTX / _8S_WD1_MCTX (1/16 pixel from the pixel
+	// center) and the sample masks of PA_SC_AA_MASK for the pixels of a 2x2
+	// quad (upper left, upper right, lower left, lower right)
+	uint32_t samples;
+	int sample_x[8];
+	int sample_y[8];
+	uint8_t aa_mask[4];
 	Scissor scissor; // inside of the bound surfaces
 	bool cull_front;
 	bool cull_back;
@@ -115,12 +142,21 @@ struct GPURenderState {
 	uint32_t clip_control; // PA_CL_CLIP_CNTL
 	bool poly_mode; // PA_SU_SC_MODE_CNTL.POLY_MODE: front / back faces as points (0) or lines (1)
 	uint32_t poly_type[2]; // front, back: 0 = points, 1 = lines, 2 = triangles
+	bool poly_offset[2]; // front, back: PA_SU_SC_MODE_CNTL.POLY_OFFSET_FRONT_ENABLE, _BACK_ENABLE
+	float poly_offset_scale[2]; // front, back: PA_SU_POLY_OFFSET_*_SCALE (16 = 1 times the slope)
+	float poly_offset_units[2]; // front, back: PA_SU_POLY_OFFSET_*_OFFSET
+	float poly_offset_clamp;
+	int poly_offset_bits; // -POLY_OFFSET_NEG_NUM_DB_BITS: one unit is 2^-bits
+	bool poly_offset_float; // POLY_OFFSET_DB_IS_FLOAT_FMT
 	float line_width; // pixels
 	float point_width, point_height; // pixels
 	float viewport[6];
 	bool alpha_test;
 	uint32_t alpha_func;
 	float alpha_ref;
+	bool alpha_to_mask;
+	uint32_t alpha_to_mask_offsets; // DB_ALPHA_TO_MASK.ALPHA_TO_MASK_OFFSET0-3, 2 bits each
+	bool alpha_to_mask_round; // DB_ALPHA_TO_MASK.OFFSET_ROUND
 	uint32_t ps_input_count;
 	uint32_t ps_input_cntl[32];
 	uint32_t vs_semantic[32];
@@ -147,7 +183,9 @@ private:
 //   bytes, then the 64 depth floats, then 192 unused bytes.
 // The order of the pixels inside the stencil and depth part is not measured
 // yet (a clear writes the same value everywhere): the element order of the
-// tiling is used [V].
+// tiling is used [V]. Multisampled: the samples of an element follow each
+// other, in the stencil and in the depth part (n samples: n * 64 stencil
+// bytes, then the depth values) [V console, gx2t_msaa depth_*].
 // UNORM depth rounds to nearest (0.3 -> 0x4CCD, 0x4CCCCD). The 24 bit float
 // format has a 4 bit exponent (bias 15) and a 20 bit mantissa, no sign
 // (0.3 -> 0xD33333, 0.75 -> 0xE80000).
@@ -159,7 +197,7 @@ public:
 	// Byte addresses of the depth value and of the stencil byte (0 for
 	// formats without stencil) of the element at (x, y)
 	static void address(const GPUTiling *tiling, const GPUTiling::Surface &surface, uint32_t format,
-		uint32_t x, uint32_t y, uint32_t *depth, uint32_t *stencil);
+		uint32_t x, uint32_t y, uint32_t sample, uint32_t *depth, uint32_t *stencil);
 
 	static float decode(uint32_t format, const uint8_t *data);
 	static void encode(uint32_t format, float z, uint8_t *data);

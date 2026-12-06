@@ -93,8 +93,9 @@ public:
 		float coord[4];
 		uint32_t coord_bits[4]; // the same, as raw bits (LD)
 		bool normalized[4]; // COORD_TYPE
-		bool pixel_shader; // fetched by a pixel shader (interpolated coordinates)
+		bool interpolated; // the coordinates are an unchanged interpolated pixel shader input
 		int32_t offset[3]; // texels
+		float gradients[2][4]; // SAMPLE_G*: derivatives of the coordinate in x and y
 	};
 
 	// Description of a surface in memory with its element format, as used
@@ -126,11 +127,13 @@ public:
 	// Converts one element (little endian bytes) to four values
 	static bool decode(const Element &element, const uint8_t *data, uint32_t *result);
 
-	// Converts four values (as returned by decode) to one element
-	static bool encode(const Element &element, const uint32_t *values, uint8_t *data);
+	// Converts four values (as returned by decode) to one element, as the
+	// color block writes them; blended: the values come from the blender
+	static bool encode(const Element &element, const uint32_t *values, uint8_t *data, bool blended = false);
 
-	// Texel (x, y) of a BC1-BC5 block (unsigned normalized), as floats
-	static void decode_block(uint32_t format, const uint8_t *data, uint32_t x, uint32_t y, uint32_t *result);
+	// Texel (x, y) of a BC1-BC5 block, as floats. snorm: signed BC4/BC5.
+	static void decode_block(uint32_t format, const uint8_t *data, uint32_t x, uint32_t y, uint32_t *result,
+		bool snorm = false);
 
 private:
 	struct Texture {
@@ -143,17 +146,22 @@ private:
 		uint32_t depth;
 		uint32_t base;
 		uint32_t mip_base;
+		uint32_t slice_height; // elements between two slices, 0: height
 		uint32_t base_level;
 		uint32_t last_level;
 		uint32_t base_array;
+		uint32_t samples = 1;
 		uint32_t endian;
 		uint32_t swizzle[4];
 		Element element;
 	};
 
 	bool read_texture(const uint32_t *regs, uint32_t index, Texture *texture);
+	void select_level(const Texture &texture, uint32_t level, Texture *result);
+	void sample_level(const uint32_t *regs, const TextureFetch &fetch, const Texture &texture, float u, float v,
+		uint32_t slice, bool bilinear, uint32_t *raw);
 	void read_texel(const Texture &texture, int32_t x, int32_t y, uint32_t slice, float *result);
-	void read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result);
+	void read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result, uint32_t sample = 0);
 
 	void warn_once(uint32_t key, const char *message);
 

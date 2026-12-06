@@ -58,8 +58,10 @@ public:
 	void reset();
 
 	// Runs the program at the given address. gpr holds the input registers
-	// and is changed by the program.
-	void run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports);
+	// and is changed by the program. interpolated: the first registers that
+	// hold interpolated pixel shader inputs (see TextureFetch::interpolated).
+	void run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports,
+		uint32_t interpolated = 0);
 
 private:
 	enum CFInst {
@@ -105,7 +107,9 @@ private:
 
 	// TEX_INST of a texture clause (the others: GPUTextureUnit::fetch_texture)
 	enum TexInst {
-		TEX_VTX_FETCH = 0
+		TEX_VTX_FETCH = 0,
+		TEX_SET_GRADIENTS_H = 11,
+		TEX_SET_GRADIENTS_V = 12
 	};
 
 	enum Op2 {
@@ -270,6 +274,8 @@ private:
 		int32_t loop_index;
 		GPUVector pv;
 		uint32_t ps;
+		uint64_t interpolated[2]; // GPRs that still hold an interpolated input
+		float gradients[2][4]; // SET_GRADIENTS_H, SET_GRADIENTS_V
 	};
 
 	uint64_t read64(uint32_t addr);

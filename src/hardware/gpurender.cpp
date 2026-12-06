@@ -284,7 +284,9 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 	stat_color = GPUVector{{0, 0, 0, 0}};
 	stat_vertices.clear();
 
-	bool any_target = state.depth.enabled && state.depth.write;
+	// A draw without colour output still writes depth and stencil (shadow
+	// volumes) [V console, gx2t_depthstencil shadow_*]
+	bool any_target = state.depth.enabled && (state.depth.write || state.depth.stencil || state.depth.clear || state.depth.stencil_clear);
 	for (int i = 0; i < 8; i++) any_target |= state.targets[i].enabled;
 	if (!any_target || !draw.count) return;
 
@@ -302,10 +304,10 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 		warn_once(0x0B000000, "user clip planes not implemented");
 	}
 	if ((state.clip_control >> 22) & 1) return;
-	// PA_SU_SC_MODE_CNTL: POLY_OFFSET_FRONT_ENABLE (11), POLY_OFFSET_BACK_ENABLE
-	// (12), POLY_OFFSET_PARA_ENABLE (13) [R] R6xx register reference
-	if ((regs[PA_SU_SC_MODE_CNTL / 4] >> 11) & 7) {
-		warn_once(0x0D000000, "polygon offset not implemented");
+	// PA_SU_SC_MODE_CNTL.POLY_OFFSET_PARA_ENABLE (13): polygon offset of points
+	// and lines [R] R6xx register reference
+	if ((regs[PA_SU_SC_MODE_CNTL / 4] >> 13) & 1) {
+		warn_once(0x0D000000, "polygon offset of points and lines not implemented");
 	}
 	if (prim == PRIM_POINTLIST && (regs[PA_CL_VS_OUT_CNTL / 4] & 1)) {
 		warn_once(0x0C000000, "point size from the vertex shader not implemented");
@@ -680,6 +682,37 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 		if (!front && state.cull_back) return;
 	}
 
+	// Polygon offset, one value per triangle: scale / 16 times the bigger of
+	// the depth slopes per pixel along x and y, plus offset units of 2^-bits
+	// (float formats: 2^(exponent of the biggest vertex z - 23)), limited by
+	// a non-zero clamp [V console, gx2t_depthstencil poffset_*: D16 and D24
+	// +16 steps for offset 16, D32F 16 * 2^-24 at z 0.125 .. 0.875, scale 2
+	// adds twice the x slope]
+	float z_offset = 0;
+	int face = front ? 0 : 1;
+	if (state.poly_offset[face]) {
+		double ax = v1->x - v0->x, ay = v1->y - v0->y, az = v1->z - v0->z;
+		double bx = v2->x - v0->x, by = v2->y - v0->y, bz = v2->z - v0->z;
+		double det = ax * by - bx * ay;
+		double slope = 0;
+		if (det != 0) {
+			double dzdx = (az * by - bz * ay) / det;
+			double dzdy = (ax * bz - bx * az) / det;
+			slope = std::max(std::fabs(dzdx), std::fabs(dzdy));
+		}
+		int bits = state.poly_offset_bits;
+		if (state.poly_offset_float) {
+			int exponent;
+			std::frexp(std::max({std::fabs(v0->z), std::fabs(v1->z), std::fabs(v2->z)}), &exponent);
+			bits = 24 - exponent;
+		}
+		double offset = state.poly_offset_scale[face] / 16.0 * slope + state.poly_offset_units[face] * std::ldexp(1.0, -bits);
+		float clamp = state.poly_offset_clamp;
+		if (clamp > 0) offset = std::min(offset, (double)clamp);
+		else if (clamp < 0) offset = std::max(offset, (double)clamp);
+		z_offset = (float)offset;
+	}
+
 	const Vertex *v[3] = {v0, v1, v2};
 	int order[3] = {0, 1, 2};
 	if (area < 0) {
@@ -722,23 +755,53 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 	const Vertex *ordered[4] = {v[0], v[1], v[2], provoking};
 	bool affine = v[0]->inv_w == v[1]->inv_w && v[1]->inv_w == v[2]->inv_w;
 
+	// MSAA: the samples at the positions of PA_SC_AA_SAMPLE_LOCS (1/16 pixel
+	// from the pixel center) are tested against the edges like the pixel
+	// center with one sample; PA_SC_AA_MASK masks the coverage per quad
+	// pixel. The pixel shader runs once for a pixel with covered samples,
+	// with the values at the pixel center; z is interpolated per sample [V
+	// console, gx2t_msaa edge_*, mask_*, depth_*].
+	uint32_t samples = state.samples;
+	int64_t sample_dx[8] = {0}, sample_dy[8] = {0};
+	if (samples > 1) {
+		if (scale % 16) warn_once(0x0D000000, "MSAA sample positions not on the subpixel grid");
+		for (uint32_t s = 0; s < samples; s++) {
+			sample_dx[s] = state.sample_x[s] * scale / 16;
+			sample_dy[s] = state.sample_y[s] * scale / 16;
+		}
+	}
+
 	int32_t first = y0 + ((row - y0 % rows) % rows + rows) % rows;
 	for (int32_t y = first; y < y1; y += rows) {
 		int64_t py = y * scale + center;
 		for (int32_t x = x0; x < x1; x++) {
 			int64_t px = x * scale + center;
 			int64_t w[3];
-			bool inside = true;
-			for (int i = 0; i < 3 && inside; i++) {
-				w[i] = edges[i].a * px + edges[i].b * py + edges[i].c;
-				inside = w[i] > 0 || (w[i] == 0 && edges[i].inclusive);
+			for (int i = 0; i < 3; i++) w[i] = edges[i].a * px + edges[i].b * py + edges[i].c;
+			uint32_t coverage = 0;
+			for (uint32_t s = 0; s < samples; s++) {
+				bool inside = true;
+				for (int i = 0; i < 3 && inside; i++) {
+					int64_t ws = w[i] + edges[i].a * sample_dx[s] + edges[i].b * sample_dy[s];
+					inside = ws > 0 || (ws == 0 && edges[i].inclusive);
+				}
+				if (inside) coverage |= 1 << s;
 			}
-			if (!inside) continue;
+			coverage &= state.aa_mask[(x & 1) + (y & 1) * 2];
+			if (!coverage) continue;
 
 			float bary_linear[3];
 			for (int i = 0; i < 3; i++) bary_linear[i] = (float)((double)w[i] / (double)fixed_area);
 			// Plane equation form: a constant z (a clear value) stays exact
 			float z = v[0]->z + bary_linear[1] * (v[1]->z - v[0]->z) + bary_linear[2] * (v[2]->z - v[0]->z);
+			z += z_offset;
+			float sample_z[8];
+			sample_z[0] = z;
+			for (uint32_t s = 0; s < samples && samples > 1; s++) {
+				float b1 = (float)((double)(w[1] + edges[1].a * sample_dx[s] + edges[1].b * sample_dy[s]) / (double)fixed_area);
+				float b2 = (float)((double)(w[2] + edges[2].a * sample_dx[s] + edges[2].b * sample_dy[s]) / (double)fixed_area);
+				sample_z[s] = v[0]->z + b1 * (v[1]->z - v[0]->z) + b2 * (v[2]->z - v[0]->z) + z_offset;
+			}
 
 			float bary[3];
 			float sum = 0;
@@ -762,16 +825,29 @@ void GPURenderer::rasterize_triangle(const Triangle &triangle, Worker &worker, i
 			}
 
 			worker.pixels++;
-			shade_pixel(worker, x, y, z, bary, weight, weight_linear, ordered, front);
+			shade_pixel(worker, x, y, z, coverage, sample_z, bary, weight, weight_linear, ordered, front);
 
 
 		}
 	}
 }
 
-void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, const float *bary, const double *weight,
-	const double *weight_linear, const Vertex *const *v, bool front)
+void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uint32_t coverage, const float *sample_z,
+	const float *bary, const double *weight, const double *weight_linear, const Vertex *const *v, bool front)
 {
+	if (state.depth.enabled && state.depth.copy) {
+		copy_depth(x, y);
+		return;
+	}
+	if (state.special_op == GPURenderState::SPECIAL_RESOLVE_BOX) {
+		resolve_pixel(x, y);
+		return;
+	}
+	if (state.special_op == GPURenderState::SPECIAL_EXPAND_SAMPLES) {
+		expand_pixel(x, y);
+		return;
+	}
+
 	uint32_t num_gprs = std::min<uint32_t>(regs[SQ_PGM_RESOURCES_PS / 4] & 0xFF, MAX_GPRS);
 	for (uint32_t i = state.ps_input_count; i < num_gprs; i++) {
 		worker.gprs[i] = GPUVector{{0, 0, 0, 0}};
@@ -830,23 +906,45 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, con
 	exports.pixel_mask = 0;
 	exports.killed = false;
 	exports.depth_written = false;
-	shader.run(context, GPUShader::TYPE_PIXEL, ps_program, worker.gprs.data(), &exports);
+	shader.run(context, GPUShader::TYPE_PIXEL, ps_program, worker.gprs.data(), &exports, state.ps_input_count);
 	if (exports.killed) return;
 
 	if (state.alpha_test && (exports.pixel_mask & 1)) {
 		if (!compare(state.alpha_func, as_float(exports.pixel[0].v[3]), state.alpha_ref)) return;
 	}
 
-	// gl_FragDepth replaces the rasterized z before the depth test
-	if (state.depth.shader_z && exports.depth_written) z = as_float(exports.depth);
-	if (!depth_test(x, y, z, front)) return;
+	if (state.alpha_to_mask && (exports.pixel_mask & 1)) {
+		coverage &= alpha_to_mask(x, y, as_float(exports.pixel[0].v[3]));
+		if (!coverage) return;
+	}
 
-	for (int i = 0; i < 8; i++) {
-		if (state.targets[i].enabled && (exports.pixel_mask >> i) & 1) {
-			if (!worker.writes++) worker.color = exports.pixel[i];
-			write_target(state.targets[i], x, y, exports.pixel[i]);
+	// gl_FragDepth replaces the rasterized z before the depth test
+	bool shader_z = state.depth.shader_z && exports.depth_written;
+	for (uint32_t s = 0; s < state.samples; s++) {
+		if (!((coverage >> s) & 1)) continue;
+		if (!depth_test(x, y, s, shader_z ? as_float(exports.depth) : sample_z[s], front)) continue;
+		for (int i = 0; i < 8; i++) {
+			if (state.targets[i].enabled && (exports.pixel_mask >> i) & 1) {
+				if (!worker.writes++) worker.color = exports.pixel[i];
+				write_target(state.targets[i], x, y, s, exports.pixel[i]);
+			}
 		}
 	}
+}
+
+// Alpha to mask: the samples covered for the alpha of color export 0. With
+// n samples, floor(alpha * n + OFFSETq / 4 (+ 1/8 with OFFSET_ROUND))
+// samples are covered, q = (x & 1) + (y & 1) * 2 [V console, gx2t_output
+// a2m_* with one sample: non dithered alpha >= 0.5, the dithered modes 1/8,
+// 3/8, 5/8, 7/8 by quad position; gx2t_msaa a2m_*: the same rule gives the
+// sample counts of 2, 4 and 8 samples]. The samples covered are the first
+// ones [V].
+uint32_t GPURenderer::alpha_to_mask(int32_t x, int32_t y, float alpha) const {
+	uint32_t offset = (state.alpha_to_mask_offsets >> (((x & 1) + (y & 1) * 2) * 2)) & 3;
+	float count = alpha * state.samples + offset / 4.0f + (state.alpha_to_mask_round ? 0.125f : 0.0f);
+	if (!(count >= 1.0f)) return 0;
+	uint32_t covered = std::min<uint32_t>((uint32_t)count, state.samples);
+	return (1u << covered) - 1;
 }
 
 // Stencil operations of DB_DEPTH_CONTROL: KEEP, ZERO, REPLACE, INCR_CLAMP,
@@ -864,7 +962,7 @@ static uint8_t stencil_op(uint32_t op, uint8_t value, uint8_t ref) {
 	return value;
 }
 
-bool GPURenderer::depth_test(int32_t x, int32_t y, float z, bool front) {
+bool GPURenderer::depth_test(int32_t x, int32_t y, uint32_t sample, float z, bool front) {
 	if (!state.depth.enabled) return true;
 	if (x < 0 || y < 0 || (uint32_t)x >= state.depth.pitch || (uint32_t)y >= state.depth.height) return true;
 
@@ -875,8 +973,9 @@ bool GPURenderer::depth_test(int32_t x, int32_t y, float z, bool front) {
 	surface.bpp = state.depth.bpp;
 	surface.tile_mode = state.depth.tile_mode;
 	surface.tile_type = GPUTiling::TILE_DEPTH_SAMPLE_ORDER;
+	surface.samples = state.depth.samples;
 	uint32_t depth_addr, stencil_addr;
-	GPUDepthLayout::address(tiling, surface, state.depth.format, x, y, &depth_addr, &stencil_addr);
+	GPUDepthLayout::address(tiling, surface, state.depth.format, x, y, sample, &depth_addr, &stencil_addr);
 	uint32_t depth_bytes = GPUDepthLayout::depth_bytes(state.depth.format);
 
 	uint8_t data[4];
@@ -885,7 +984,8 @@ bool GPURenderer::depth_test(int32_t x, int32_t y, float z, bool front) {
 
 	// Stencil test first, then the depth test; the stencil operation depends
 	// on both results
-	bool stencil = state.depth.stencil && stencil_addr;
+	bool stencil = state.depth.stencil && stencil_addr && !state.depth.stencil_clear;
+	if (state.depth.stencil_clear && stencil_addr) physmem->write(stencil_addr, &state.depth.stencil_clear_value, 1);
 	const GPURenderState::StencilFace &face = state.depth.face[state.depth.backface && !front ? 1 : 0];
 	uint8_t old_stencil = 0;
 	uint32_t stencil_op_index = 0;
@@ -900,7 +1000,12 @@ bool GPURenderer::depth_test(int32_t x, int32_t y, float z, bool front) {
 
 	if (state.depth.clamp) z = std::max(state.depth.zmin, std::min(z, state.depth.zmax));
 	if (state.depth.clear) z = state.depth.clear_value;
-	else if (passed && state.depth.test && !compare(state.depth.func, z, stored)) {
+	// The incoming z is compared in the precision of the depth format: a draw
+	// at the depth of the stored value is EQUAL [V console, gx2t_depthstencil
+	// cmp_d16_*, cmp_d24s8_*: k / 16 against k / 16]
+	GPUDepthLayout::encode(state.depth.format, z, data);
+	float quantized = GPUDepthLayout::decode(state.depth.format, data);
+	if (!state.depth.clear && passed && state.depth.test && !compare(state.depth.func, quantized, stored)) {
 		stencil_op_index = face.zfail;
 		passed = false;
 	}
@@ -919,6 +1024,56 @@ bool GPURenderer::depth_test(int32_t x, int32_t y, float z, bool front) {
 	}
 	return true;
 }
+
+// DEPTH_COPY / STENCIL_COPY: the element of the depth buffer goes unchanged
+// into color target 0, in its color tiling. The color format GX2 selects
+// holds both parts: 16 (d16), 8_24 and 8_24_FLOAT (depth in the low 24 bits,
+// stencil in the high 8), 32_FLOAT (d32f), X24_8_32_FLOAT (depth float, then
+// the stencil in the low byte of the second word) [V console,
+// gx2t_depthstencil dtex_*: the texel fetch of the converted d24s8 returns
+// the depth and the stencil / 255]. The shader does not run. A copy of only
+// one part is not measured.
+void GPURenderer::copy_depth(int32_t x, int32_t y) {
+	const GPURenderState::Target &target = state.targets[0];
+	if (!target.enabled) return;
+	if (x < 0 || y < 0 || (uint32_t)x >= state.depth.pitch || (uint32_t)y >= state.depth.height) return;
+	if ((uint32_t)x >= target.pitch || (uint32_t)y >= target.height) return;
+
+	GPUTiling::Surface surface;
+	surface.base = state.depth.base;
+	surface.pitch = state.depth.pitch;
+	surface.height = state.depth.height;
+	surface.bpp = state.depth.bpp;
+	surface.tile_mode = state.depth.tile_mode;
+	surface.tile_type = GPUTiling::TILE_DEPTH_SAMPLE_ORDER;
+	uint32_t depth_addr, stencil_addr;
+	GPUDepthLayout::address(tiling, surface, state.depth.format, x, y, 0, &depth_addr, &stencil_addr);
+	uint32_t depth_bytes = GPUDepthLayout::depth_bytes(state.depth.format);
+
+	uint8_t data[8] = {0};
+	physmem->read(depth_addr, data, depth_bytes);
+	uint8_t stencil = 0;
+	if (stencil_addr) physmem->read(stencil_addr, &stencil, 1);
+	if (state.depth.format == DEPTH_X24_8_32_FLOAT) data[4] = stencil;
+	else if (depth_bytes == 3) data[3] = stencil;
+
+	uint32_t bytes = std::min<uint32_t>(target.bpp / 8, sizeof(data));
+	surface.base = target.base;
+	surface.pitch = target.pitch;
+	surface.height = target.height;
+	surface.bpp = target.bpp;
+	surface.tile_mode = target.tile_mode;
+	surface.tile_type = GPUTiling::TILE_DISPLAYABLE;
+	uint32_t addr = tiling->address(surface, x, y, target.slice);
+	swap_bytes(data, bytes, target.endian);
+	physmem->write(addr, data, bytes);
+}
+// BLEND_* factor of CB_BLENDn_CONTROL [R] R6xx register reference; GX2 writes
+// the GX2BlendMode values unchanged ([RE] gx2.rpl GX2InitBlendControlReg).
+// BOTH_SRC_ALPHA (11) and BOTH_INV_SRC_ALPHA (12) as source factor also set
+// the destination factor to the inverse; as destination factor they give 0
+// [V console, gx2t_output blend_*_bothsrca, rows bothsrca/bothisrca]. 15-18
+// take the second color export (dual source blending), not modelled.
 static float blend_factor(uint32_t factor, int c, const float *src, const float *dst, const float *constant) {
 	switch (factor) {
 		case 0: return 0;
@@ -932,10 +1087,12 @@ static float blend_factor(uint32_t factor, int c, const float *src, const float 
 		case 8: return dst[c];
 		case 9: return 1 - dst[c];
 		case 10: return c == 3 ? 1 : std::min(src[3], 1 - dst[3]);
+		case 11: return src[3];
+		case 12: return 1 - src[3];
 		case 13: return constant[c];
 		case 14: return 1 - constant[c];
-		case 15: return constant[3];
-		case 16: return 1 - constant[3];
+		case 19: return constant[3];
+		case 20: return 1 - constant[3];
 	}
 	return 1;
 }
@@ -951,7 +1108,86 @@ static float blend_combine(uint32_t func, float src, float dst) {
 	return src + dst;
 }
 
-void GPURenderer::write_target(const GPURenderState::Target &target, int32_t x, int32_t y, const GPUVector &color) {
+// ROP3 of two bit patterns: bit i of the code is the result for source bit
+// (i >> 1) & 1 and destination bit i & 1 (0xCC copies the source, 0xAA keeps
+// the destination) [R] R6xx CB_COLOR_CONTROL.ROP3; the pattern bit (i >> 2)
+// is 0 here (GX2 logic ops repeat the low nibble).
+static uint8_t rop3_bits(uint32_t rop3, uint8_t src, uint8_t dst) {
+	uint8_t result = 0;
+	for (int i = 0; i < 4; i++) {
+		if ((rop3 >> i) & 1) {
+			result |= (i & 2 ? src : ~src) & (i & 1 ? dst : ~dst);
+		}
+	}
+	return result;
+}
+
+// Resolve (CB_COLOR_CONTROL SPECIAL_OP 7, GX2ResolveAAColorBuffer): the
+// samples of target 0 (multisampled) averaged into target 1 (one sample) [RE
+// gx2.rpl GX2ResolveAAColorBuffer: RECTLIST with CB0 = source, CB1 =
+// destination]. The normalized values are averaged and rounded to the
+// nearest step [V console, gx2t_msaa res lines; at an average exactly between
+// two steps the console rounds up or down depending on the sample values, a
+// rule not found yet (also not round half up or to even on the stored
+// values); TODO].
+void GPURenderer::resolve_pixel(int32_t x, int32_t y) {
+	const GPURenderState::Target &src = state.targets[0];
+	if (x < 0 || y < 0 || (uint32_t)x >= src.pitch || (uint32_t)y >= src.height) return;
+	uint32_t samples = std::max<uint32_t>(src.samples, 1);
+
+	float sum[4] = {0, 0, 0, 0};
+	for (uint32_t s = 0; s < samples; s++) {
+		GPUVector v = read_target(src, x, y, s);
+		for (int c = 0; c < 4; c++) sum[c] += as_float(v.v[c]);
+	}
+	GPUVector color;
+	for (int c = 0; c < 4; c++) color.v[c] = as_bits(sum[c] / samples);
+	write_target(state.targets[1], x, y, 0, color);
+}
+
+// Expand (SPECIAL_OP 6, GX2ExpandAAColorBuffer): writes all samples of a
+// compressed (FMASK/CMASK) target uncompressed [RE gx2.rpl]. The renderer
+// always writes all samples, so the color data is already expanded.
+// TODO: the FMASK and CMASK contents after the expand
+void GPURenderer::expand_pixel(int32_t x, int32_t y) {
+	(void)x;
+	(void)y;
+}
+
+// One sample of a target in shader order (RGBA), as float bits for the
+// normalized and float formats
+GPUVector GPURenderer::read_target(const GPURenderState::Target &target, int32_t x, int32_t y, uint32_t sample) {
+	GPUTextureUnit::Element element;
+	element.format = target.format;
+	element.srgb = target.srgb;
+	bool sign = target.number_type == NUMBER_SNORM || target.number_type == NUMBER_SSCALED || target.number_type == NUMBER_SINT;
+	for (int i = 0; i < 4; i++) element.format_signed[i] = sign;
+	if (target.number_type == NUMBER_UINT || target.number_type == NUMBER_SINT) element.num_format = GPUTextureUnit::NUM_INT;
+	else if (target.number_type == NUMBER_USCALED || target.number_type == NUMBER_SSCALED) element.num_format = GPUTextureUnit::NUM_SCALED;
+	else element.num_format = GPUTextureUnit::NUM_NORM;
+
+	GPUTiling::Surface surface;
+	surface.base = target.base;
+	surface.pitch = target.pitch;
+	surface.height = target.height;
+	surface.bpp = target.bpp;
+	surface.tile_mode = target.tile_mode;
+	surface.tile_type = GPUTiling::TILE_DISPLAYABLE;
+	surface.samples = target.samples;
+	uint32_t addr = tiling->address(surface, x, y, target.slice, sample);
+	uint32_t bytes = target.bpp / 8;
+	uint8_t data[16];
+	uint32_t mem[4] = {0};
+	physmem->read(addr, data, bytes);
+	swap_bytes(data, bytes, target.endian);
+	GPUTextureUnit::decode(element, data, mem);
+	static const int SWAP[4][4] = {{0, 1, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {3, 0, 1, 2}};
+	GPUVector v;
+	for (int c = 0; c < 4; c++) v.v[SWAP[target.comp_swap][c]] = mem[c];
+	return v;
+}
+
+void GPURenderer::write_target(const GPURenderState::Target &target, int32_t x, int32_t y, uint32_t sample, const GPUVector &color) {
 	if (x < 0 || y < 0 || (uint32_t)x >= target.pitch || (uint32_t)y >= target.height) return;
 
 	GPUTextureUnit::Element element;
@@ -970,7 +1206,8 @@ void GPURenderer::write_target(const GPURenderState::Target &target, int32_t x, 
 	surface.bpp = target.bpp;
 	surface.tile_mode = target.tile_mode;
 	surface.tile_type = GPUTiling::TILE_DISPLAYABLE;
-	uint32_t addr = tiling->address(surface, x, y, target.slice);
+	surface.samples = target.samples;
+	uint32_t addr = tiling->address(surface, x, y, target.slice, sample);
 	uint32_t bytes = target.bpp / 8;
 
 	// COMP_SWAP: which shader output goes to the memory components x-w [R]
@@ -985,31 +1222,35 @@ void GPURenderer::write_target(const GPURenderState::Target &target, int32_t x, 
 		warn_once(0x09000000 | target.format, "component swap of a small color format [V]");
 	}
 
-	uint8_t data[16];
+	bool integer = element.num_format == GPUTextureUnit::NUM_INT;
+	bool blend = target.blend && !integer;
+	uint8_t old_data[16];
 	uint32_t old[4] = {0};
-	bool read = target.blend || target.mask != 0xF;
+	bool read = blend || target.mask != 0xF || target.rop3 != 0xCC;
 	if (read) {
-		physmem->read(addr, data, bytes);
-		swap_bytes(data, bytes, target.endian);
-		GPUTextureUnit::decode(element, data, old);
+		physmem->read(addr, old_data, bytes);
+		swap_bytes(old_data, bytes, target.endian);
+		GPUTextureUnit::decode(element, old_data, old);
 	}
 
 	// In shader order (RGBA)
-	uint32_t src[4], dst[4];
-	for (int c = 0; c < 4; c++) {
-		src[c] = color.v[c];
-		dst[c] = old[c];
-	}
-	uint32_t dst_rgba[4];
-	for (int c = 0; c < 4; c++) dst_rgba[swap[c]] = dst[c];
-
 	uint32_t out_rgba[4];
-	if (target.blend && element.num_format != GPUTextureUnit::NUM_INT) {
-		float s[4], d[4], k[4], r[4];
+	if (blend) {
+		uint32_t dst_rgba[4];
+		for (int c = 0; c < 4; c++) dst_rgba[swap[c]] = old[c];
+		// The blend constant is clamped to the range of a normalized target
+		// [V console, gx2t_output const_clamp_rgba8: 1.5 and 2 act as 1, -0.5
+		// as 0; const_clamp_rgba16f: not clamped]
+		uint32_t component_bits[4];
+		bool is_float = true;
+		GPUTextureUnit::format_components(target.format, component_bits, &is_float);
+		bool clamp = !is_float && element.num_format == GPUTextureUnit::NUM_NORM;
+		float s[4], d[4], k[4];
 		for (int c = 0; c < 4; c++) {
-			s[c] = as_float(src[c]);
+			s[c] = as_float(color.v[c]);
 			d[c] = as_float(dst_rgba[c]);
 			k[c] = as_float(regs[CB_BLEND_RED / 4 + c]);
+			if (clamp) k[c] = std::max(sign ? -1.0f : 0.0f, std::min(k[c], 1.0f));
 		}
 		uint32_t b = target.blend_control;
 		uint32_t color_src = b & 0x1F, color_func = (b >> 5) & 7, color_dst = (b >> 8) & 0x1F;
@@ -1023,27 +1264,53 @@ void GPURenderer::write_target(const GPURenderState::Target &target, int32_t x, 
 			uint32_t fs = c == 3 ? alpha_src : color_src;
 			uint32_t fd = c == 3 ? alpha_dst : color_dst;
 			uint32_t fn = c == 3 ? alpha_func : color_func;
+			if ((fs >= 15 && fs <= 18) || (fd >= 15 && fd <= 18)) {
+				warn_once(0x0C000000, "dual source blending not implemented");
+			}
 			float a = s[c], bb = d[c];
 			if (fn <= 1 || fn == 4) {
-				a *= blend_factor(fs, c, s, d, k);
-				bb *= blend_factor(fd, c, s, d, k);
+				float src_factor = blend_factor(fs, c, s, d, k);
+				float dst_factor = fd == 11 || fd == 12 ? 0 : blend_factor(fd, c, s, d, k);
+				if (fs == 11 || fs == 12) dst_factor = 1 - src_factor;
+				a *= src_factor;
+				bb *= dst_factor;
 			}
-			r[c] = blend_combine(fn, a, bb);
-			out_rgba[c] = as_bits(r[c]);
+			out_rgba[c] = as_bits(blend_combine(fn, a, bb));
 		}
 	}
 	else {
-		for (int c = 0; c < 4; c++) out_rgba[c] = src[c];
-	}
-
-	for (int c = 0; c < 4; c++) {
-		if (!((target.mask >> c) & 1)) out_rgba[c] = dst_rgba[c];
+		for (int c = 0; c < 4; c++) out_rgba[c] = color.v[c];
 	}
 
 	uint32_t out[4];
 	for (int c = 0; c < 4; c++) out[c] = out_rgba[swap[c]];
 
-	if (!GPUTextureUnit::encode(element, out, data)) return;
+	uint8_t data[16];
+	if (!GPUTextureUnit::encode(element, out, data, blend)) return;
+
+	if (read) {
+		// The logic operation works on the bits of the element, after
+		// blending [V console, gx2t_output rop_*: XOR of FLOAT_32 targets
+		// changes the float bits, rop_xor_blend_rgba8 gives (src + dst) ^ dst]
+		if (target.rop3 != 0xCC) {
+			for (uint32_t i = 0; i < bytes; i++) data[i] = rop3_bits(target.rop3, data[i], old_data[i]);
+		}
+		// Components without their write mask bit keep their bits
+		uint32_t bits[4];
+		bool is_float;
+		if (target.mask != 0xF && GPUTextureUnit::format_components(target.format, bits, &is_float)) {
+			uint32_t pos = 0;
+			for (int c = 0; c < 4 && bits[c]; c++) {
+				if (!((target.mask >> swap[c]) & 1)) {
+					for (uint32_t bit = pos; bit < pos + bits[c]; bit++) {
+						uint8_t m = 1 << (bit & 7);
+						data[bit / 8] = (data[bit / 8] & ~m) | (old_data[bit / 8] & m);
+					}
+				}
+				pos += bits[c];
+			}
+		}
+	}
 	swap_bytes(data, bytes, target.endian);
 	physmem->write(addr, data, bytes);
 }

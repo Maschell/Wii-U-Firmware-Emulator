@@ -188,8 +188,15 @@ uint64_t GPUShader::read64(uint32_t addr) {
 	return lo | ((uint64_t)hi << 32);
 }
 
-void GPUShader::run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports) {
+void GPUShader::run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports,
+	uint32_t interpolated)
+{
 	State state;
+	state.interpolated[0] = state.interpolated[1] = 0;
+	for (int i = 0; i < 4; i++) state.gradients[0][i] = state.gradients[1][i] = 0;
+	for (uint32_t i = 0; i < interpolated && i < 128; i++) {
+		state.interpolated[i / 64] |= 1ull << (i % 64);
+	}
 	state.context = &context;
 	state.type = type;
 	state.program = program;
@@ -695,6 +702,7 @@ void GPUShader::exec_alu_group(State &state, AluGroup &group, const uint32_t *li
 	for (int i = 0; i < count; i++) {
 		if (results[i].write) {
 			state.gpr[results[i].gpr].v[results[i].chan] = results[i].value;
+			state.interpolated[results[i].gpr / 64] &= ~(1ull << (results[i].gpr % 64));
 		}
 	}
 	state.pv = pv;
@@ -978,6 +986,7 @@ void GPUShader::exec_vtx_fetch(State &state, uint32_t word0, uint32_t word1, uin
 		else if (sel[c] == 4) state.gpr[dst].v[c] = 0;
 		else if (sel[c] == 5) state.gpr[dst].v[c] = one;
 	}
+	state.interpolated[dst / 64] &= ~(1ull << (dst % 64));
 }
 
 // Texture clause: 16 bytes per instruction
@@ -1012,10 +1021,21 @@ void GPUShader::exec_tex_clause(State &state, uint32_t addr, uint32_t count) {
 			fetch.coord_bits[c] = s < 4 ? state.gpr[src_gpr].v[s] : 0;
 			fetch.normalized[c] = (word1 >> (28 + c)) & 1; // COORD_TYPE: 1 = normalized
 		}
-		fetch.pixel_shader = state.type == TYPE_PIXEL;
+		fetch.interpolated = state.type == TYPE_PIXEL && ((state.interpolated[src_gpr / 64] >> (src_gpr % 64)) & 1);
 		fetch.offset[0] = ((int32_t)(word2 << 27)) >> 28; // 5 bit signed, in half texels
 		fetch.offset[1] = ((int32_t)(word2 << 22)) >> 28;
 		fetch.offset[2] = ((int32_t)(word2 << 17)) >> 28;
+
+		// SET_GRADIENTS_H/V: the derivatives of the coordinate in x and y
+		// for the SAMPLE_G* instructions that follow [R R700 ISA]
+		if (fetch.inst == TEX_SET_GRADIENTS_H || fetch.inst == TEX_SET_GRADIENTS_V) {
+			for (int c = 0; c < 4; c++) state.gradients[fetch.inst - TEX_SET_GRADIENTS_H][c] = fetch.coord[c];
+			continue;
+		}
+		for (int c = 0; c < 4; c++) {
+			fetch.gradients[0][c] = state.gradients[0][c];
+			fetch.gradients[1][c] = state.gradients[1][c];
+		}
 
 		uint32_t data[4];
 		if (!textures->fetch_texture(state.context->regs, fetch, data)) {
@@ -1030,5 +1050,6 @@ void GPUShader::exec_tex_clause(State &state, uint32_t addr, uint32_t count) {
 			else if (sel[c] == 4) state.gpr[dst].v[c] = 0;
 			else if (sel[c] == 5) state.gpr[dst].v[c] = FLOAT_ONE;
 		}
+		state.interpolated[dst / 64] &= ~(1ull << (dst % 64));
 	}
 }

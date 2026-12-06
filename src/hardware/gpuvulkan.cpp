@@ -81,12 +81,25 @@ static VkBlendFactor blend_factor(uint32_t factor) {
 		case 8: return VK_BLEND_FACTOR_DST_COLOR;
 		case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
 		case 10: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+		// BOTH_SRC_ALPHA (11) / BOTH_INV_SRC_ALPHA (12): see blend_factors
 		case 13: return VK_BLEND_FACTOR_CONSTANT_COLOR;
 		case 14: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
-		case 15: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
-		case 16: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+		// 15-18: the second color export (dual source), not translated
+		case 19: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+		case 20: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
 	}
 	return VK_BLEND_FACTOR_ONE;
+}
+
+// Source and destination factor of a CB_BLENDn_CONTROL pair, like the
+// software renderer (gpurender.cpp blend_factor)
+static void blend_factors(uint32_t src, uint32_t dst, VkBlendFactor *src_factor, VkBlendFactor *dst_factor) {
+	*src_factor = blend_factor(src);
+	*dst_factor = dst == 11 || dst == 12 ? VK_BLEND_FACTOR_ZERO : blend_factor(dst);
+	if (src == 11 || src == 12) {
+		*src_factor = src == 11 ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		*dst_factor = src == 11 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_SRC_ALPHA;
+	}
 }
 
 static VkBlendOp blend_op(uint32_t func) {
@@ -538,7 +551,7 @@ GPUVulkanRenderer::Surface *GPUVulkanRenderer::add_surface(Surface *s) {
 			uint32_t addr;
 			if (s->depth) {
 				uint32_t stencil; // not used: the Vulkan renderer has no stencil
-				GPUDepthLayout::address(tiling, s->layout, s->format, x, y, &addr, &stencil);
+				GPUDepthLayout::address(tiling, s->layout, s->format, x, y, 0, &addr, &stencil);
 			}
 			else {
 				addr = tiling->address(s->layout, x, y, s->slice);
@@ -1175,6 +1188,9 @@ VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Confi
 		VkPipelineColorBlendAttachmentState &b = blends[i];
 		b.colorWriteMask = t.mask; // R, G, B, A like the shader outputs
 		bool integer = config.targets[i] != Translator::TARGET_FLOAT;
+		if (t.rop3 != 0xCC) {
+			warn_once(0x0A000000 | t.rop3, StringUtils::format("CB ROP3 0x%02X not implemented", t.rop3));
+		}
 		if (t.blend && !integer) {
 			uint32_t c = t.blend_control;
 			uint32_t color_src = c & 0x1F, color_func = (c >> 5) & 7, color_dst = (c >> 8) & 0x1F;
@@ -1185,11 +1201,9 @@ VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Confi
 				alpha_dst = (c >> 24) & 0x1F;
 			}
 			b.blendEnable = VK_TRUE;
-			b.srcColorBlendFactor = blend_factor(color_src);
-			b.dstColorBlendFactor = blend_factor(color_dst);
+			blend_factors(color_src, color_dst, &b.srcColorBlendFactor, &b.dstColorBlendFactor);
 			b.colorBlendOp = blend_op(color_func);
-			b.srcAlphaBlendFactor = blend_factor(alpha_src);
-			b.dstAlphaBlendFactor = blend_factor(alpha_dst);
+			blend_factors(alpha_src, alpha_dst, &b.srcAlphaBlendFactor, &b.dstAlphaBlendFactor);
 			b.alphaBlendOp = blend_op(alpha_func);
 		}
 	}
@@ -1268,6 +1282,16 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	config.depth_clear = state.depth.enabled && state.depth.clear;
 	config.alpha_test = state.alpha_test;
 	config.alpha_func = state.alpha_test ? state.alpha_func : 0;
+	if (state.alpha_to_mask) {
+		warn_once(0x0B000000, "alpha to mask not implemented");
+	}
+	if (state.samples > 1 || state.special_op == GPURenderState::SPECIAL_RESOLVE_BOX ||
+		state.special_op == GPURenderState::SPECIAL_EXPAND_SAMPLES) {
+		warn_once(0x0F000000, "MSAA not implemented (one sample, no resolve or expand; --gpu sw has it)");
+	}
+	if ((state.depth.enabled && (state.depth.copy || state.depth.stencil_clear)) || state.poly_offset[0] || state.poly_offset[1]) {
+		warn_once(0x0E000000, "depth copy, stencil clear and polygon offset not implemented");
+	}
 	config.round_mode = state.round_mode;
 	Program *prog = program(regs, config);
 	const Translator::Program &code = prog->code;
