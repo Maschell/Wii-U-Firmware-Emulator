@@ -16,8 +16,15 @@ void DSPController::reset() {
 	interpreter->reset();
 }
 
+// Called once per EmulatedClock tick (bus clock / 128). sndcore2 gives the DSP
+// bus clock / 667 cycles per 3 ms audio frame ([RE] FUN_02010AF0, value of
+// AXGetMaxDspCycles), i.e. [V] the DSP runs at bus clock / 2 = 64 cycles per
+// tick; one instruction counts as one cycle [V]. With one step per tick an
+// audio frame took longer than the 25 ms in which sndcore2
+// stop_os_audio_transition waits for the DSP.
 void DSPController::update() {
-	if (interpreter->isEnabled() && !interpreter->isPaused()) {
+	for (int i = 0; i < STEPS_PER_TICK; i++) {
+		if (!interpreter->isEnabled() || interpreter->isPaused()) break;
 		interpreter->step();
 	}
 }

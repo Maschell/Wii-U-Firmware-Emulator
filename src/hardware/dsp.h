@@ -30,6 +30,8 @@ public:
 	bool check_interrupts();
 
 private:
+	static const int STEPS_PER_TICK = 64;
+
 	DSPInterpreter *interpreter;
 	
 	bool int_status;
