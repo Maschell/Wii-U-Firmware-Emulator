@@ -13,4 +13,8 @@ public:
 	}
 	
 	virtual void write(std::string str) = 0;
+	
+	// Waits until the text written so far has left the stream (Sys::err
+	// writes from its own thread)
+	virtual void flush() {}
 };

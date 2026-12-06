@@ -9,6 +9,9 @@
 #include <vector>
 #include <deque>
 #include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <atomic>
 #include <unordered_set>
 
 #include <cstdint>
@@ -103,8 +106,9 @@ private:
 //
 // Packets are executed in order. Indirect buffers are kept on a stack instead
 // of being run recursively, so that a packet that has to wait (WAIT_REG_MEM,
-// MEM_SEMAPHORE wait) can stall the whole command stream and be retried later
-// from GPUController::update(), like the hardware does.
+// MEM_SEMAPHORE wait) can stall the whole command stream and be retried later,
+// like the hardware does. It runs on the command processor thread
+// (CPController).
 //
 // GPU registers set by packets are kept in a local register file, which the
 // renderer reads. Packet accesses to the config register space (offset <
@@ -273,7 +277,9 @@ private:
 
 	std::unordered_set<uint32_t> warned;
 
-	uint32_t retired;
+	// End of pipe interrupts not yet raised: incremented by the command
+	// processor thread, taken by GPUController::update on the ARM thread
+	std::atomic<uint32_t> retired;
 };
 
 
@@ -312,12 +318,21 @@ public:
 	};
 	
 	CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend);
-	
-	void reset();
-	void process();
+	~CPController();
 
-	// Retries a stalled command stream (called from GPUController::update).
-	void update();
+	// Stops the command processor thread (GPUController destructor)
+	void shutdown();
+	
+	// Call with pm4_lock held
+	void reset();
+
+	// Lets the command processor thread fetch from the ring buffer (and
+	// retry a stalled packet)
+	void kick();
+
+	// The command stream waits for memory or a register (WAIT_REG_MEM,
+	// MEM_SEMAPHORE): GPUController::update kicks the thread now and then
+	bool stalled() { return waiting; }
 
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
@@ -330,20 +345,41 @@ public:
 
 	void log_draws(uint32_t count) { pm4.log_draws(count); }
 
+	// Held by the command processor thread while it executes packets, and by
+	// every MMIO access that touches the PM4 state (register file, tiling,
+	// soft reset). Lock order: pm4_lock before GPUController::lock, never
+	// the other way round. Recursive because packets write config registers
+	// through MMIO (PM4Processor::set_reg).
+	std::recursive_mutex pm4_lock;
+
 private:
+	void process();
+	void thread_func();
+
 	PhysicalMemory *physmem;
 
 	PM4Processor pm4;
+
+	// Command processor thread: it executes the ring buffer
+	// while the PPC that wrote CP_RB_WPTR runs on. Started by the first kick.
+	std::thread thread;
+	std::mutex wake_lock;
+	std::condition_variable wake;
+	bool work;
+	bool stop;
+	std::atomic<bool> waiting;
+	std::atomic<uint32_t> resets; // incremented by reset (pm4_lock)
 	
-	uint32_t rb_base;
-	uint32_t rb_cntl;
-	uint32_t rb_rptr_addr;
-	uint32_t rb_rptr;
-	uint32_t rb_wptr;
+	// Written by MMIO accesses (GPUController::lock), read by the thread
+	std::atomic<uint32_t> rb_base;
+	std::atomic<uint32_t> rb_cntl;
+	std::atomic<uint32_t> rb_rptr_addr;
+	std::atomic<uint32_t> rb_rptr;
+	std::atomic<uint32_t> rb_wptr;
 	uint32_t rb_wptr_delay;
 	uint32_t rb_rptr_wr;
 
-	uint32_t me_cntl;
+	std::atomic<uint32_t> me_cntl;
 	
 	uint32_t pfp_ucode_addr;
 	uint32_t pfp_ucode_data[0x350];
@@ -585,6 +621,7 @@ public:
 	};
 	
 	GPUController(PhysicalMemory *physmem, EmulatedClock *clock, const std::string &backend);
+	~GPUController();
 	
 	void reset();
 	void update();
@@ -607,6 +644,7 @@ private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);
 	void publish_view();
 	void check_config_reg(uint32_t addr, const char *access);
+	bool uses_pm4(uint32_t addr, bool write);
 
 	PhysicalMemory *physmem;
 	EmulatedClock *clock;
@@ -620,8 +658,12 @@ private:
 	uint32_t ih_ring_size();
 
 	// update() runs on the ARM thread, registers are accessed from the PPC
-	// threads. Recursive because PM4 type 0 packets write GPU registers
-	// through physical memory while the lock is held.
+	// threads and the command processor thread. Recursive because PM4 type 0
+	// packets write GPU registers through physical memory while the lock is
+	// held. See CPController::pm4_lock for the lock order. Writes of the
+	// lock-only paths to guest addresses (scratch writeback, DMA, IH ring,
+	// HDP aperture) must not reach the context / config registers, which
+	// take pm4_lock: a guest that points them there would deadlock [V].
 	std::recursive_mutex lock;
 
 	// Copy of the scanout surfaces and the tiling for the debugger (scanout
@@ -645,6 +687,7 @@ private:
 	uint64_t ih_dropped;
 
 	uint64_t next_vsync; // emulated clock ticks
+	uint64_t next_cp_poll; // emulated clock ticks
 
 	uint32_t rlc_ucode_addr;
 	uint32_t rlc_ucode_data[0x400];

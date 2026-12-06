@@ -13,6 +13,7 @@
 class Emulator;
 class PhysicalMemory;
 class Hardware;
+class TimeSync;
 
 
 class Processor {
@@ -70,7 +71,19 @@ protected:
 	PhysicalMemory *physmem;
 	Hardware *hardware;
 	int index;
-	
+
+	// Emulated time of the core in time base ticks (TimeSync), set when the
+	// core is enabled. syncTo reports it every TimeSync::STEP ticks and waits
+	// there while the core is too far ahead of the others.
+	void syncTo(uint64_t time) {
+		syncTime = time;
+		if (time >= nextSync) {
+			reportTime();
+		}
+	}
+
+	uint64_t syncTime;
+
 	// Called for every instruction / memory access: the list is only
 	// searched if the debugger has set a breakpoint or watchpoint
 	#if BREAKPOINTS
@@ -98,10 +111,15 @@ private:
 	void checkWatchpointList(bool write, bool virt, uint32_t addr, int size);
 	#endif
 	
+	void reportTime();
+
 	static void threadFunc(Processor *cpu);
 	
 	JIT_ABI void mainLoop();
 	
+	TimeSync *timeSync;
+	uint64_t nextSync;
+
 	std::thread thread;
 	bool threaded;
 	bool enabled;

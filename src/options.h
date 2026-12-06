@@ -77,6 +77,14 @@ public:
 	// The battery backed RTC lost its supply before this power on, so its
 	// registers come up in their reset state (boot0 then boots from SD)
 	bool rtcPowerLoss;
+	
+	// --timing accurate|fast|free: PPC instructions per time base tick. accurate
+	// is the value measured on the console (20); fast gives the PPC fewer
+	// instructions per tick, so the emulated time runs faster while the PPC
+	// looks slower to the guest. The cores stay coupled (TimeSync) in both
+	// modes. free: 1 instruction per tick without coupling (diagnosis).
+	uint32_t ppcInstrsPerTick;
+	bool timeCoupling; // false with --timing free
 
 	// The console's OTP (1024 bytes): keys and security level. Default:
 	// otp.bin in consoleDir.
@@ -98,4 +106,8 @@ public:
 	// with a '-' after the first 8, as in 00050010-10040200).
 	std::string coldbootTitle;
 	uint64_t coldbootTitleId;
+
+	// --idle-skip: debug aid (HLE), an idle PPC core skips most of its calls
+	// of KeProcYieldCore in the retail 5.5.x kernel (PPCHacks, src/hacks)
+	bool idleSkip;
 };

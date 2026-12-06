@@ -9,6 +9,15 @@
 #include <cstdlib>
 
 
+// PPC instructions per time base tick of the two --timing modes. fast: the
+// ARM thread and the PPC threads are both busy at about 10 (measured:
+// Aroma AutobootModule after 50 s, 5 needs 91 s, accurate 70 s).
+static const uint32_t TIMING_ACCURATE = 20;
+static const uint32_t TIMING_FAST = 10;
+// free: 1 instruction per tick and no coupling (diagnosis)
+static const uint32_t TIMING_FREE = 1;
+
+
 Options::Options() {
 	autorun = false;
 	statusInterval = 0;
@@ -21,7 +30,10 @@ Options::Options() {
 	window = false;
 	gpuBackend = "sw";
 	rtcPowerLoss = false;
+	ppcInstrsPerTick = TIMING_ACCURATE;
+	timeCoupling = true;
 	coldbootTitleId = 0;
+	idleSkip = false;
 }
 
 bool Options::parse(int argc, const char *argv[]) {
@@ -60,6 +72,18 @@ bool Options::parse(int argc, const char *argv[]) {
 			if (gpuBackend != "sw" && gpuBackend != "vk" && gpuBackend != "compare") return false;
 		}
 		else if (strcmp(arg, "--rtc-power-loss") == 0) rtcPowerLoss = true;
+		else if (strcmp(arg, "--timing") == 0 && hasValue) {
+			std::string mode = argv[++i];
+			timeCoupling = true;
+			if (mode == "accurate") ppcInstrsPerTick = TIMING_ACCURATE;
+			else if (mode == "fast") ppcInstrsPerTick = TIMING_FAST;
+			else if (mode == "free") {
+				ppcInstrsPerTick = TIMING_FREE;
+				timeCoupling = false;
+			}
+			else return false;
+		}
+		else if (strcmp(arg, "--idle-skip") == 0) idleSkip = true;
 		else if (strcmp(arg, "--otp") == 0 && hasValue) {
 			otpFile = argv[++i];
 		}
@@ -156,6 +180,14 @@ void Options::printUsage(const char *program) {
 		"    --rtc-power-loss       the RTC lost its battery power before this power\n"
 		"                           on (boot0 then loads boot1 from the SD card)\n"
 		"    --otp <file>           the console's OTP (default <console>/otp.bin)\n"
+		"    --timing <mode>        accurate (default): the PPC runs 20 instructions\n"
+		"                           per time base tick as measured on the console;\n"
+		"                           fast: 10, faster runs, the PPC looks slower to\n"
+		"                           the guest; free: 1, the cores are not coupled\n"
+		"                           and each runs at host speed (diagnosis only)\n"
+		"    --idle-skip            debug aid (HLE): an idle PPC core skips most of its\n"
+		"                           yield syscalls (KeProcYieldCore of the retail\n"
+		"                           5.5.x kernel) and only moves its time on\n"
 		"    --replace-rpx <name>=<file>\n"
 		"                           debug aid (HLE): the RPX <name> of the foreground\n"
 		"                           application is read from <file> (safe.rpx=t.rpx\n"

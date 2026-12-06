@@ -10,6 +10,7 @@
 #include "cpu/ppc/ppcmmu.h"
 #include "cpu/processor.h"
 #include "cpu/ppc/ppcjit.h"
+#include "hacks/ppchacks.h"
 
 #include "hardware/pi.h"
 #include "logger.h"
@@ -129,12 +130,24 @@ public:
 	#if STATS
 	uint64_t instrsExecuted;
 	#endif
+
+	// Instructions since the core joined the emulated time (TimeSync)
+	uint64_t instrClock() { return syncTime * instrsPerTick + tickInstrs; }
+
+	// Moves the time on as if instrs instructions ran (decrementer and
+	// interrupt checks as in execute); for the HLE debug aids (PPCHacks)
+	void skipInstrs(uint32_t instrs);
+
+	// HLE debug aids of src/hacks, called by execute while one is enabled
+	PPCHacks hacks;
 	
 	#if METRICS
 	PPCMetrics metrics;
 	#endif
 
 private:
+	friend class PPCHacks;
+
 	uint32_t execute(uint32_t limit);
 	void updateTimer(uint32_t instrs);
 	bool hasDebugPoints();
@@ -144,7 +157,15 @@ private:
 
 	std::set<uint64_t> batsLogged;
 
+	// Instructions per time base tick (time base: bus / 4 = 62.16 MHz, core
+	// 1.24 GHz [R], 20 cycles per tick): Options::ppcInstrsPerTick (--timing).
+	// Measured with ppc_bench, console time base ticks against the
+	// instructions of the same kernels: 0.65 (cache misses) to 33, median
+	// 19.9.
+	uint32_t instrsPerTick;
+	
 	int timer;
+	uint32_t tickInstrs;
 	
 	WGController *wg;
 	

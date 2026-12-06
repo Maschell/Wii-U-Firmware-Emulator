@@ -55,6 +55,8 @@ private:
 		if (lev <= level) {
 			std::string str = StringUtils::format(msg, args...);
 			logger->write("[%c] %s\n", symbols[lev], str);
+			// An error often comes right before the emulator stops
+			if (lev == ERROR) logger->flush();
 		}
 	}
 	

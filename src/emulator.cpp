@@ -37,6 +37,7 @@ Emulator::Emulator(const Options &options) :
 	},
 	dsp(this)
 {
+	timeSync.setCoupled(options.timeCoupling);
 	reset();
 }
 
@@ -44,6 +45,9 @@ void Emulator::reset() {
 	Buffer buffer = FileUtils::load("files/boot0.bin");
 	physmem.write(0xFFFF0000, buffer);
 
+	// The ARM joins the emulated time again at 0 (with the EmulatedClock)
+	arm.disable();
+	timeSync.reset();
 	arm.reset();
 	arm.core.regs[ARMCore::PC] = 0xFFFF0000;
 	arm.enable();
@@ -131,6 +135,8 @@ void Emulator::printStatus(double seconds) {
 	);
 	#if STATS
 	line += StringUtils::format(" instrs=%i", arm.armInstrs);
+	// Host time the core waited for the slower cores (TimeSync)
+	line += StringUtils::format(" wait=%ims", (int)(timeSync.waitedMicros[0] / 1000));
 	#endif
 	for (int i = 0; i < 3; i++) {
 		line += StringUtils::format(
@@ -139,7 +145,12 @@ void Emulator::printStatus(double seconds) {
 		);
 		#if STATS
 		line += StringUtils::format(" instrs=%i", ppc[i].instrsExecuted);
+		line += StringUtils::format(" wait=%ims", (int)(timeSync.waitedMicros[i + 1] / 1000));
 		#endif
+		if (options.idleSkip) {
+			// Calls of KeProcYieldCore skipped by --idle-skip (PPCHacks)
+			line += StringUtils::format(" skipped=%i", (int)ppc[i].hacks.skippedCalls);
+		}
 	}
 	// Emulated time (EmulatedClock): compared with the wall clock it shows
 	// how fast the emulation runs (1000 ms per second is real time)

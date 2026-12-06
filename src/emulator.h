@@ -7,6 +7,7 @@
 #include "cpu/ppc/ppcprocessor.h"
 #include "cpu/arm/armprocessor.h"
 #include "cpu/dsp.h"
+#include "cpu/timesync.h"
 
 #include "debugger/debugger.h"
 
@@ -32,6 +33,7 @@ public:
 	PPCReservation reservation;
 	PPCSystemControl ppcControl;
 	PPCSnoop ppcSnoop;
+	TimeSync timeSync;
 	PPCProcessor ppc[3];
 	ARMProcessor arm;
 	DSPInterpreter dsp;

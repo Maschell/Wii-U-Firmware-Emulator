@@ -10,11 +10,13 @@
 PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, PPCSnoop *snoop, int index) :
 	Processor(emulator, index + 1, true),
 	mmu(&emulator->physmem, &core),
-	jit(&emulator->physmem)
+	jit(&emulator->physmem),
+	hacks(emulator, this)
 {
 	this->reservation = reservation;
 	this->control = control;
 	this->snoop = snoop;
+	instrsPerTick = emulator->options.ppcInstrsPerTick;
 
 	wg = &emulator->hardware.pi.wg[index];
 	
@@ -26,6 +28,7 @@ PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCS
 void PPCProcessor::reset() {
 	jit.reset();
 	core.reset();
+	hacks.reset();
 	core.sprs[PPCCore::PIR] = index - 1;
 	core.sprs[PPCCore::PVR] = 0x70010201;
 	
@@ -38,6 +41,7 @@ void PPCProcessor::reset() {
 	#endif
 	
 	timer = 0;
+	tickInstrs = 0;
 	
 	jitPageBase = 0;
 	jitBudget = 0;
@@ -192,6 +196,11 @@ uint32_t PPCProcessor::execute(uint32_t limit) {
 		applySnoop();
 	}
 
+	// Not with breakpoints or watchpoints: a skip would pass them by
+	if (hacks.isActive() && !hasDebugPoints() && hacks.check()) {
+		return 1; // the hack moved the core on (src/hacks/ppchacks.cpp)
+	}
+
 	uint32_t addr = core.pc;
 	uint32_t instrs = 1;
 	
@@ -202,8 +211,8 @@ uint32_t PPCProcessor::execute(uint32_t limit) {
 			budget = 100 - timer;
 		}
 		
-		// DEC becomes -1 after DEC + 1 instructions
-		uint64_t decrementer = (uint64_t)core.sprs[PPCCore::DEC] + 1;
+		// DEC becomes -1 after DEC + 1 time base ticks
+		uint64_t decrementer = ((uint64_t)core.sprs[PPCCore::DEC] + 1) * instrsPerTick - tickInstrs;
 		if (budget > decrementer) {
 			budget = decrementer;
 		}
@@ -282,23 +291,50 @@ void PPCProcessor::checkDebugPoints() {
 	}
 }
 
-// One timebase tick per instruction. execute ends a block at the instruction
-// that makes DEC -1 or the timer 100.
+// One time base tick per instrsPerTick instructions; the decrementer counts
+// time base ticks. execute ends a block at the instruction that makes DEC -1
+// or the timer 100.
 void PPCProcessor::updateTimer(uint32_t instrs) {
-	uint64_t tb = ((uint64_t)core.sprs[PPCCore::TBU] << 32) | core.sprs[PPCCore::TBL];
-	tb += instrs;
-	core.sprs[PPCCore::TBL] = (uint32_t)tb;
-	core.sprs[PPCCore::TBU] = tb >> 32;
+	tickInstrs += instrs;
+	uint32_t ticks = tickInstrs / instrsPerTick;
+	tickInstrs %= instrsPerTick;
 	
-	core.sprs[PPCCore::DEC] -= instrs;
-	if (core.sprs[PPCCore::DEC] == 0xFFFFFFFF) {
-		core.triggerException(PPCCore::Decrementer);
+	if (ticks) {
+		uint64_t tb = ((uint64_t)core.sprs[PPCCore::TBU] << 32) | core.sprs[PPCCore::TBL];
+		tb += ticks;
+		core.sprs[PPCCore::TBL] = (uint32_t)tb;
+		core.sprs[PPCCore::TBU] = tb >> 32;
+		
+		core.sprs[PPCCore::DEC] -= ticks;
+		if (core.sprs[PPCCore::DEC] == 0xFFFFFFFF) {
+			core.triggerException(PPCCore::Decrementer);
+		}
 	}
 	
 	timer += instrs;
 	if (timer == 100) {
 		checkInterrupts();
 		timer = 0;
+	}
+	
+	// Emulated time against the other cores (TimeSync), not the guest
+	// time base, which the guest can write
+	syncTo(syncTime + ticks);
+}
+
+void PPCProcessor::skipInstrs(uint32_t instrs) {
+	while (instrs > 0) {
+		// Stop at the same boundaries as a block in execute
+		uint32_t chunk = instrs;
+		if (chunk > (uint32_t)(100 - timer)) {
+			chunk = 100 - timer;
+		}
+		uint64_t decrementer = ((uint64_t)core.sprs[PPCCore::DEC] + 1) * instrsPerTick - tickInstrs;
+		if (chunk > decrementer) {
+			chunk = decrementer;
+		}
+		updateTimer(chunk);
+		instrs -= chunk;
 	}
 }
 

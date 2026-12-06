@@ -156,6 +156,9 @@ void ARMProcessor::updateTimer() {
 		hardware->update();
 		checkInterrupts();
 		timer = 100;
+		
+		// The ARM thread drives the EmulatedClock, so its time is the clock
+		syncTo(hardware->clock.now() * TimeSync::TICKS_PER_CLOCK);
 	}
 }
 
@@ -239,8 +242,17 @@ bool ARMProcessor::coprocessorWrite(int coproc, int opc, uint32_t value, int rn,
 		}
 		else if (rn == 7) { // Cache management functions
 			if (rm == 0 && type == 4) { // Wait for interrupt
+				// The clock runs on without ARM instructions; the time is
+				// reported as in updateTimer, so the PPC cores keep up and
+				// the ARM waits for them (TimeSync)
 				while (!hardware->check_interrupts_arm()) {
+					if (isPaused()) {
+						// Wait again after the debugger
+						core.regs[ARMCore::PC] -= 4;
+						return true;
+					}
 					hardware->update();
+					syncTo(hardware->clock.now() * TimeSync::TICKS_PER_CLOCK);
 				}
 				core.triggerException(ARMCore::InterruptRequest);
 				return true;

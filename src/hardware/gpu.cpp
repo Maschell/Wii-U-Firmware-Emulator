@@ -14,6 +14,9 @@
 // Vertical blank of both displays at 60 Hz
 static const uint64_t VSYNC_TICKS = EmulatedClock::FREQUENCY / 60;
 
+// Retry interval of a stalled command stream, about 33 us [V]
+static const uint64_t CP_POLL_TICKS = 64;
+
 
 DCController::DCController(const char *name) {
 	this->name = name;
@@ -228,9 +231,11 @@ void PM4Processor::reset() {
 }
 
 bool PM4Processor::check_interrupts() {
-	if (retired) {
-		retired--;
-		return true;
+	uint32_t count = retired;
+	while (count != 0) {
+		if (retired.compare_exchange_weak(count, count - 1)) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -775,6 +780,65 @@ CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const 
 	pm4(physmem, clock, tiling, backend)
 {
 	this->physmem = physmem;
+	work = false;
+	stop = false;
+	waiting = false;
+	resets = 0;
+}
+
+CPController::~CPController() {
+	shutdown();
+}
+
+void CPController::shutdown() {
+	{
+		std::lock_guard<std::mutex> guard(wake_lock);
+		stop = true;
+	}
+	wake.notify_one();
+	if (thread.joinable()) {
+		thread.join();
+	}
+}
+
+void CPController::kick() {
+	{
+		std::lock_guard<std::mutex> guard(wake_lock);
+		if (!thread.joinable()) {
+			thread = std::thread(&CPController::thread_func, this);
+		}
+		work = true;
+	}
+	wake.notify_one();
+}
+
+// The command processor runs on its own host thread, like the GPU runs next
+// to the CPU on the console: a PPC that submits commands does not execute
+// (and render) them itself any more. It does not take part in TimeSync, the
+// commands of a kick are executed at once in host time, so seen from the
+// emulated time the GPU is a little slower or faster than before, depending
+// on the host [V].
+void CPController::thread_func() {
+	std::unique_lock<std::mutex> guard(wake_lock);
+	while (true) {
+		wake.wait(guard, [this] { return work || stop; });
+		if (stop) return;
+		work = false;
+		uint32_t generation = resets;
+		guard.unlock();
+
+		{
+			std::lock_guard<std::recursive_mutex> pm4_guard(pm4_lock);
+			// A kick from before a reset is dropped: the ring registers are
+			// cleared, the read pointer writeback would go to address 0
+			if (generation == resets) {
+				process();
+				waiting = pm4.busy();
+			}
+		}
+
+		guard.lock();
+	}
 }
 
 bool CPController::check_interrupts() {
@@ -798,8 +862,15 @@ void CPController::reset() {
 	rb_wptr_delay = 0;
 	rb_rptr_wr = 0;
 	me_cntl = 0; // [V] running, the kernel halts it before it loads the microcode
+	waiting = false;
+
+	// Drop the kicks of the old command stream (thread_func)
+	resets++;
+	std::lock_guard<std::mutex> guard(wake_lock);
+	work = false;
 }
 
+// Runs on the command processor thread with pm4_lock held
 void CPController::process() {
 	// A halted micro engine fetches nothing, the ring is processed when it is
 	// started again
@@ -819,12 +890,6 @@ void CPController::process() {
 
 	if (!(rb_cntl & RB_NO_UPDATE)) {
 		physmem->write<uint32_t>(rb_rptr_addr & ~3, rb_rptr);
-	}
-}
-
-void CPController::update() {
-	if (pm4.busy()) {
-		process();
 	}
 }
 
@@ -862,15 +927,15 @@ void CPController::write(uint32_t addr, uint32_t value) {
 	else if (addr == CP_RB_WPTR) {
 		rb_wptr = value;
 		if (rb_cntl & RB_RPTR_WR_ENA) {
-			rb_rptr = rb_rptr_wr;
+			rb_rptr = rb_rptr_wr; // with pm4_lock (GPUController::uses_pm4)
 		}
-		process();
+		kick();
 	}
 	else if (addr == CP_RB_WPTR_DELAY) rb_wptr_delay = value;
 	else if (addr == CP_RB_RPTR_WR) rb_rptr_wr = value;
 	else if (addr == CP_ME_CNTL) {
 		me_cntl = value;
-		if (rb_rptr != rb_wptr) process();
+		if (rb_rptr != rb_wptr) kick();
 	}
 	
 	else if (addr == CP_PFP_UCODE_ADDR) pfp_ucode_addr = value % 0x350;
@@ -1230,8 +1295,8 @@ struct GPUConfigRegister {
 
 static const GPUConfigRegister GPU_CONFIG_REGISTERS[] = {
 	{0x8000, 1, "GRBM_CNTL"},
-	// Status registers: the command processor executes everything
-	// synchronously, so nothing is ever busy and they read as 0 [V]
+	// Status registers: they read as 0, nothing busy, although the command
+	// processor thread may still be executing [V]
 	{0x8010, 2, "GRBM_STATUS, GRBM_STATUS2"},
 	{0x867C, 2, "CP_BUSY_STAT, CP_STAT"},
 	{0x85BC, 1, "CP_SEM_WAIT_TIMER"},
@@ -1305,14 +1370,21 @@ GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock, cons
 	this->clock = clock;
 }
 
+// The command processor thread uses the other members (lock, tiling, hdp):
+// stop it before they are destroyed
+GPUController::~GPUController() {
+	cp.shutdown();
+}
+
 void GPUController::reset() {
+	std::lock_guard<std::recursive_mutex> pm4_guard(cp.pm4_lock);
+	std::lock_guard<std::recursive_mutex> guard(lock);
+
 	memset(rlc_ucode_data, 0, sizeof(rlc_ucode_data));
 	memset(scratch, 0, sizeof(scratch));
 	
 	scratch_umsk = 0;
 	scratch_addr = 0;
-	
-	std::lock_guard<std::recursive_mutex> guard(lock);
 
 	ih_rb_cntl = 0;
 	ih_rb_base = 0;
@@ -1326,6 +1398,7 @@ void GPUController::reset() {
 	ih_dropped = 0;
 
 	next_vsync = VSYNC_TICKS;
+	next_cp_poll = 0;
 
 	rlc_ucode_addr = 0;
 	
@@ -1419,7 +1492,14 @@ void GPUController::update() {
 	if (dma.check_interrupts()) {
 		trigger_irq(0xE0, 0, 0, 0);
 	}
-	cp.update();
+	// A stalled packet waits for memory or a register that the CPU or
+	// another engine writes. The hardware polls (WAIT_REG_MEM has a poll
+	// interval); here the thread retries every CP_POLL_TICKS [V], waking it
+	// at every update would cost more host time than the polling saves.
+	if (cp.stalled() && clock->now() >= next_cp_poll) {
+		cp.kick();
+		next_cp_poll = clock->now() + CP_POLL_TICKS;
+	}
 	if (cp.check_interrupts()) {
 		trigger_irq(0xB5, 0, 0, 0);
 	}
@@ -1432,7 +1512,39 @@ bool GPUController::check_interrupts() {
 	return (ih_rb_wptr & mask) != (ih_rb_rptr & mask);
 }
 
+// Registers whose access needs the PM4 state, so cp.pm4_lock (taken before
+// lock): the register file (context and config registers), the tiling the
+// renderer uses, the soft reset and a write of the ring read pointer.
+// Everything else does not wait while the command processor thread draws.
+bool GPUController::uses_pm4(uint32_t addr, bool write) {
+	switch (addr) {
+		case GPU_GRBM_SOFT_RESET:
+		case GPU_GB_TILING_CONFIG:
+			return true;
+		case GPU_WAIT_UNTIL:
+		case GPU_SCRATCH_UMSK:
+		case GPU_SCRATCH_ADDR:
+		case GPU_CC_RB_BACKEND_DISABLE:
+			return false;
+		// Writes of the ring setup and the micro engine halt wait for the
+		// commands that run (rarely written); reads see the atomics
+		case CPController::CP_RB_BASE:
+		case CPController::CP_RB_CNTL:
+		case CPController::CP_RB_RPTR_ADDR:
+		case CPController::CP_ME_CNTL:
+			return write;
+		case CPController::CP_RB_WPTR:
+			return write && (cp.read(CPController::CP_RB_CNTL) & CPController::RB_RPTR_WR_ENA) != 0;
+	}
+	if (GPU_SCRATCH_START <= addr && addr < GPU_SCRATCH_END) return false;
+	if (GPU_CONTEXT_START <= addr && addr < GPU_CONTEXT_END) return true;
+	if (GPU_CONFIG_START <= addr && addr < GPU_CONFIG_END) return true;
+	return false;
+}
+
 uint32_t GPUController::read(uint32_t addr) {
+	std::unique_lock<std::recursive_mutex> pm4_guard(cp.pm4_lock, std::defer_lock);
+	if (uses_pm4(addr, false)) pm4_guard.lock();
 	std::lock_guard<std::recursive_mutex> guard(lock);
 
 	switch (addr) {
@@ -1481,6 +1593,8 @@ uint32_t GPUController::read(uint32_t addr) {
 }
 
 void GPUController::write(uint32_t addr, uint32_t value) {
+	std::unique_lock<std::recursive_mutex> pm4_guard(cp.pm4_lock, std::defer_lock);
+	if (uses_pm4(addr, true)) pm4_guard.lock();
 	std::lock_guard<std::recursive_mutex> guard(lock);
 
 	if (addr == GPU_IH_RB_BASE) {

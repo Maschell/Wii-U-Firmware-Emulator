@@ -1,6 +1,7 @@
 
 #include "emulator.h"
 #include "processor.h"
+#include "cpu/timesync.h"
 #include "config.h"
 
 #include <algorithm>
@@ -12,6 +13,9 @@ Processor::Processor(Emulator *emulator, int index, bool threaded) {
 	this->hardware = &emulator->hardware;
 	this->threaded = threaded;
 	this->index = index;
+	timeSync = &emulator->timeSync;
+	syncTime = 0;
+	nextSync = 0;
 	enabled = false;
 	paused = true;
 }
@@ -25,12 +29,19 @@ void Processor::start() {
 
 void Processor::pause() {
 	paused = true;
+	if (threaded) {
+		timeSync->wake();
+	}
 	if (threaded && thread.joinable()) {
 		thread.join();
 	}
 }
 
 void Processor::enable() {
+	if (threaded && !enabled) {
+		syncTime = timeSync->join(index);
+		nextSync = syncTime + TimeSync::STEP;
+	}
 	enabled = true;
 	if (threaded && !paused) {
 		thread = std::thread(threadFunc, this);
@@ -39,6 +50,9 @@ void Processor::enable() {
 
 void Processor::disable() {
 	enabled = false;
+	if (threaded) {
+		timeSync->leave(index);
+	}
 	if (threaded && thread.joinable()) {
 		thread.join();
 	}
@@ -67,6 +81,13 @@ void Processor::requestBreak() {
 
 int Processor::getIndex() {
 	return index;
+}
+
+void Processor::reportTime() {
+	nextSync = syncTime + TimeSync::STEP;
+	if (threaded) {
+		timeSync->advance(this, index, syncTime);
+	}
 }
 
 void Processor::threadFunc(Processor *cpu) {
