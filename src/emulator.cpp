@@ -9,6 +9,7 @@
 #include <chrono>
 
 #include <csignal>
+#include <cstdio>
 #include <string>
 
 
@@ -146,4 +147,9 @@ void Emulator::printStatus(double seconds) {
 		" | clock %ims", (int)(hardware.clock.now() * 1000 / EmulatedClock::FREQUENCY)
 	);
 	Sys::out->write("%s\n", line);
+
+	// Redirected into a file stdout is fully buffered: without the flush the
+	// status lines appear only with the next 4 KB of guest output and the
+	// last ones are lost when the run is killed
+	fflush(stdout);
 }

@@ -26,12 +26,14 @@ class PPCProcessor;
 // the code returns when it is 0, when a branch leaves the page, when an
 // instruction raised an exception or at the end of the page, with core.pc
 // set to the next instruction. Branches to the same page jump directly to the
-// target while the budget allows it. jitBudget then tells how many
+// target while the budget allows it (blr/bctr through the label table, a 5
+// byte jump per instruction after the entry table). jitBudget then tells how many
 // instructions ran. If a word changed, the code returns before that
 // instruction with jitCodeChanged set.
 class PPCCodeGenerator {
 public:
-	PPCCodeGenerator();
+	// memBase: host address of physical address 0 (PhysicalMemory)
+	PPCCodeGenerator(char *memBase);
 	
 	char *get();
 	size_t size();
@@ -41,7 +43,7 @@ public:
 private:
 	enum FixupKind {
 		TO_LABEL, TO_NEXT_STUB, TO_MISMATCH_STUB, TO_EXCEPTION, TO_EXIT,
-		TO_MISMATCH
+		TO_MISMATCH, TO_LABEL_TABLE
 	};
 	
 	struct Fixup {
@@ -118,6 +120,9 @@ private:
 	void generateLwbrx(PPCInstruction instr);
 	void generateStwbrx(PPCInstruction instr);
 	
+	int generateTranslate(bool write, size_t *slow);
+	template <class T> void generateLoadAccess(int reg, bool reverse);
+	template <class T> void generateStoreAccess(int reg, bool reverse);
 	template <class T> void generateLoad(PPCInstruction instr);
 	template <class T> void generateLoadu(PPCInstruction instr);
 	template <class T> void generateLoadx(PPCInstruction instr);
@@ -131,6 +136,7 @@ private:
 
 	X86CodeGenerator generator;
 	size_t codeSize;
+	char *memBase;
 	
 	int index; // of the instruction that is translated
 	bool isolatedInstr; // set by generateIsolated / generateError

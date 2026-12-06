@@ -146,6 +146,12 @@ void X86CodeGenerator::addRegReg32(Register reg, Register other) {
 	u8(0xC0 | (other << 3) | reg);
 }
 
+void X86CodeGenerator::addRegReg64(Register reg, Register other) {
+	rex();
+	u8(0x01);
+	u8(0xC0 | (other << 3) | reg);
+}
+
 void X86CodeGenerator::addRegImm32(Register reg, uint32_t value) {
 	u8(0x81);
 	u8(0xC0 | reg);
@@ -594,6 +600,36 @@ void X86CodeGenerator::storeMemImm8(Register base, uint32_t offset, uint8_t valu
 	u8(0xC6);
 	displace(0, base, offset);
 	u8(value);
+}
+
+void X86CodeGenerator::loadMem8zx(Register dest, Register base, uint32_t offset) {
+	u8(0x0F);
+	u8(0xB6);
+	displace(dest << 3, base, offset);
+}
+
+void X86CodeGenerator::loadMem16zx(Register dest, Register base, uint32_t offset) {
+	u8(0x0F);
+	u8(0xB7);
+	displace(dest << 3, base, offset);
+}
+
+void X86CodeGenerator::storeMem8(Register base, uint32_t offset, Register source) {
+	u8(0x88);
+	displace(source << 3, base, offset);
+}
+
+void X86CodeGenerator::storeMem16(Register base, uint32_t offset, Register source) {
+	u8(0x66);
+	u8(0x89);
+	displace(source << 3, base, offset);
+}
+
+void X86CodeGenerator::swap16(Register reg) {
+	u8(0x66);
+	u8(0xC1);
+	u8(0xC0 | reg);
+	u8(8);
 }
 
 void X86CodeGenerator::leaRip64(Register reg) {

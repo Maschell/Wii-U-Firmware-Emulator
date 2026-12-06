@@ -43,6 +43,11 @@ void PPCProcessor::reset() {
 	jitBudget = 0;
 	jitHostPage = nullptr;
 	jitCodeChanged = false;
+	for (int i = 0; i < MMUCache::ENTRIES; i++) {
+		jitNoEntries[i] = {1, 0, 0xFFFFFFFF};
+	}
+	jitReadEntry = jitNoEntries;
+	jitWriteEntry = jitNoEntries;
 
 	batsLogged.clear();
 }
@@ -55,7 +60,7 @@ bool PPCProcessor::loadReserved(uint32_t addr, uint32_t *value) {
 	bool supervisor = !(core.msr & 0x4000);
 	if (!mmu.translate(&addr, MemoryAccess::DataRead, supervisor)) {
 		core.sprs[PPCCore::DAR] = addr;
-		core.sprs[PPCCore::DSISR] = 0x40000000;
+		core.sprs[PPCCore::DSISR] = mmu.fault;
 		core.triggerException(PPCCore::DSI);
 		return false;
 	}
@@ -79,7 +84,7 @@ bool PPCProcessor::storeConditional(uint32_t addr, uint32_t value, bool *success
 	bool supervisor = !(core.msr & 0x4000);
 	if (!mmu.translate(&addr, MemoryAccess::DataWrite, supervisor)) {
 		core.sprs[PPCCore::DAR] = addr;
-		core.sprs[PPCCore::DSISR] = 0x42000000;
+		core.sprs[PPCCore::DSISR] = mmu.fault | 0x02000000; // DSISR[6]: store
 		core.triggerException(PPCCore::DSI);
 		return false;
 	}
@@ -178,6 +183,10 @@ bool PPCProcessor::hasDebugPoints() {
 // timer would raise the decrementer exception or check the interrupts, so
 // both happen after the same instruction as with one instruction per call.
 // Returns the number of instructions.
+// Filled with {1, 0, 0xFFFFFFFF} by the constructor: (addr & ~mask) is
+// always 0
+MMUCacheEntry PPCProcessor::jitNoEntries[MMUCache::ENTRIES];
+
 uint32_t PPCProcessor::execute(uint32_t limit) {
 	if (snoop->pending(index - 1)) {
 		applySnoop();
@@ -200,7 +209,8 @@ uint32_t PPCProcessor::execute(uint32_t limit) {
 		}
 		
 		// The pc must be checked after every instruction
-		if ((core.pc & ~0xFFF) == (DEBUG_POINT & ~0xFFF) || hasDebugPoints()) {
+		bool debugPoints = hasDebugPoints();
+		if ((core.pc & ~0xFFF) == (DEBUG_POINT & ~0xFFF) || debugPoints) {
 			budget = 1;
 		}
 		
@@ -208,10 +218,25 @@ uint32_t PPCProcessor::execute(uint32_t limit) {
 		jitBudget = budget;
 		jitHostPage = physmem->hostPointer(addr & ~0xFFF);
 		
+		if ((core.msr & 0x10) && !debugPoints) {
+			jitReadEntry = mmu.cache.entrySet(MemoryAccess::DataRead, supervisor);
+			jitWriteEntry = mmu.cache.entrySet(MemoryAccess::DataWrite, supervisor);
+		}
+		else {
+			jitReadEntry = jitNoEntries;
+			jitWriteEntry = jitNoEntries;
+		}
+		
 		PPCJIT::Entry entry = jit.lookup(addr);
 		entry(this, jitHostPage);
 		
 		instrs = budget - jitBudget;
+		
+		#if STATS
+		jit.blocks++;
+		if (!jitBudget) jit.budgetEnds++;
+		if (jitCodeChanged) jit.codeChanges++;
+		#endif
 		
 		if (jitCodeChanged) {
 			jitCodeChanged = false;
@@ -225,7 +250,9 @@ uint32_t PPCProcessor::execute(uint32_t limit) {
 		#endif
 	}
 	else {
+		// SRR1[1-4] tell the cause
 		core.triggerException(PPCCore::ISI);
+		core.sprs[PPCCore::SRR1] |= mmu.fault;
 	}
 	
 	updateTimer(instrs);
@@ -242,7 +269,7 @@ void PPCProcessor::checkDebugPoints() {
 	if (core.pc == DEBUG_POINT) {
 		uint32_t addr = core.regs[6];
 		uint32_t length = core.regs[7];
-		mmu.translate(&addr, MemoryAccess::DataRead, true);
+		mmu.translate(&addr, MemoryAccess::DataRead, true, true);
 		
 		Buffer data = physmem->read(addr, length);
 		std::string string = data.tostring();

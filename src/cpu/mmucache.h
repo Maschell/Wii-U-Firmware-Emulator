@@ -14,8 +14,17 @@ struct MMUCacheEntry {
 };
 
 
+// Translations per access type and privilege level, ENTRIES of them
+// indexed by bits 12-17 of the virtual address (an entry may cover more than
+// one 4 KB page: BAT blocks, ARM sections)
 class MMUCache {
 public:
+	static const int ENTRIES = 64;
+	
+	static int indexOf(uint32_t vaddr) {
+		return (vaddr >> 12) & (ENTRIES - 1);
+	}
+	
 	MMUCache();
 	
 	void reset();
@@ -24,10 +33,10 @@ public:
 	
 	// Called on every instruction fetch and memory access (inline)
 	bool translate(uint32_t *addr, MemoryAccess type, bool supervisor) {
-		int index = (int)type * 2 + supervisor;
-		uint32_t mask = entries[index].mask;
-		if ((*addr & ~mask) == entries[index].vaddr) {
-			*addr = (*addr & mask) | entries[index].paddr;
+		MMUCacheEntry &entry = entries[(int)type * 2 + supervisor][indexOf(*addr)];
+		uint32_t mask = entry.mask;
+		if ((*addr & ~mask) == entry.vaddr) {
+			*addr = (*addr & mask) | entry.paddr;
 			#if STATS
 			hits++;
 			#endif
@@ -37,6 +46,11 @@ public:
 		misses++;
 		#endif
 		return false;
+	}
+	
+	// The ENTRIES entries that translate uses (read by the PPC JIT code)
+	MMUCacheEntry *entrySet(MemoryAccess type, bool supervisor) {
+		return entries[(int)type * 2 + supervisor];
 	}
 	
 	// Incremented by every invalidate(): lets other translation caches
@@ -49,5 +63,5 @@ public:
 	#endif
 	
 private:
-	MMUCacheEntry entries[6];
+	MMUCacheEntry entries[6][ENTRIES];
 };

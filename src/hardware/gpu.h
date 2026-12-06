@@ -605,6 +605,7 @@ public:
 
 private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);
+	void publish_view();
 	void check_config_reg(uint32_t addr, const char *access);
 
 	PhysicalMemory *physmem;
@@ -622,6 +623,15 @@ private:
 	// threads. Recursive because PM4 type 0 packets write GPU registers
 	// through physical memory while the lock is held.
 	std::recursive_mutex lock;
+
+	// Copy of the scanout surfaces and the tiling for the debugger (scanout
+	// dumps, screenshots, live window), updated when their registers are
+	// written. The readers take only view_lock: the PPC threads take lock
+	// on every GPU register access and kept the main thread (status line,
+	// scanout poll) waiting for seconds.
+	std::mutex view_lock;
+	DCController::Surface view_surfaces[2] = {};
+	GPUTiling view_tiling;
 
 	uint32_t ih_rb_cntl;
 	uint32_t ih_rb_base;

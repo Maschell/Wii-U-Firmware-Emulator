@@ -1339,6 +1339,16 @@ void GPUController::reset() {
 	cp.reset();
 	dma.reset();
 	hdp.reset();
+	
+	publish_view();
+}
+
+// Called with lock held
+void GPUController::publish_view() {
+	std::lock_guard<std::mutex> guard(view_lock);
+	view_surfaces[0] = dc0.surface();
+	view_surfaces[1] = dc1.surface();
+	view_tiling = tiling;
 }
 
 // Interrupt handler ring buffer (IH)
@@ -1521,6 +1531,7 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 	else if (addr == GPU_GB_TILING_CONFIG) {
 		gb_tiling_config = value;
 		tiling.set_config(value);
+		publish_view();
 	}
 	else if (addr == GPU_CC_RB_BACKEND_DISABLE) cc_rb_backend_disable = value;
 	
@@ -1532,8 +1543,14 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 		}
 	}
 	
-	else if (GPU_DC0_START <= addr && addr < GPU_DC0_END) dc0.write(addr - GPU_DC0_START, value);
-	else if (GPU_DC1_START <= addr && addr < GPU_DC1_END) dc1.write(addr - GPU_DC1_START, value);
+	else if (GPU_DC0_START <= addr && addr < GPU_DC0_END) {
+		dc0.write(addr - GPU_DC0_START, value);
+		publish_view();
+	}
+	else if (GPU_DC1_START <= addr && addr < GPU_DC1_END) {
+		dc1.write(addr - GPU_DC1_START, value);
+		publish_view();
+	}
 	else if (GPU_CP_START <= addr && addr < GPU_CP_END) cp.write(addr, value);
 	else if (GPU_DMA_START <= addr && addr < GPU_DMA_END) dma.write(addr, value);
 	else if (GPU_HDP_START <= addr && addr < GPU_HDP_END) hdp.write(addr, value);
@@ -1552,8 +1569,8 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 
 
 DCController::Surface GPUController::scanout_surface(int screen) {
-	std::lock_guard<std::recursive_mutex> guard(lock);
-	return screen == 0 ? dc0.surface() : dc1.surface();
+	std::lock_guard<std::mutex> guard(view_lock);
+	return view_surfaces[screen == 0 ? 0 : 1];
 }
 
 void GPUController::log_draws(uint32_t count) {
@@ -1561,6 +1578,6 @@ void GPUController::log_draws(uint32_t count) {
 }
 
 GPUTiling GPUController::tiling_info() {
-	std::lock_guard<std::recursive_mutex> guard(lock);
-	return tiling;
+	std::lock_guard<std::mutex> guard(view_lock);
+	return view_tiling;
 }

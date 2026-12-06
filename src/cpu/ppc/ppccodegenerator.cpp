@@ -9,6 +9,7 @@
 #include "common/platform.h"
 
 #include <cstring>
+#include <type_traits>
 
 
 #define PC offsetof(PPCProcessor, core.pc)
@@ -21,6 +22,9 @@
 #define BUDGET offsetof(PPCProcessor, jitBudget)
 #define HOSTPAGE offsetof(PPCProcessor, jitHostPage)
 #define CODECHANGED offsetof(PPCProcessor, jitCodeChanged)
+#define READENTRY offsetof(PPCProcessor, jitReadEntry)
+#define WRITEENTRY offsetof(PPCProcessor, jitWriteEntry)
+#define RESERVATION offsetof(PPCProcessor, reservation)
 
 
 
@@ -81,7 +85,8 @@ static JIT_ABI bool storeMemory(PPCProcessor *cpu, uint32_t addr, uint32_t value
 }
 
 
-PPCCodeGenerator::PPCCodeGenerator() : generator(0x20000) {
+PPCCodeGenerator::PPCCodeGenerator(char *memBase) : generator(0x20000) {
+	this->memBase = memBase;
 	index = 0;
 	codeSize = 0;
 	isolatedInstr = false;
@@ -110,8 +115,9 @@ void PPCCodeGenerator::generatePage(const uint32_t *words) {
 	fixups.clear();
 	
 	// Pass 2: the code. The entry table (a 5 byte jump per instruction)
-	// comes first.
-	generator.seek(0x400 * 5);
+	// comes first, then the label table (the same for the labels, the
+	// targets of blr/bctr in the page).
+	generator.seek(0x400 * 10);
 	for (int i = 0; i < 0x400; i++) {
 		PPCInstruction instr;
 		instr.value = words[i];
@@ -180,6 +186,7 @@ void PPCCodeGenerator::generatePage(const uint32_t *words) {
 		else if (fixup.kind == TO_EXCEPTION) target = exceptionExit;
 		else if (fixup.kind == TO_EXIT) target = exitCommon;
 		else if (fixup.kind == TO_MISMATCH) target = mismatchCommon;
+		else if (fixup.kind == TO_LABEL_TABLE) target = 0x400 * 5;
 		generator.patchRel32(fixup.pos, target);
 	}
 	
@@ -187,6 +194,10 @@ void PPCCodeGenerator::generatePage(const uint32_t *words) {
 	for (int i = 0; i < 0x400; i++) {
 		size_t pos = generator.jumpRel32();
 		generator.patchRel32(pos, entries[i]);
+	}
+	for (int i = 0; i < 0x400; i++) {
+		size_t pos = generator.jumpRel32();
+		generator.patchRel32(pos, labels[i]);
 	}
 }
 
@@ -579,11 +590,139 @@ void PPCCodeGenerator::generateAddressX(PPCInstruction instr) {
 	}
 }
 
+// ESI = effective address. Translates it with the MMU cache entries of the
+// block (PPCProcessor::jitReadEntry/jitWriteEntry, the same index and test
+// as MMUCache::translate) and checks that the physical address is RAM:
+// RCX = host address. Everything else jumps to the slow path (the
+// positions are stored in slow, the count is returned), which calls
+// PPCProcessor::read/write: misses, translation off, watchpoints, MMIO
+// (isHardware, here 0x0C000000-0x0DFFFFFF and 0xD0000000 and above, which
+// also covers 0xFFE00000 of translatePhysical), and for stores the write
+// gather pipe (WPAR) and granules reserved by a core (PPCReservation::store
+// takes the lock then).
+int PPCCodeGenerator::generateTranslate(bool write, size_t *slow) {
+	int count = 0;
+	generator.loadMem64(RCX, RDI, write ? WRITEENTRY : READENTRY);
+	generator.movReg32(RAX, RSI);
+	generator.shrImm32(RAX, 12);
+	generator.andImm32(RAX, MMUCache::ENTRIES - 1);
+	generator.imulRegImm32(RAX, RAX, sizeof(MMUCacheEntry));
+	generator.addRegReg64(RCX, RAX);
+	generator.loadMem32(RAX, RCX, offsetof(MMUCacheEntry, mask));
+	generator.movReg32(RDX, RAX);
+	generator.notReg32(RDX);
+	generator.andReg32(RDX, RSI);
+	generator.cmpRegMem32(RDX, RCX, offsetof(MMUCacheEntry, vaddr));
+	slow[count++] = generator.jumpIfRel32(COND_NE);
+	
+	// EDX = physical address
+	generator.movReg32(RDX, RSI);
+	generator.andReg32(RDX, RAX);
+	generator.orRegMem32(RDX, RCX, offsetof(MMUCacheEntry, paddr));
+	
+	generator.compareImm32(RDX, 0xD0000000);
+	slow[count++] = generator.jumpIfRel32(COND_AE);
+	generator.movReg32(RAX, RDX);
+	generator.andImm32(RAX, 0xFE000000);
+	generator.compareImm32(RAX, 0x0C000000);
+	slow[count++] = generator.jumpIfRel32(COND_E);
+	
+	if (write) {
+		// ECX = granule
+		generator.movReg32(RCX, RDX);
+		generator.andImm32(RCX, ~0x1F);
+		generator.loadMem32(RAX, RDI, SPR(WPAR));
+		generator.andImm32(RAX, ~0x1F);
+		generator.cmpRegReg32(RAX, RCX);
+		slow[count++] = generator.jumpIfRel32(COND_E);
+		
+		generator.loadMem64(RAX, RDI, RESERVATION);
+		for (int core = 0; core < 3; core++) {
+			generator.cmpRegMem32(RCX, RAX, PPCReservation::granulesOffset() + core * 4);
+			slow[count++] = generator.jumpIfRel32(COND_E);
+		}
+	}
+	
+	generator.movImm64(RCX, (uint64_t)memBase);
+	generator.addRegReg64(RCX, RDX);
+	return count;
+}
+
+// ESI = effective address; loads into rD (reverse: byte reversed, lwbrx)
+template <class T>
+void PPCCodeGenerator::generateLoadAccess(int reg, bool reverse) {
+	size_t slow[8];
+	int count = generateTranslate(false, slow);
+	if (sizeof(T) == 1) {
+		generator.loadMem8zx(RAX, RCX, 0);
+	}
+	else if (sizeof(T) == 2) {
+		generator.loadMem16zx(RAX, RCX, 0);
+		generator.swap16(RAX);
+		if (std::is_signed<T>::value) {
+			generator.movsx16(RAX, RAX);
+		}
+	}
+	else {
+		generator.loadMem32(RAX, RCX, 0);
+		if (!reverse) {
+			generator.swap32(RAX);
+		}
+	}
+	generator.storeMem32(RDI, REG(reg), RAX);
+	generator.loadMem64(RSI, RDI, HOSTPAGE);
+	size_t done = generator.jumpRel32();
+	
+	for (int i = 0; i < count; i++) {
+		generator.patchRel32(slow[i], generator.tell());
+	}
+	generator.lea64(RDX, RDI, REG(reg));
+	callMemoryHelper((uint64_t)loadMemory<T>);
+	if (reverse) {
+		generator.loadMem32(RAX, RDI, REG(reg));
+		generator.swap32(RAX);
+		generator.storeMem32(RDI, REG(reg), RAX);
+	}
+	generator.patchRel32(done, generator.tell());
+}
+
+// ESI = effective address; stores rS (reverse: byte reversed, stwbrx)
+template <class T>
+void PPCCodeGenerator::generateStoreAccess(int reg, bool reverse) {
+	size_t slow[8];
+	int count = generateTranslate(true, slow);
+	generator.loadMem32(RAX, RDI, REG(reg));
+	if (sizeof(T) == 1) {
+		generator.storeMem8(RCX, 0, RAX);
+	}
+	else if (sizeof(T) == 2) {
+		generator.swap16(RAX);
+		generator.storeMem16(RCX, 0, RAX);
+	}
+	else {
+		if (!reverse) {
+			generator.swap32(RAX);
+		}
+		generator.storeMem32(RCX, 0, RAX);
+	}
+	generator.loadMem64(RSI, RDI, HOSTPAGE);
+	size_t done = generator.jumpRel32();
+	
+	for (int i = 0; i < count; i++) {
+		generator.patchRel32(slow[i], generator.tell());
+	}
+	generator.loadMem32(RDX, RDI, REG(reg));
+	if (reverse) {
+		generator.swap32(RDX);
+	}
+	callMemoryHelper((uint64_t)storeMemory<T>);
+	generator.patchRel32(done, generator.tell());
+}
+
 template <class T>
 void PPCCodeGenerator::generateLoad(PPCInstruction instr) {
 	generateAddressD(instr);
-	generator.lea64(RDX, RDI, REG(instr.rD()));
-	callMemoryHelper((uint64_t)loadMemory<T>);
+	generateLoadAccess<T>(instr.rD(), false);
 	endInstr();
 }
 
@@ -591,8 +730,7 @@ template <class T>
 void PPCCodeGenerator::generateLoadu(PPCInstruction instr) {
 	generator.loadMem32(RSI, RDI, REG(instr.rA()));
 	generator.addRegImm32(RSI, instr.d());
-	generator.lea64(RDX, RDI, REG(instr.rD()));
-	callMemoryHelper((uint64_t)loadMemory<T>);
+	generateLoadAccess<T>(instr.rD(), false);
 	generator.addMemImm32(RDI, REG(instr.rA()), instr.d());
 	endInstr();
 }
@@ -600,16 +738,14 @@ void PPCCodeGenerator::generateLoadu(PPCInstruction instr) {
 template <class T>
 void PPCCodeGenerator::generateLoadx(PPCInstruction instr) {
 	generateAddressX(instr);
-	generator.lea64(RDX, RDI, REG(instr.rD()));
-	callMemoryHelper((uint64_t)loadMemory<T>);
+	generateLoadAccess<T>(instr.rD(), false);
 	endInstr();
 }
 
 template <class T>
 void PPCCodeGenerator::generateStore(PPCInstruction instr) {
 	generateAddressD(instr);
-	generator.loadMem32(RDX, RDI, REG(instr.rS()));
-	callMemoryHelper((uint64_t)storeMemory<T>);
+	generateStoreAccess<T>(instr.rS(), false);
 	endInstr();
 }
 
@@ -617,8 +753,7 @@ template <class T>
 void PPCCodeGenerator::generateStoreu(PPCInstruction instr) {
 	generator.loadMem32(RSI, RDI, REG(instr.rA()));
 	generator.addRegImm32(RSI, instr.d());
-	generator.loadMem32(RDX, RDI, REG(instr.rS()));
-	callMemoryHelper((uint64_t)storeMemory<T>);
+	generateStoreAccess<T>(instr.rS(), false);
 	generator.addMemImm32(RDI, REG(instr.rA()), instr.d());
 	endInstr();
 }
@@ -626,26 +761,19 @@ void PPCCodeGenerator::generateStoreu(PPCInstruction instr) {
 template <class T>
 void PPCCodeGenerator::generateStorex(PPCInstruction instr) {
 	generateAddressX(instr);
-	generator.loadMem32(RDX, RDI, REG(instr.rS()));
-	callMemoryHelper((uint64_t)storeMemory<T>);
+	generateStoreAccess<T>(instr.rS(), false);
 	endInstr();
 }
 
 void PPCCodeGenerator::generateLwbrx(PPCInstruction instr) {
 	generateAddressX(instr);
-	generator.lea64(RDX, RDI, REG(instr.rD()));
-	callMemoryHelper((uint64_t)loadMemory<uint32_t>);
-	generator.loadMem32(RAX, RDI, REG(instr.rD()));
-	generator.swap32(RAX);
-	generator.storeMem32(RDI, REG(instr.rD()), RAX);
+	generateLoadAccess<uint32_t>(instr.rD(), true);
 	endInstr();
 }
 
 void PPCCodeGenerator::generateStwbrx(PPCInstruction instr) {
 	generateAddressX(instr);
-	generator.loadMem32(RDX, RDI, REG(instr.rS()));
-	generator.swap32(RDX);
-	callMemoryHelper((uint64_t)storeMemory<uint32_t>);
+	generateStoreAccess<uint32_t>(instr.rS(), true);
 	endInstr();
 }
 
@@ -708,15 +836,12 @@ void PPCCodeGenerator::generateBc(PPCInstruction instr) {
 	endInstr();
 }
 
-// bclr and bcctr. The interpreter (checkCondition) decrements the CTR in a
-// different way than the opcode 16 fast path, so the forms that decrement
-// the CTR stay in the interpreter.
+// bclr and bcctr (bcctr with CTR decrement is an invalid form; like the
+// interpreter, it branches to the decremented CTR). A target in the same page
+// is reached through the label table while the budget allows it; a target
+// with the low bits set leaves the page like before (the interpreter keeps
+// them in the pc).
 void PPCCodeGenerator::generateBranchSpr(PPCInstruction instr, uint32_t spr) {
-	if (!(instr.bo() & 4)) {
-		generateUnimplemented(instr);
-		return;
-	}
-	
 	size_t jumps[2];
 	int count = generateConditionCheck(instr, jumps);
 	generator.loadMem32(RAX, RDI, spr);
@@ -724,8 +849,27 @@ void PPCCodeGenerator::generateBranchSpr(PPCInstruction instr, uint32_t spr) {
 		loadNextPC(RDX);
 		generator.storeMem32(RDI, SPR(LR), RDX);
 	}
-	generator.storeMem32(RDI, PC, RAX);
 	generator.subMemImm8(RDI, BUDGET, 1);
+	size_t budgetEnd = generator.jumpIfRel32(COND_E);
+	
+	// EDX = page offset of the target
+	generator.movReg32(RDX, RAX);
+	generator.subRegMem32(RDX, RDI, PAGEBASE);
+	generator.movReg32(RCX, RDX);
+	generator.andImm32(RCX, 0xFFFFF003);
+	size_t otherPage = generator.jumpIfRel32(COND_NE);
+	
+	generator.shrImm32(RDX, 2);
+	generator.imulRegImm32(RDX, RDX, 5);
+	generator.leaRip64(RCX);
+	Fixup fixup = {generator.tell() - 4, TO_LABEL_TABLE, 0};
+	fixups.push_back(fixup);
+	generator.addRegReg64(RCX, RDX);
+	generator.jumpReg64(RCX);
+	
+	generator.patchRel32(budgetEnd, generator.tell());
+	generator.patchRel32(otherPage, generator.tell());
+	generator.storeMem32(RDI, PC, RAX);
 	generator.ret();
 	for (int i = 0; i < count; i++) {
 		generator.patchRel32(jumps[i], generator.tell());

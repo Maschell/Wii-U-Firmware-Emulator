@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <atomic>
 #include <mutex>
 
@@ -47,6 +48,12 @@ public:
 		std::lock_guard<std::mutex> guard(mutex);
 		cancel(granule);
 		store();
+	}
+	
+	// Offset of the granules of the three cores (uint32_t each), the PPC JIT
+	// code does the check of store inline
+	static size_t granulesOffset() {
+		return offsetof(PPCReservation, granules);
 	}
 	
 private:

@@ -26,10 +26,9 @@ void MMUCache::invalidate() {
 }
 
 void MMUCache::update(MemoryAccess type, bool supervisor, uint32_t vaddr, uint32_t paddr, uint32_t mask) {
-	int index = (int)type * 2 + supervisor;
-	
-	entries[index].vaddr = vaddr & ~mask;
-	entries[index].paddr = paddr;
-	entries[index].mask = mask;
+	MMUCacheEntry &entry = entries[(int)type * 2 + supervisor][indexOf(vaddr)];
+	entry.vaddr = vaddr & ~mask;
+	entry.paddr = paddr;
+	entry.mask = mask;
 }
 

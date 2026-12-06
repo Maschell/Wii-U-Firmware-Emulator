@@ -41,6 +41,9 @@ public:
 	uint64_t instrsExecuted; // without the ones that ran in the interpreter
 	uint64_t instrsCompiled;
 	uint64_t instrSize;
+	uint64_t blocks; // calls into the code (PPCProcessor::execute)
+	uint64_t budgetEnds; // blocks that ended because the budget was used up
+	uint64_t codeChanges; // pages translated again because a word changed
 	#endif
 	
 private:

@@ -17,6 +17,9 @@ PPCJIT::PPCJIT(PhysicalMemory *physmem) {
 	instrsExecuted = 0;
 	instrsCompiled = 0;
 	instrSize = 0;
+	blocks = 0;
+	budgetEnds = 0;
+	codeChanges = 0;
 	#endif
 }
 
@@ -32,6 +35,9 @@ void PPCJIT::reset() {
 	#if STATS
 	instrsCompiled = 0;
 	instrsExecuted = 0;
+	blocks = 0;
+	budgetEnds = 0;
+	codeChanges = 0;
 	#endif
 }
 
@@ -70,7 +76,7 @@ char *PPCJIT::generateCode(uint32_t addr) {
 		words[i] = physmem->read<uint32_t>(addr + i * 4);
 	}
 	
-	PPCCodeGenerator generator;
+	PPCCodeGenerator generator(physmem->hostPointer(0));
 	generator.generatePage(words);
 	
 	size_t size = generator.size();

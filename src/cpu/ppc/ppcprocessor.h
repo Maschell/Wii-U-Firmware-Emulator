@@ -34,7 +34,7 @@ public:
 		bool supervisor = !(core.msr & 0x4000);
 		if (!mmu.translate(&addr, MemoryAccess::DataRead, supervisor)) {
 			core.sprs[PPCCore::DAR] = addr;
-			core.sprs[PPCCore::DSISR] = 0x40000000;
+			core.sprs[PPCCore::DSISR] = mmu.fault;
 			core.triggerException(PPCCore::DSI);
 			return false;
 		}
@@ -56,7 +56,7 @@ public:
 		bool supervisor = !(core.msr & 0x4000);
 		if (!mmu.translate(&addr, MemoryAccess::DataWrite, supervisor)) {
 			core.sprs[PPCCore::DAR] = addr;
-			core.sprs[PPCCore::DSISR] = 0x42000000;
+			core.sprs[PPCCore::DSISR] = mmu.fault | 0x02000000; // DSISR[6]: store
 			core.triggerException(PPCCore::DSI);
 			return false;
 		}
@@ -116,6 +116,15 @@ public:
 	uint32_t jitBudget;
 	char *jitHostPage;
 	bool jitCodeChanged;
+	
+	// MMU cache entries (MMUCache::ENTRIES) of the data reads and writes of
+	// the block (the MSR does not change in a block): the code accesses RAM
+	// inline on a hit. With data translation off or watchpoints set they
+	// point to jitNoEntries, which never match, and every access calls
+	// read/write.
+	MMUCacheEntry *jitReadEntry;
+	MMUCacheEntry *jitWriteEntry;
+	static MMUCacheEntry jitNoEntries[MMUCache::ENTRIES];
 	
 	#if STATS
 	uint64_t instrsExecuted;

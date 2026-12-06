@@ -38,9 +38,10 @@ int cntlzw(uint32_t value) {
 bool checkCondition(PPCInstruction *instr, PPCProcessor *cpu) {
 	int bo = instr->bo();
 	if (!(bo & 4)) {
+		// BO[3] (bo & 2): branch if CTR == 0, else if CTR != 0
 		cpu->core.sprs[PPCCore::CTR]--;
-		if ((bo & 2) && cpu->core.sprs[PPCCore::CTR] != 0) return false;
-		else if (cpu->core.sprs[PPCCore::CTR] == 0) return false;
+		bool zero = cpu->core.sprs[PPCCore::CTR] == 0;
+		if (zero != (bool)(bo & 2)) return false;
 	}
 	if (bo & 0x10) return true;
 	if (bo & 8) return (cpu->core.cr >> (31 - instr->bi())) & 1;
@@ -110,7 +111,7 @@ void PPCInstr_icbi(PPCInstruction *instr, PPCProcessor *cpu) {
 	for (MemoryAccess type : types) {
 		for (int supervisor = 0; supervisor < 2; supervisor++) {
 			uint32_t phys = addr;
-			if (cpu->mmu.translate(&phys, type, supervisor)) {
+			if (cpu->mmu.translate(&phys, type, supervisor, true)) {
 				cpu->invalidateCode(phys);
 			}
 		}
@@ -118,6 +119,67 @@ void PPCInstr_icbi(PPCInstruction *instr, PPCProcessor *cpu) {
 }
 
 /********** NORMAL INSTRUCTIONS **********/
+
+void PPCInstr_addi(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t base = instr->rA() ? cpu->core.regs[instr->rA()] : 0;
+	cpu->core.regs[instr->rD()] = base + instr->simm();
+}
+
+void PPCInstr_addis(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t base = instr->rA() ? cpu->core.regs[instr->rA()] : 0;
+	cpu->core.regs[instr->rD()] = base + ((uint32_t)instr->simm() << 16);
+}
+
+void PPCInstr_rlwimi(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t mask = genmask(instr->mb(), instr->me());
+	uint32_t value = rotl(cpu->core.regs[instr->rS()], instr->sh());
+	uint32_t result = (value & mask) | (cpu->core.regs[instr->rA()] & ~mask);
+	if (instr->rc()) updateConditions(&cpu->core, result);
+	cpu->core.regs[instr->rA()] = result;
+}
+
+void PPCInstr_rlwinm(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t mask = genmask(instr->mb(), instr->me());
+	uint32_t result = rotl(cpu->core.regs[instr->rS()], instr->sh()) & mask;
+	if (instr->rc()) updateConditions(&cpu->core, result);
+	cpu->core.regs[instr->rA()] = result;
+}
+
+void PPCInstr_rlwnm(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t mask = genmask(instr->mb(), instr->me());
+	int bits = cpu->core.regs[instr->rB()] & 0x1F;
+	uint32_t result = rotl(cpu->core.regs[instr->rS()], bits) & mask;
+	if (instr->rc()) updateConditions(&cpu->core, result);
+	cpu->core.regs[instr->rA()] = result;
+}
+
+void PPCInstr_ori(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.regs[instr->rA()] = cpu->core.regs[instr->rS()] | instr->uimm();
+}
+
+void PPCInstr_oris(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.regs[instr->rA()] = cpu->core.regs[instr->rS()] | (instr->uimm() << 16);
+}
+
+void PPCInstr_xori(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.regs[instr->rA()] = cpu->core.regs[instr->rS()] ^ instr->uimm();
+}
+
+void PPCInstr_xoris(PPCInstruction *instr, PPCProcessor *cpu) {
+	cpu->core.regs[instr->rA()] = cpu->core.regs[instr->rS()] ^ (instr->uimm() << 16);
+}
+
+void PPCInstr_andi(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t result = cpu->core.regs[instr->rS()] & instr->uimm();
+	updateConditions(&cpu->core, result);
+	cpu->core.regs[instr->rA()] = result;
+}
+
+void PPCInstr_andis(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t result = cpu->core.regs[instr->rS()] & (instr->uimm() << 16);
+	updateConditions(&cpu->core, result);
+	cpu->core.regs[instr->rA()] = result;
+}
 
 void PPCInstr_mulli(PPCInstruction *instr, PPCProcessor *cpu) {
 	cpu->core.regs[instr->rD()] = cpu->core.regs[instr->rA()] * instr->simm();
@@ -219,7 +281,10 @@ void PPCInstr_divwu(PPCInstruction *instr, PPCProcessor *cpu) {
 void PPCInstr_divw(PPCInstruction *instr, PPCProcessor *cpu) {
 	int32_t dividend = cpu->core.regs[instr->rA()];
 	int32_t divisor = cpu->core.regs[instr->rB()];
-	if (divisor != 0) {
+	// The result of a division by 0 and of 0x80000000 / -1 is undefined
+	// (PowerPC architecture); rD keeps its value in both cases [V], the host
+	// division would raise an exception for the second one.
+	if (divisor != 0 && !(dividend == INT32_MIN && divisor == -1)) {
 		int32_t result = dividend / divisor;
 		if (instr->rc()) updateConditions(&cpu->core, result);
 		cpu->core.regs[instr->rD()] = result;
@@ -511,6 +576,25 @@ void PPCInstr_mcrf(PPCInstruction *instr, PPCProcessor *cpu) {
 	cpu->core.cr = (cpu->core.cr & ~mask) | (field << (28 - 4 * crfD));
 }
 
+void PPCInstr_b(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t target = instr->aa() ? instr->li() : cpu->core.pc - 4 + instr->li();
+	if (instr->lk()) {
+		cpu->core.sprs[PPCCore::LR] = cpu->core.pc;
+	}
+	cpu->core.pc = target;
+}
+
+void PPCInstr_bc(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t target = instr->aa() ? instr->bd() : cpu->core.pc - 4 + instr->bd();
+	// LR is written whether the branch is taken or not
+	if (instr->lk()) {
+		cpu->core.sprs[PPCCore::LR] = cpu->core.pc;
+	}
+	if (checkCondition(instr, cpu)) {
+		cpu->core.pc = target;
+	}
+}
+
 void PPCInstr_bclr(PPCInstruction *instr, PPCProcessor *cpu) {
 	if (checkCondition(instr, cpu)) {
 		uint32_t target = cpu->core.sprs[PPCCore::LR];
@@ -554,9 +638,9 @@ void PPCInstr_mtspr(PPCInstruction *instr, PPCProcessor *cpu) {
 	PPCCore::SPR spr = convertSpr(instr->spr());
 	cpu->core.sprs[spr] = cpu->core.regs[instr->rS()];
 
-	// BAT registers (IBAT0-7, DBAT0-7): the translation cache may still hold
-	// a translation of the old mapping.
-	if (PPCCore::IBAT0U <= spr && spr <= PPCCore::DBAT4U + 7) {
+	// BAT registers (IBAT0-7, DBAT0-7) and HID4 (SBE enables BAT4-7): the
+	// translation cache may still hold a translation of the old mapping.
+	if ((PPCCore::IBAT0U <= spr && spr <= PPCCore::DBAT4U + 7) || spr == PPCCore::HID4) {
 		cpu->mmu.cache.invalidate();
 		cpu->logBATWrite(instr->spr(), cpu->core.regs[instr->rS()]);
 	}
@@ -590,6 +674,16 @@ void PPCInstr_mtspr(PPCInstruction *instr, PPCProcessor *cpu) {
 
 void PPCInstr_sc(PPCInstruction *instr, PPCProcessor *cpu) {
 	return cpu->core.triggerException(PPCCore::SystemCall);
+}
+
+template <class T>
+void PPCInstr_load(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + instr->d();
+	
+	T value;
+	if (cpu->read<T>(addr, &value)) {
+		cpu->core.regs[instr->rD()] = value;
+	}
 }
 
 template <class T>
@@ -645,6 +739,19 @@ void PPCInstr_lhbrx(PPCInstruction *instr, PPCProcessor *cpu) {
 	if (cpu->read<uint16_t>(addr, &value)) {
 		cpu->core.regs[instr->rD()] = (uint16_t)((value >> 8) | (value << 8));
 	}
+}
+
+void PPCInstr_lwbrx(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	uint32_t value;
+	if (cpu->read<uint32_t>(addr, &value)) {
+		cpu->core.regs[instr->rD()] = __builtin_bswap32(value);
+	}
+}
+
+void PPCInstr_stwbrx(PPCInstruction *instr, PPCProcessor *cpu) {
+	uint32_t addr = (instr->rA() ? cpu->core.regs[instr->rA()] : 0) + cpu->core.regs[instr->rB()];
+	cpu->write<uint32_t>(addr, __builtin_bswap32(cpu->core.regs[instr->rS()]));
 }
 
 void PPCInstr_sthbrx(PPCInstruction *instr, PPCProcessor *cpu) {
@@ -1336,6 +1443,27 @@ PPCInstrFunc PPCInstruction::decode() {
 		}
 	}
 	else if (type == 7) return PPCInstr_mulli;
+	else if (type == 14) return PPCInstr_addi;
+	else if (type == 15) return PPCInstr_addis;
+	else if (type == 16) return PPCInstr_bc;
+	else if (type == 18) return PPCInstr_b;
+	else if (type == 20) return PPCInstr_rlwimi;
+	else if (type == 21) return PPCInstr_rlwinm;
+	else if (type == 23) return PPCInstr_rlwnm;
+	else if (type == 24) return PPCInstr_ori;
+	else if (type == 25) return PPCInstr_oris;
+	else if (type == 26) return PPCInstr_xori;
+	else if (type == 27) return PPCInstr_xoris;
+	else if (type == 28) return PPCInstr_andi;
+	else if (type == 29) return PPCInstr_andis;
+	else if (type == 32) return PPCInstr_load<uint32_t>;
+	else if (type == 33) return PPCInstr_loadu<uint32_t>;
+	else if (type == 34) return PPCInstr_load<uint8_t>;
+	else if (type == 35) return PPCInstr_loadu<uint8_t>;
+	else if (type == 40) return PPCInstr_load<uint16_t>;
+	else if (type == 41) return PPCInstr_loadu<uint16_t>;
+	else if (type == 42) return PPCInstr_load<int16_t>;
+	else if (type == 43) return PPCInstr_loadu<int16_t>;
 	else if (type == 8) return PPCInstr_subfic;
 	else if (type == 10) return PPCInstr_cmpli;
 	else if (type == 11) return PPCInstr_cmpi;
@@ -1404,6 +1532,9 @@ PPCInstrFunc PPCInstruction::decode() {
 		else if (type == 235) return PPCInstr_mullw;
 		else if (type == 247) return PPCInstr_storeux<uint8_t>;
 		else if (type == 279) return PPCInstr_loadx<uint16_t>;
+		else if (type == 266) return PPCInstr_add;
+		else if (type == 534) return PPCInstr_lwbrx;
+		else if (type == 662) return PPCInstr_stwbrx;
 		else if (type == 306) return PPCInstr_tlbie;
 		else if (type == 311) return PPCInstr_loadux<uint16_t>;
 		else if (type == 316) return PPCInstr_xor;

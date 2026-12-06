@@ -59,6 +59,7 @@ public:
 	void swap32(Register reg); // 2 bytes
 	
 	void addRegReg32(Register reg, Register other); // 2 bytes
+	void addRegReg64(Register reg, Register other); // 3 bytes
 	void addRegImm32(Register reg, uint32_t value); // 6 bytes
 	void addRegImm64(Register reg, uint32_t value); // 7 bytes
 	void addMemReg32(Register base, uint32_t offset, Register other); // 6+ bytes
@@ -159,6 +160,11 @@ public:
 	void movsx16(Register dest, Register source); // 3 bytes
 	void cmov(Condition cond, Register dest, Register source); // 3 bytes
 	void storeMemImm8(Register base, uint32_t offset, uint8_t value); // 7+ bytes
+	void loadMem8zx(Register dest, Register base, uint32_t offset); // 7+ bytes, movzx
+	void loadMem16zx(Register dest, Register base, uint32_t offset); // 7+ bytes, movzx
+	void storeMem8(Register base, uint32_t offset, Register source); // 6+ bytes, AL to BL
+	void storeMem16(Register base, uint32_t offset, Register source); // 7+ bytes
+	void swap16(Register reg); // 4 bytes, rol r16, 8
 	void leaRip64(Register reg); // 7 bytes, displacement filled in by patchRel32
 	void jumpReg64(Register reg); // 2 bytes
 

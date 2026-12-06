@@ -79,7 +79,7 @@ uint32_t PPCDebugger::pc() {
 }
 
 bool PPCDebugger::translate(uint32_t *address) {
-	return cpu->mmu.translate(address, MemoryAccess::DataRead, true);
+	return cpu->mmu.translate(address, MemoryAccess::DataRead, true, true);
 }
 
 void PPCDebugger::printState() {
@@ -623,6 +623,11 @@ void PPCDebugger::printStats() {
 		"    JIT memory usage:            %i bytes (%i per instr)\n", cpu->jit.instrSize,
 		divide(cpu->jit.instrSize, cpu->jit.instrsCompiled)
 	);
+	Sys::out->write(
+		"    JIT blocks:                  %i (avg %i instrs, %i%% ended by the budget)\n", cpu->jit.blocks,
+		divide(cpu->instrsExecuted, cpu->jit.blocks), percentage(cpu->jit.budgetEnds, cpu->jit.blocks)
+	);
+	Sys::out->write("    JIT pages translated again:  %i (code changed)\n", cpu->jit.codeChanges);
 	Sys::out->write("    \n");
 	Sys::out->write("    MMU cache hits:   %i\n", cpu->mmu.cache.hits);
 	Sys::out->write("    MMU cache misses: %i\n", cpu->mmu.cache.misses);
