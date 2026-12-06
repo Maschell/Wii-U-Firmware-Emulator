@@ -11,10 +11,13 @@
 #include <algorithm>
 #include <memory>
 
+#include <cfloat>
 #include <cstring>
 
 
 typedef SPIRVModule S;
+
+static const uint32_t GENERATED_NAN = 0xFFC00000; // a NaN that an ALU operation generates
 
 // CF_INST (word1 bits 29-23) and CF_ALU_INST (word1 bits 29-26)
 // [R: AMD R700-Family Instruction Set Architecture], as in GPUShader
@@ -23,6 +26,12 @@ enum {
 	CF_TEX = 1,
 	CF_VTX = 2,
 	CF_VTX_TC = 3,
+	CF_LOOP_START = 4,
+	CF_LOOP_END = 5,
+	CF_LOOP_START_DX10 = 6,
+	CF_LOOP_START_NO_AL = 7,
+	CF_LOOP_CONTINUE = 8,
+	CF_LOOP_BREAK = 9,
 	CF_JUMP = 10,
 	CF_PUSH = 11,
 	CF_ELSE = 13,
@@ -95,12 +104,19 @@ enum {
 	OP2_SETNE_INT = 0x3D,
 	OP2_SETGT_UINT = 0x3E,
 	OP2_SETGE_UINT = 0x3F,
+	OP2_KILLGT_UINT = 0x40,
+	OP2_KILLGE_UINT = 0x41,
 	OP2_PRED_SETE_INT = 0x42,
 	OP2_PRED_SETGT_INT = 0x43,
 	OP2_PRED_SETGE_INT = 0x44,
 	OP2_PRED_SETNE_INT = 0x45,
+	OP2_KILLE_INT = 0x46,
+	OP2_KILLGT_INT = 0x47,
+	OP2_KILLGE_INT = 0x48,
+	OP2_KILLNE_INT = 0x49,
 	OP2_DOT4 = 0x50,
 	OP2_DOT4_IEEE = 0x51,
+	OP2_CUBE = 0x52,
 	OP2_MAX4 = 0x53,
 	OP2_MOVA_GPR_INT = 0x60,
 	OP2_EXP_IEEE = 0x61,
@@ -156,23 +172,25 @@ static const uint32_t SRC_PS = 255;
 static const uint32_t SRC_CFILE = 256;
 
 // TEX_INST
+static const uint32_t TEX_VTX_FETCH = 0x00;
 static const uint32_t TEX_LD = 0x03;
 static const uint32_t TEX_GET_RESINFO = 0x04;
+static const uint32_t TEX_SET_GRADIENTS_H = 0x0B;
+static const uint32_t TEX_SET_GRADIENTS_V = 0x0C;
+static const uint32_t TEX_FETCH4 = 0x0F;
 static const uint32_t TEX_SAMPLE = 0x10;
-static const uint32_t TEX_SAMPLE_LZ = 0x13;
+static const uint32_t TEX_SAMPLE_C_G_LZ = 0x1F;
 
-// Resources (SQ_TEX_RESOURCE_WORD6 TYPE) and texture dimensions
+// Resources (SQ_TEX_RESOURCE_WORD6 TYPE)
 static const uint32_t RESOURCE_TEXTURE = 2;
 static const uint32_t RESOURCE_BUFFER = 3;
-static const uint32_t DIM_1D = 0;
-static const uint32_t DIM_1D_ARRAY = 4;
-static const uint32_t DIM_2D_ARRAY = 5;
 
 static const uint32_t FLOAT_ONE = 0x3F800000;
 static const uint32_t MAX_CF = 0x1000; // CF instructions of a program
 static const uint32_t STACK_SIZE = 32;
+static const uint32_t MAX_LOOPS = 8;
+static const uint32_t MAX_INSTRUCTIONS = 0x100000; // CF instructions per invocation, as in GPUShader
 static const uint32_t MAX_GPRS = 128;
-static const float FLOAT_MAX = 3.402823466e+38f;
 
 static uint32_t swap32(uint32_t value) {
 	return (value >> 24) | ((value >> 8) & 0xFF00) | ((value << 8) & 0xFF0000) | (value << 24);
@@ -289,27 +307,22 @@ void GPUShaderTranslator::end_if() {
 	m->label(merge);
 }
 
-void GPUShaderTranslator::kill_if(uint32_t cond) {
-	uint32_t kill = m->id(), merge = m->id();
-	m->op_void(S::OpSelectionMerge, {merge, 0});
-	m->op_void(S::OpBranchConditional, {cond, kill, merge});
-	m->label(kill);
-	m->op_void(S::OpKill, {});
-	m->label(merge);
-}
-
-
 // Module setup: types, the draw data and the interpreter state as private
 // variables
 void GPUShaderTranslator::begin_module(bool pixel) {
 	this->pixel = pixel;
 	m->capability(1); // Shader
+	m->capability(10); // Float64
+	m->capability(11); // Int64
 
 	t_void = m->type_void();
 	t_bool = m->type_bool();
 	t_uint = m->type_uint();
 	t_int = m->type_int();
 	t_float = m->type_float();
+	t_uint64 = m->type_uint64();
+	t_int64 = m->type_int64();
+	t_double = m->type_double();
 	t_uvec4 = m->type_vector(t_uint, 4);
 	t_vec4 = m->type_vector(t_float, 4);
 	t_vec3 = m->type_vector(t_float, 3);
@@ -321,6 +334,7 @@ void GPUShaderTranslator::begin_module(bool pixel) {
 	p_int_private = m->type_pointer(S::STORAGE_PRIVATE, t_int);
 	p_uint_function = m->type_pointer(S::STORAGE_FUNCTION, t_uint);
 	p_bool_function = m->type_pointer(S::STORAGE_FUNCTION, t_bool);
+	p_uint_buffer = m->type_pointer(S::STORAGE_BUFFER, t_uint);
 
 	uint32_t t_words = m->type_runtime_array(t_uint);
 	m->decorate(t_words, S::DECORATION_ARRAY_STRIDE, {4});
@@ -341,15 +355,13 @@ void GPUShaderTranslator::begin_module(bool pixel) {
 	v_ar = private_var(m->type_array(t_int, 4));
 	v_pv = private_var(m->type_array(t_uint, 4));
 	v_ps = private_var(t_uint);
-	v_pos = private_var(m->type_array(t_uvec4, 4));
-	v_param = private_var(m->type_array(t_uvec4, 32));
 	v_pixel = private_var(m->type_array(t_uvec4, 8));
-	v_pos_mask = private_var(t_uint);
-	v_param_mask = private_var(t_uint);
 	v_pixel_mask = private_var(t_uint);
-
-	for (uint32_t i = 0; i < MAX_TEXTURES; i++) v_textures[i] = 0;
-	fetch_function = 0;
+	v_depth = private_var(t_uint);
+	v_depth_written = private_var(t_bool);
+	v_loop_index = private_var(t_int);
+	v_interpolated = private_var(m->type_array(t_uint, 4));
+	v_gradients = private_var(m->type_array(t_uvec4, 2));
 }
 
 // Interpreter state at the start of an invocation
@@ -359,11 +371,35 @@ void GPUShaderTranslator::init_state() {
 	store(v_predicate, m->const_bool(false));
 	store(v_killed, m->const_bool(false));
 	store(v_ar, m->const_null(m->type_array(t_int, 4)));
+	store(v_loop_index, m->const_int(0));
 	store(v_pv, m->const_null(m->type_array(t_uint, 4)));
 	store(v_ps, c(0));
-	store(v_pos_mask, c(0));
-	store(v_param_mask, c(0));
 	store(v_pixel_mask, c(0));
+	store(v_depth, c(0));
+	store(v_depth_written, m->const_bool(false));
+	// The first GPRs hold the interpolated inputs (GPUShader::run)
+	for (uint32_t i = 0; i < 4; i++) {
+		uint32_t inputs = config->ps_input_count;
+		uint32_t bits = inputs >= (i + 1) * 32 ? 0xFFFFFFFF : inputs > i * 32 ? (1u << (inputs - i * 32)) - 1 : 0;
+		store(m->op(S::OpAccessChain, p_uint_private, {v_interpolated, c(i)}), c(bits));
+	}
+	store(v_gradients, m->const_null(m->type_array(t_uvec4, 2)));
+}
+
+// The offset of relative addressing: AR.x-w (INDEX_MODE 0-3) or aL
+uint32_t GPUShaderTranslator::index_offset(uint32_t index_mode) {
+	if (index_mode < 4) return load(t_int, m->op(S::OpAccessChain, p_int_private, {v_ar, c(index_mode)}));
+	return load(t_int, v_loop_index);
+}
+
+// A write to the GPR ends its interpolated value
+void GPUShaderTranslator::clear_interpolated(uint32_t gpr, uint32_t write) {
+	uint32_t pointer = m->op(S::OpAccessChain, p_uint_private, {v_interpolated, m->op(S::OpShiftRightLogical, t_uint, {gpr, c(5)})});
+	uint32_t mask = m->op(S::OpShiftLeftLogical, t_uint, {c(1), m->op(S::OpBitwiseAnd, t_uint, {gpr, c(31)})});
+	uint32_t old = load(t_uint, pointer);
+	uint32_t value = m->op(S::OpBitwiseAnd, t_uint, {old, m->op(S::OpNot, t_uint, {mask})});
+	if (write) value = select(write, value, old);
+	store(pointer, value);
 }
 
 uint32_t GPUShaderTranslator::buffer_slot(uint32_t resource) {
@@ -375,7 +411,6 @@ uint32_t GPUShaderTranslator::buffer_slot(uint32_t resource) {
 	return program->buffers.size() - 1;
 }
 
-// The image variable is declared in the module that uses the slot
 uint32_t GPUShaderTranslator::texture_slot(uint32_t resource, uint32_t sampler) {
 	uint32_t slot = MAX_TEXTURES;
 	for (size_t i = 0; i < program->textures.size(); i++) {
@@ -386,12 +421,6 @@ uint32_t GPUShaderTranslator::texture_slot(uint32_t resource, uint32_t sampler) 
 		TextureSlot texture = {resource, sampler};
 		program->textures.push_back(texture);
 		slot = program->textures.size() - 1;
-	}
-	if (!v_textures[slot]) {
-		uint32_t t_image = m->type_sampled_image(m->type_image_2d_array(t_float));
-		v_textures[slot] = m->variable(m->type_pointer(S::STORAGE_UNIFORM_CONSTANT, t_image), S::STORAGE_UNIFORM_CONSTANT);
-		m->decorate(v_textures[slot], S::DECORATION_DESCRIPTOR_SET, {0});
-		m->decorate(v_textures[slot], S::DECORATION_BINDING, {1 + slot});
 	}
 	return slot;
 }
@@ -417,7 +446,10 @@ void GPUShaderTranslator::scan_program(uint32_t program, std::set<uint32_t> &rea
 		}
 		uint32_t opcode = (word1 >> 23) & 0x7F;
 		bool end = word1 & (1 << 21);
-		if (opcode == CF_JUMP || opcode == CF_ELSE || opcode == CF_CALL) {
+		if (opcode == CF_JUMP || opcode == CF_ELSE || opcode == CF_CALL || opcode == CF_LOOP_START ||
+			opcode == CF_LOOP_START_NO_AL || opcode == CF_LOOP_START_DX10 || opcode == CF_LOOP_BREAK ||
+			opcode == CF_LOOP_CONTINUE)
+		{
 			pending.push_back(word0);
 		}
 		// A fetch shader ends with RETURN, not with END_OF_PROGRAM
@@ -441,10 +473,21 @@ uint32_t GPUShaderTranslator::translate_program(uint32_t program, Type type) {
 	flow.sp = m->local(p_uint_function);
 	flow.calls = m->local(m->type_pointer(S::STORAGE_FUNCTION, m->type_array(t_uint, STACK_SIZE)));
 	flow.csp = m->local(p_uint_function);
+	flow.steps = m->local(p_uint_function);
+	uint32_t p_loops = m->type_pointer(S::STORAGE_FUNCTION, m->type_array(t_uint, MAX_LOOPS));
+	flow.loop_start = m->local(p_loops);
+	flow.loop_stack = m->local(p_loops);
+	flow.loop_count = m->local(p_loops);
+	flow.loop_flags = m->local(p_loops);
+	flow.loop_increment = m->local(p_loops);
+	flow.loop_saved = m->local(p_loops);
+	flow.lsp = m->local(p_uint_function);
 	store(flow.pc, c(0));
 	store(flow.running, m->const_bool(true));
 	store(flow.sp, c(0));
 	store(flow.csp, c(0));
+	store(flow.steps, c(0));
+	store(flow.lsp, c(0));
 
 	uint32_t header = m->id(), body = m->id(), cont = m->id(), exit = m->id();
 	uint32_t merge = m->id(), fallback = m->id();
@@ -476,8 +519,14 @@ uint32_t GPUShaderTranslator::translate_program(uint32_t program, Type type) {
 
 	m->label(merge);
 	m->op_void(S::OpBranch, {cont});
+	// A killed pixel stops like in GPUShader::run, so does one that reached
+	// the instruction limit
 	m->label(cont);
-	m->op_void(S::OpBranchConditional, {load(t_bool, flow.running), header, exit});
+	uint32_t steps = m->op(S::OpIAdd, t_uint, {load(t_uint, flow.steps), c(1)});
+	store(flow.steps, steps);
+	uint32_t again = land(land(load(t_bool, flow.running), lnot(load(t_bool, v_killed))),
+		m->op(S::OpULessThan, t_bool, {steps, c(MAX_INSTRUCTIONS)}));
+	m->op_void(S::OpBranchConditional, {again, header, exit});
 	m->label(exit);
 	m->op_void(S::OpReturn, {});
 	m->end_function();
@@ -488,7 +537,7 @@ uint32_t GPUShaderTranslator::translate_program(uint32_t program, Type type) {
 uint32_t GPUShaderTranslator::cf_condition(Flow &flow, uint32_t cond, uint32_t cf_const) {
 	if (cond == 0) return m->const_bool(true);
 	if (cond == 1) return m->const_bool(false);
-	uint32_t bools = data(c(flow.type == TYPE_PIXEL ? DD_BOOL_PS : DD_BOOL_VS));
+	uint32_t bools = data(c(DD_BOOL_PS));
 	uint32_t bit = m->op(S::OpBitwiseAnd, t_uint, {m->op(S::OpShiftRightLogical, t_uint, {bools, c(cf_const)}), c(1)});
 	return m->op(S::OpIEqual, t_bool, {bit, c(cond == 2 ? 1 : 0)});
 }
@@ -521,9 +570,7 @@ uint32_t GPUShaderTranslator::stack_top(Flow &flow) {
 	return m->op(S::OpLogicalOr, t_bool, {empty, top});
 }
 
-// TODO: parity with the interpreter (gx2t_shader, GX2_TEST_PLAN.md level 4):
-// loops, the integer KILLs, VTX_FETCH in texture clauses, depth export
-// (PIXEL 61) and the measured float semantics are missing here
+// One CF instruction, like GPUShader::exec_cf
 void GPUShaderTranslator::emit_cf(Flow &flow, uint32_t pc) {
 	uint64_t inst = read64(flow.program + pc * 8);
 	uint32_t word0 = inst & 0xFFFFFFFF;
@@ -608,22 +655,102 @@ void GPUShaderTranslator::emit_cf(Flow &flow, uint32_t pc) {
 			pop_active(flow, pop_count);
 			break;
 
+		// JUMP and ELSE pop POP_COUNT entries only when they jump
 		case CF_JUMP: {
-			pop_active(flow, pop_count);
 			uint32_t active = load(t_bool, v_active);
 			uint32_t condition = cf_condition(flow, cond, cf_const);
-			uint32_t jump = m->op(S::OpLogicalOr, t_bool, {m->op(S::OpLogicalNot, t_bool, {active}),
-				m->op(S::OpLogicalNot, t_bool, {condition})});
-			store(flow.pc, select(jump, c(addr), c(pc + 1)));
+			begin_if(lor(lnot(active), lnot(condition)));
+			pop_active(flow, pop_count);
+			store(flow.pc, c(addr));
+			end_if();
 			break;
 		}
 
 		case CF_ELSE: {
-			pop_active(flow, pop_count);
 			uint32_t active = load(t_bool, v_active);
-			uint32_t now = m->op(S::OpLogicalAnd, t_bool, {m->op(S::OpLogicalNot, t_bool, {active}), stack_top(flow)});
+			uint32_t now = land(lnot(active), stack_top(flow));
 			store(v_active, now);
-			store(flow.pc, select(now, c(pc + 1), c(addr)));
+			begin_if(lnot(now));
+			pop_active(flow, pop_count);
+			store(flow.pc, c(addr));
+			end_if();
+			break;
+		}
+
+		// Loops like GPUShader::exec_cf
+		case CF_LOOP_START:
+		case CF_LOOP_START_NO_AL:
+		case CF_LOOP_START_DX10: {
+			bool dx10 = opcode == CF_LOOP_START_DX10;
+			bool set_index = opcode == CF_LOOP_START;
+			// SQ_LOOP_CONST: count 11-0, init 23-12, increment 31-24
+			uint32_t value = reg(SQ_LOOP_CONST_0 + (flow.type == TYPE_PIXEL ? 0 : 32) * 4 + cf_const * 4);
+			uint32_t loop_count = value & 0xFFF;
+			int32_t increment = (int8_t)(value >> 24);
+			uint32_t skip = lor(lnot(load(t_bool, v_active)), lnot(cf_condition(flow, cond, cf_const)));
+			if (!dx10 && loop_count == 0) skip = m->const_bool(true);
+			begin_if(skip);
+			pop_active(flow, pop_count);
+			store(flow.pc, c(addr));
+			end_if();
+			begin_if(lnot(skip));
+			uint32_t saved = as_uint(load(t_int, v_loop_index));
+			if (set_index) store(v_loop_index, m->const_int((value >> 12) & 0xFFF));
+			uint32_t lsp = load(t_uint, flow.lsp);
+			begin_if(m->op(S::OpULessThan, t_bool, {lsp, c(MAX_LOOPS)}));
+			auto set = [&](uint32_t array, uint32_t v) { store(m->op(S::OpAccessChain, p_uint_function, {array, lsp}), v); };
+			set(flow.loop_start, c(pc + 1));
+			set(flow.loop_stack, load(t_uint, flow.sp));
+			set(flow.loop_count, c(loop_count));
+			set(flow.loop_flags, c((dx10 ? 1 : 0) | (set_index ? 2 : 0)));
+			set(flow.loop_increment, c((uint32_t)increment));
+			set(flow.loop_saved, saved);
+			store(flow.lsp, m->op(S::OpIAdd, t_uint, {lsp, c(1)}));
+			end_if();
+			end_if();
+			break;
+		}
+
+		case CF_LOOP_END: {
+			uint32_t lsp = load(t_uint, flow.lsp);
+			begin_if(m->op(S::OpUGreaterThan, t_bool, {lsp, c(0)}));
+			uint32_t top = m->op(S::OpISub, t_uint, {lsp, c(1)});
+			auto get = [&](uint32_t array) { return m->op(S::OpAccessChain, p_uint_function, {array, top}); };
+			store(flow.sp, load(t_uint, get(flow.loop_stack)));
+			uint32_t flags = load(t_uint, get(flow.loop_flags));
+			uint32_t dx10 = bit(flags, c(0)), set_index = bit(flags, c(1));
+			uint32_t count = m->op(S::OpISub, t_uint, {load(t_uint, get(flow.loop_count)), c(1)});
+			count = select(dx10, load(t_uint, get(flow.loop_count)), count);
+			store(get(flow.loop_count), count);
+			uint32_t again = land(load(t_bool, v_active), lor(dx10, m->op(S::OpINotEqual, t_bool, {count, c(0)})));
+			begin_if(again);
+			uint32_t index = load(t_int, v_loop_index);
+			uint32_t increment = m->op(S::OpBitcast, t_int, {load(t_uint, get(flow.loop_increment))});
+			store(v_loop_index, select_type(t_int, set_index, m->op(S::OpIAdd, t_int, {index, increment}), index));
+			store(flow.pc, load(t_uint, get(flow.loop_start)));
+			end_if();
+			begin_if(lnot(again));
+			// Every pixel that entered the loop was active
+			store(v_active, m->const_bool(true));
+			store(v_loop_index, m->op(S::OpBitcast, t_int, {load(t_uint, get(flow.loop_saved))}));
+			store(flow.lsp, top);
+			pop_active(flow, pop_count);
+			end_if();
+			end_if();
+			break;
+		}
+
+		case CF_LOOP_BREAK:
+		case CF_LOOP_CONTINUE: {
+			uint32_t lsp = load(t_uint, flow.lsp);
+			uint32_t taken = land(land(load(t_bool, v_active), cf_condition(flow, cond, cf_const)),
+				m->op(S::OpUGreaterThan, t_bool, {lsp, c(0)}));
+			begin_if(taken);
+			uint32_t top = m->op(S::OpISub, t_uint, {lsp, c(1)});
+			store(flow.sp, load(t_uint, m->op(S::OpAccessChain, p_uint_function, {flow.loop_stack, top})));
+			store(v_active, m->const_bool(opcode == CF_LOOP_CONTINUE));
+			store(flow.pc, c(addr));
+			end_if();
 			break;
 		}
 
@@ -640,20 +767,8 @@ void GPUShaderTranslator::emit_cf(Flow &flow, uint32_t pc) {
 			break;
 		}
 
-		// The fetch shader works on a copy of the interpreter state; only
-		// its GPR writes are kept
+		// Only vertex shaders call the fetch shader
 		case CF_CALL_FS:
-			if (flow.type == TYPE_VERTEX && fetch_function) {
-				uint32_t t_ar = m->type_array(t_int, 4), t_pv = m->type_array(t_uint, 4);
-				uint32_t active = load(t_bool, v_active), predicate = load(t_bool, v_predicate);
-				uint32_t ar = load(t_ar, v_ar), pv = load(t_pv, v_pv), ps = load(t_uint, v_ps);
-				m->op(S::OpFunctionCall, t_void, {fetch_function});
-				store(v_active, active);
-				store(v_predicate, predicate);
-				store(v_ar, ar);
-				store(v_pv, pv);
-				store(v_ps, ps);
-			}
 			break;
 
 		case CF_RETURN: {
@@ -700,34 +815,22 @@ void GPUShaderTranslator::emit_export(uint32_t word0, uint32_t word1) {
 		}
 		uint32_t value = m->op(S::OpCompositeConstruct, t_uvec4, comps);
 
+		// Like GPUShader::exec_export of a pixel shader
 		uint32_t index = base + i;
-		uint32_t array = 0, mask = 0, element = 0;
-		if (type == 1 && index >= 60 && index < 64) {
-			array = v_pos;
-			mask = v_pos_mask;
-			element = index - 60;
+		if (type == 0 && index < 8) {
+			store(m->op(S::OpAccessChain, p_uvec4_private, {v_pixel, c(index)}), value);
+			store(v_pixel_mask, m->op(S::OpBitwiseOr, t_uint, {load(t_uint, v_pixel_mask), c(1 << index)}));
 		}
-		else if (type == 2 && index < 32) {
-			array = v_param;
-			mask = v_param_mask;
-			element = index;
-			vs_params |= 1 << index;
+		else if (type == 0 && index == 61) {
+			store(v_depth, m->op(S::OpCompositeExtract, t_uint, {value, 0}));
+			store(v_depth_written, m->const_bool(true));
 		}
-		else if (type == 0 && index < 8) {
-			array = v_pixel;
-			mask = v_pixel_mask;
-			element = index;
-		}
-		else if (type == 0 && index == 61) {} // depth
 		else if (type == 0) {
 			warn(0x04000000 | index, StringUtils::format("pixel export %i not implemented", index).c_str());
 		}
 		else if (type == 3) {
 			warn(0x05000000 | type, StringUtils::format("export type %i not implemented", type).c_str());
 		}
-		if (!array) continue;
-		store(m->op(S::OpAccessChain, p_uvec4_private, {array, c(element)}), value);
-		store(mask, m->op(S::OpBitwiseOr, t_uint, {load(t_uint, mask), c(1 << element)}));
 	}
 }
 
@@ -767,7 +870,7 @@ void GPUShaderTranslator::emit_alu_clause(Flow &flow, uint32_t addr, uint32_t co
 		group.clear();
 		bool last = false;
 		uint32_t literal_chans = 0;
-		while (!last && group.size() < 5) {
+		while (!last) {
 			uint64_t raw = read64(flow.program + pos * 8);
 			pos++;
 			AluInst inst;
@@ -785,7 +888,8 @@ void GPUShaderTranslator::emit_alu_clause(Flow &flow, uint32_t addr, uint32_t co
 				uint32_t sel2 = inst.word1 & 0x1FF, chan2 = (inst.word1 >> 10) & 3;
 				if (sel2 == SRC_LITERAL) literal_chans |= 1 << chan2;
 			}
-			group.push_back(inst);
+			// A group has at most 5 instructions (GPUShader::AluGroup)
+			if (group.size() < 5) group.push_back(inst);
 		}
 
 		// Slots: the vector slot of the destination channel, else the trans slot
@@ -818,10 +922,7 @@ void GPUShaderTranslator::emit_alu_clause(Flow &flow, uint32_t addr, uint32_t co
 uint32_t GPUShaderTranslator::read_src(Flow &flow, uint32_t sel, uint32_t chan, bool rel, bool neg, bool abs,
 	const uint32_t *literals, uint32_t kcache, uint32_t index_mode)
 {
-	uint32_t offset = c(0);
-	if (rel && index_mode < 4) {
-		offset = as_uint(load(t_int, m->op(S::OpAccessChain, p_int_private, {v_ar, c(index_mode)})));
-	}
+	uint32_t offset = rel ? as_uint(index_offset(index_mode)) : c(0);
 
 	uint32_t value;
 	if (sel < SRC_KCACHE0) {
@@ -895,19 +996,21 @@ void GPUShaderTranslator::emit_alu_group(Flow &flow, std::vector<AluInst> &group
 			(inst.opcode >= OP2_EXP_IEEE && inst.opcode <= OP2_SQRT_IEEE) ||
 			inst.opcode == OP2_INT_TO_FLT || inst.opcode == OP2_UINT_TO_FLT ||
 			inst.opcode == OP2_SIN || inst.opcode == OP2_COS;
+		// As float operations of the host CPU: exact with denormals, a NaN
+		// comes out quiet
 		if (!inst.op3 && is_float) {
 			uint32_t omod = (inst.word1 >> 5) & 3;
 			if (omod) {
-				float factor = omod == 1 ? 2.0f : omod == 2 ? 4.0f : 0.5f;
-				value = as_uint(m->op(S::OpFMul, t_float, {as_float(value), cf(factor)}));
+				double factor = omod == 1 ? 2 : omod == 2 ? 4 : 0.5;
+				uint32_t scaled = double_to_bits(dmul(bits_to_double(value), cd(factor)));
+				value = select(is_nan_bits(value), m->op(S::OpBitwiseOr, t_uint, {value, c(0x400000)}), scaled);
 			}
 		}
 		if ((inst.word1 >> 31) && is_float) {
-			uint32_t f = as_float(value);
-			uint32_t positive = m->op(S::OpFOrdGreaterThan, t_bool, {f, cf(0)});
-			f = m->op(S::OpSelect, t_float, {positive, f, cf(0)});
-			f = m->op(S::OpSelect, t_float, {m->op(S::OpFOrdGreaterThan, t_bool, {f, cf(1)}), cf(1), f});
-			value = as_uint(f);
+			uint32_t f = bits_to_double(value);
+			uint32_t positive = m->op(S::OpFOrdGreaterThan, t_bool, {f, cd(0)});
+			uint32_t above = m->op(S::OpFOrdGreaterThan, t_bool, {f, cd(1)});
+			value = select(positive, select(above, c(FLOAT_ONE), value), c(0));
 		}
 
 		// PRED_SEL: 0 = always, 2 = predicate false, 3 = predicate true
@@ -922,11 +1025,8 @@ void GPUShaderTranslator::emit_alu_group(Flow &flow, std::vector<AluInst> &group
 		uint32_t gpr = (inst.word1 >> 21) & 0x7F;
 		result.gpr = c(gpr);
 		if ((inst.word1 >> 28) & 1) {
-			uint32_t index_mode = (inst.word0 >> 26) & 7;
-			if (index_mode < 4) {
-				uint32_t ar = as_uint(load(t_int, m->op(S::OpAccessChain, p_int_private, {v_ar, c(index_mode)})));
-				result.gpr = m->op(S::OpBitwiseAnd, t_uint, {m->op(S::OpIAdd, t_uint, {c(gpr), ar}), c(0x7F)});
-			}
+			uint32_t offset = as_uint(index_offset((inst.word0 >> 26) & 7));
+			result.gpr = m->op(S::OpBitwiseAnd, t_uint, {m->op(S::OpIAdd, t_uint, {c(gpr), offset}), c(0x7F)});
 		}
 		result.chan = (inst.word1 >> 29) & 3;
 		if (write) results.push_back(result);
@@ -940,6 +1040,7 @@ void GPUShaderTranslator::emit_alu_group(Flow &flow, std::vector<AluInst> &group
 		uint32_t value = result.value;
 		if (result.write) value = select(result.write, value, load(t_uint, pointer));
 		store(pointer, value);
+		clear_interpolated(result.gpr, result.write);
 	}
 	for (int i = 0; i < 4; i++) {
 		if (pv[i]) store(m->op(S::OpAccessChain, p_uint_private, {v_pv, c(i)}), pv[i]);
@@ -949,74 +1050,81 @@ void GPUShaderTranslator::emit_alu_group(Flow &flow, std::vector<AluInst> &group
 
 uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, const uint32_t (*vec)[2], bool *write) {
 	uint32_t a = src[0], b = src[1];
-	uint32_t fa = as_float(a), fb = as_float(b);
+	uint32_t fa = alu_input(a), fb = alu_input(b);
 	uint32_t ia = m->op(S::OpBitcast, t_int, {a}), ib = m->op(S::OpBitcast, t_int, {b});
 	bool update_exec = (inst.word1 >> 2) & 1;
 	bool update_pred = (inst.word1 >> 3) & 1;
 	uint32_t one = c(FLOAT_ONE), zero = c(0), ones = c(0xFFFFFFFF);
 
-	auto fop = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_float, {x, y}); };
 	auto uop = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_uint, {x, y}); };
 	auto cmp = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_bool, {x, y}); };
-	auto fext = [&](uint32_t inst, uint32_t x) { return m->ext(inst, t_float, {x}); };
-	// DX9 multiplication: 0 * anything = 0
-	auto mul_dx9 = [&](uint32_t x, uint32_t y) {
-		uint32_t zero_in = m->op(S::OpLogicalOr, t_bool, {cmp(S::OpFOrdEqual, x, cf(0)), cmp(S::OpFOrdEqual, y, cf(0))});
-		return m->op(S::OpSelect, t_float, {zero_in, cf(0), fop(S::OpFMul, x, y)});
-	};
+	auto dext = [&](uint32_t inst, uint32_t x) { return m->ext(inst, t_double, {x}); };
+	auto dsel = [&](uint32_t cond, uint32_t x, uint32_t y) { return select_type(t_double, cond, x, y); };
+	auto is_zero = [&](uint32_t x) { return cmp(S::OpFOrdEqual, x, cd(0)); };
+	auto mul_dx9 = [&](uint32_t x, uint32_t y) { return dsel(lor(is_zero(x), is_zero(y)), cd(0), dmul(x, y)); };
+	// One float operand: a NaN is the result
+	auto unary = [&](uint32_t value) { return select(is_nan_bits(a), a, alu_result(value)); };
 	auto pred = [&](uint32_t cond) {
 		if (update_exec) store(v_active, cond);
 		if (update_pred) store(v_predicate, cond);
 		return select(cond, one, zero);
 	};
 	auto kill = [&](uint32_t cond) {
-		store(v_killed, m->op(S::OpLogicalOr, t_bool, {load(t_bool, v_killed), cond}));
-		store(v_active, m->op(S::OpLogicalAnd, t_bool, {load(t_bool, v_active), m->op(S::OpLogicalNot, t_bool, {cond})}));
+		store(v_killed, lor(load(t_bool, v_killed), cond));
+		store(v_active, land(load(t_bool, v_active), lnot(cond)));
 		return select(cond, one, zero);
 	};
-	auto mova = [&](uint32_t value) { // int
-		value = m->ext(S::GLSL_SMax, t_int, {value, m->const_int(-256)});
-		value = m->ext(S::GLSL_SMin, t_int, {value, m->const_int(255)});
-		store(m->op(S::OpAccessChain, p_int_private, {v_ar, c((inst.word1 >> 29) & 3)}), value);
+	auto mova = [&](uint32_t value) { // uint bits of an int
+		uint32_t i = m->op(S::OpBitcast, t_int, {value});
+		i = m->ext(S::GLSL_SMax, t_int, {i, m->const_int(-256)});
+		i = m->ext(S::GLSL_SMin, t_int, {i, m->const_int(255)});
+		store(m->op(S::OpAccessChain, p_int_private, {v_ar, c((inst.word1 >> 29) & 3)}), i);
 	};
-	// The interpreter's float to integer conversions, without undefined
-	// results for NaN and out of range values
-	auto flt_to_int = [&](uint32_t f) {
-		uint32_t nan = m->op(S::OpIsNan, t_bool, {f});
-		uint32_t high = cmp(S::OpFOrdGreaterThanEqual, f, cf(2147483647.0f));
-		uint32_t low = cmp(S::OpFOrdLessThanEqual, f, cf(-2147483648.0f));
-		uint32_t safe = m->op(S::OpSelect, t_float, {m->op(S::OpLogicalOr, t_bool, {nan, m->op(S::OpLogicalOr, t_bool, {high, low})}), cf(0), f});
-		uint32_t value = as_uint(m->op(S::OpConvertFToS, t_int, {safe}));
-		value = select(low, c(0x80000000), value);
-		value = select(high, c(0x7FFFFFFF), value);
-		return select(nan, zero, value);
+	// less_dx10: denormals compare as zero, -0 < +0
+	auto less_dx10 = [&](uint32_t x, uint32_t y) {
+		auto flush = [&](uint32_t v) {
+			return select(ieq(uop(S::OpBitwiseAnd, v, c(0x7F800000)), c(0)), uop(S::OpBitwiseAnd, v, c(0x80000000)), v);
+		};
+		x = flush(x);
+		y = flush(y);
+		uint32_t zeros = ieq(uop(S::OpBitwiseOr, x, y), c(0x80000000));
+		uint32_t less = cmp(S::OpFOrdLessThan, as_float(x), as_float(y));
+		return land(lnot(ieq(x, y)), select_type(t_bool, zeros, ieq(x, c(0x80000000)), less));
 	};
-	auto flt_to_uint = [&](uint32_t f) {
-		uint32_t nan = m->op(S::OpIsNan, t_bool, {f});
-		uint32_t low = m->op(S::OpLogicalOr, t_bool, {nan, cmp(S::OpFOrdLessThanEqual, f, cf(0))});
-		uint32_t high = cmp(S::OpFOrdGreaterThanEqual, f, cf(4294967295.0f));
-		uint32_t safe = m->op(S::OpSelect, t_float, {m->op(S::OpLogicalOr, t_bool, {low, high}), cf(0), f});
-		uint32_t value = m->op(S::OpConvertFToU, t_uint, {safe});
-		value = select(high, ones, value);
+	auto minmax_dx10 = [&](bool max) {
+		uint32_t nan_a = is_nan_bits(a), nan_b = is_nan_bits(b);
+		uint32_t less = less_dx10(a, b);
+		uint32_t value = max ? select(less, b, a) : select(less, a, b);
+		value = select(nan_b, a, value);
+		return select(nan_a, select(nan_b, a, b), value);
+	};
+	// flt_to_int / flt_to_uint of gpushader.cpp (the operand is the float
+	// of the flushed input)
+	auto flt_to_int = [&]() {
+		uint32_t f = to_float(fa);
+		uint32_t value = float_to_int(f);
+		value = select(cmp(S::OpFOrdLessThanEqual, f, cf(-2147483648.0f)), c(0x80000000), value);
+		value = select(cmp(S::OpFOrdGreaterThanEqual, f, cf(2147483647.0f)), c(0x7FFFFFFF), value);
+		return select(m->op(S::OpIsNan, t_bool, {f}), zero, value);
+	};
+	auto flt_to_uint = [&]() {
+		uint32_t f = to_float(fa);
+		uint32_t low = lor(m->op(S::OpIsNan, t_bool, {f}), cmp(S::OpFOrdLessThanEqual, f, cf(0)));
+		uint32_t value = float_to_uint(f);
+		value = select(cmp(S::OpFOrdGreaterThanEqual, f, cf(4294967295.0f)), ones, value);
 		return select(low, zero, value);
 	};
-	auto clamp_inf = [&](uint32_t r, bool positive_only) {
-		uint32_t inf = m->op(S::OpIsInf, t_bool, {r});
-		uint32_t max = cf(FLOAT_MAX);
-		if (!positive_only) {
-			max = m->op(S::OpSelect, t_float, {cmp(S::OpFOrdGreaterThan, r, cf(0)), cf(FLOAT_MAX), cf(-FLOAT_MAX)});
-		}
-		return as_uint(m->op(S::OpSelect, t_float, {inf, max, r}));
-	};
+	auto recip = [&]() { return div_double(cd(1), fa); };
+	auto recip_sqrt = [&]() { return div_double(cd(1), sqrt_double(fa)); };
 
 	switch (inst.opcode) {
-		case OP2_ADD: return as_uint(fop(S::OpFAdd, fa, fb));
-		case OP2_MUL: return as_uint(mul_dx9(fa, fb));
-		case OP2_MUL_IEEE: return as_uint(fop(S::OpFMul, fa, fb));
-		case OP2_MAX: return select(cmp(S::OpFOrdGreaterThanEqual, fa, fb), a, b);
-		case OP2_MIN: return select(cmp(S::OpFOrdLessThan, fa, fb), a, b);
-		case OP2_MAX_DX10: return as_uint(m->ext(S::GLSL_NMax, t_float, {fa, fb}));
-		case OP2_MIN_DX10: return as_uint(m->ext(S::GLSL_NMin, t_float, {fa, fb}));
+		case OP2_ADD: return alu_result2(a, b, dadd(fa, fb));
+		case OP2_MUL: return select(lor(is_zero(fa), is_zero(fb)), zero, alu_result2(a, b, dmul(fa, fb)));
+		case OP2_MUL_IEEE: return alu_result2(a, b, dmul(fa, fb));
+		case OP2_MAX: return alu_result(dsel(cmp(S::OpFOrdGreaterThanEqual, fa, fb), fa, fb));
+		case OP2_MIN: return alu_result(dsel(cmp(S::OpFOrdLessThan, fa, fb), fa, fb));
+		case OP2_MAX_DX10: return minmax_dx10(true);
+		case OP2_MIN_DX10: return minmax_dx10(false);
 		case OP2_SETE: return select(cmp(S::OpFOrdEqual, fa, fb), one, zero);
 		case OP2_SETGT: return select(cmp(S::OpFOrdGreaterThan, fa, fb), one, zero);
 		case OP2_SETGE: return select(cmp(S::OpFOrdGreaterThanEqual, fa, fb), one, zero);
@@ -1025,20 +1133,16 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 		case OP2_SETGT_DX10: return select(cmp(S::OpFOrdGreaterThan, fa, fb), ones, zero);
 		case OP2_SETGE_DX10: return select(cmp(S::OpFOrdGreaterThanEqual, fa, fb), ones, zero);
 		case OP2_SETNE_DX10: return select(cmp(S::OpFUnordNotEqual, fa, fb), ones, zero);
-		case OP2_FRACT: return as_uint(fop(S::OpFSub, fa, fext(S::GLSL_Floor, fa)));
-		case OP2_TRUNC: return as_uint(fext(S::GLSL_Trunc, fa));
-		case OP2_CEIL: return as_uint(fext(S::GLSL_Ceil, fa));
-		case OP2_RNDNE: return as_uint(fext(S::GLSL_RoundEven, fa));
-		case OP2_FLOOR: return as_uint(fext(S::GLSL_Floor, fa));
-		case OP2_MOVA:
-			mova(m->op(S::OpBitcast, t_int, {flt_to_int(fext(S::GLSL_Floor, fop(S::OpFAdd, fa, cf(0.5f))))}));
-			return a;
-		case OP2_MOVA_FLOOR:
-			mova(m->op(S::OpBitcast, t_int, {flt_to_int(fext(S::GLSL_Floor, fa))}));
-			return a;
+		case OP2_FRACT: return unary(dsub(fa, dext(S::GLSL_Floor, fa)));
+		case OP2_TRUNC: return unary(dext(S::GLSL_Trunc, fa));
+		case OP2_CEIL: return unary(dext(S::GLSL_Ceil, fa));
+		case OP2_RNDNE: return unary(dext(S::GLSL_RoundEven, fa));
+		case OP2_FLOOR: return unary(dext(S::GLSL_Floor, fa));
+		case OP2_MOVA: mova(double_to_int(dext(S::GLSL_Floor, dadd(fa, cd(0.5))))); return a;
+		case OP2_MOVA_FLOOR: mova(double_to_int(dext(S::GLSL_Floor, fa))); return a;
 		case OP2_MOVA_INT:
 		case OP2_MOVA_GPR_INT:
-			mova(ia);
+			mova(a);
 			return a;
 		case OP2_MOV: return a;
 		case OP2_NOP: *write = false; return zero;
@@ -1068,51 +1172,106 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 		case OP2_SETNE_INT: return select(cmp(S::OpINotEqual, a, b), ones, zero);
 		case OP2_SETGT_UINT: return select(cmp(S::OpUGreaterThan, a, b), ones, zero);
 		case OP2_SETGE_UINT: return select(cmp(S::OpUGreaterThanEqual, a, b), ones, zero);
+		case OP2_KILLGT_UINT: return kill(cmp(S::OpUGreaterThan, a, b));
+		case OP2_KILLGE_UINT: return kill(cmp(S::OpUGreaterThanEqual, a, b));
+		case OP2_KILLE_INT: return kill(cmp(S::OpIEqual, a, b));
+		case OP2_KILLGT_INT: return kill(cmp(S::OpSGreaterThan, ia, ib));
+		case OP2_KILLGE_INT: return kill(cmp(S::OpSGreaterThanEqual, ia, ib));
+		case OP2_KILLNE_INT: return kill(cmp(S::OpINotEqual, a, b));
 		case OP2_PRED_SETE_INT: return pred(cmp(S::OpIEqual, a, b));
 		case OP2_PRED_SETGT_INT: return pred(cmp(S::OpSGreaterThan, ia, ib));
 		case OP2_PRED_SETGE_INT: return pred(cmp(S::OpSGreaterThanEqual, ia, ib));
 		case OP2_PRED_SETNE_INT: return pred(cmp(S::OpINotEqual, a, b));
 
+		// DOT4_IEEE: one rounding of the sum, a NaN operand gives the
+		// generated NaN
 		case OP2_DOT4:
 		case OP2_DOT4_IEEE: {
-			uint32_t sum = cf(0);
+			uint32_t sum = cd(0), nan = m->const_bool(false);
 			for (int i = 0; i < 4; i++) {
-				uint32_t x = as_float(vec[i][0]), y = as_float(vec[i][1]);
-				uint32_t product = inst.opcode == OP2_DOT4 ? mul_dx9(x, y) : fop(S::OpFMul, x, y);
-				sum = fop(S::OpFAdd, sum, product);
+				nan = lor(nan, lor(is_nan_bits(vec[i][0]), is_nan_bits(vec[i][1])));
+				uint32_t x = alu_input(vec[i][0]), y = alu_input(vec[i][1]);
+				sum = dadd(sum, inst.opcode == OP2_DOT4 ? mul_dx9(x, y) : dmul(x, y));
 			}
-			return as_uint(sum);
+			return select(nan, c(GENERATED_NAN), alu_result(sum));
+		}
+		// CUBE like the interpreter: slot x T, y S, z twice the major axis,
+		// w the face
+		case OP2_CUBE: {
+			uint32_t x = vec[2][0], y = vec[3][0], z = vec[0][0];
+			auto neg = [&](uint32_t v) { return m->op(S::OpBitwiseXor, t_uint, {v, c(0x80000000)}); };
+			auto mag = [&](uint32_t v) { return as_float(m->op(S::OpBitwiseAnd, t_uint, {v, c(0x7FFFFFFF)})); };
+			auto ge = [&](uint32_t a, uint32_t b) { return m->op(S::OpFOrdGreaterThanEqual, t_bool, {mag(a), mag(b)}); };
+			auto negative = [&](uint32_t v) { return m->op(S::OpFOrdLessThan, t_bool, {as_float(v), cf(0)}); };
+			uint32_t z_major = land(ge(z, x), ge(z, y));
+			uint32_t y_major = ge(y, x);
+			uint32_t zv, yv, xv;
+			switch (inst.slot & 3) {
+				case 0: // T
+					zv = neg(y);
+					yv = select(negative(y), neg(z), z);
+					xv = neg(y);
+					break;
+				case 1: // S
+					zv = select(negative(z), neg(x), x);
+					yv = x;
+					xv = select(negative(x), z, neg(z));
+					break;
+				case 2: // 2 * major axis
+					zv = as_uint(fmul(as_float(z), cf(2)));
+					yv = as_uint(fmul(as_float(y), cf(2)));
+					xv = as_uint(fmul(as_float(x), cf(2)));
+					break;
+				default: // face
+					zv = select(negative(z), c(0x40A00000), c(0x40800000)); // 5, 4
+					yv = select(negative(y), c(0x40400000), c(0x40000000)); // 3, 2
+					xv = select(negative(x), c(0x3F800000), c(0)); // 1, 0
+					break;
+			}
+			return select(z_major, zv, select(y_major, yv, xv));
 		}
 		case OP2_MAX4: {
-			uint32_t max = as_float(vec[0][0]);
-			for (int i = 1; i < 4; i++) {
-				uint32_t x = as_float(vec[i][0]);
-				max = m->op(S::OpSelect, t_float, {cmp(S::OpFOrdLessThan, max, x), x, max});
-			}
-			return as_uint(max);
+			uint32_t max = alu_input(vec[0][0]);
+			for (int i = 1; i < 4; i++) max = double_max(max, alu_input(vec[i][0]));
+			return alu_result(max);
 		}
 
-		case OP2_EXP_IEEE: return as_uint(fext(S::GLSL_Exp2, fa));
-		case OP2_LOG_IEEE: return as_uint(fext(S::GLSL_Log2, fa));
+		case OP2_EXP_IEEE: return unary(exp2_double(fa));
+		case OP2_LOG_IEEE: return select(is_nan_bits(a), a, log2_result(log2_double(fa)));
 		case OP2_LOG_CLAMPED: {
-			uint32_t r = fext(S::GLSL_Log2, fa);
-			uint32_t minus_inf = m->op(S::OpLogicalAnd, t_bool, {m->op(S::OpIsInf, t_bool, {r}), cmp(S::OpFOrdLessThan, r, cf(0))});
-			return as_uint(m->op(S::OpSelect, t_float, {minus_inf, cf(-FLOAT_MAX), r}));
+			uint32_t r = log2_double(fa);
+			uint32_t minus_inf = land(m->op(S::OpIsInf, t_bool, {r}), cmp(S::OpFOrdLessThan, r, cd(0)));
+			r = dsel(minus_inf, cd(-FLT_MAX), r);
+			return select(is_nan_bits(a), a, log2_result(r));
 		}
-		case OP2_RECIP_IEEE: return as_uint(fop(S::OpFDiv, cf(1), fa));
+		case OP2_RECIP_IEEE: return unary(recip());
 		case OP2_RECIP_CLAMPED:
-		case OP2_RECIP_FF: return clamp_inf(fop(S::OpFDiv, cf(1), fa), false);
-		case OP2_RECIPSQRT_IEEE: return as_uint(fop(S::OpFDiv, cf(1), fext(S::GLSL_Sqrt, fa)));
+		case OP2_RECIP_FF: {
+			uint32_t r = recip();
+			uint32_t big = cmp(S::OpFOrdGreaterThan, dext(S::GLSL_FAbs, r), cd(FLT_MAX));
+			return unary(dsel(big, dsel(cmp(S::OpFOrdGreaterThan, r, cd(0)), cd(FLT_MAX), cd(-FLT_MAX)), r));
+		}
+		case OP2_RECIPSQRT_IEEE: return unary(recip_sqrt());
 		case OP2_RECIPSQRT_CLAMPED:
-		case OP2_RECIPSQRT_FF: return clamp_inf(fop(S::OpFDiv, cf(1), fext(S::GLSL_Sqrt, fa)), true);
-		case OP2_SQRT_IEEE: return as_uint(fext(S::GLSL_Sqrt, fa));
-		case OP2_FLT_TO_INT: return flt_to_int(fa);
-		case OP2_INT_TO_FLT: return as_uint(m->op(S::OpConvertSToF, t_float, {ia}));
-		case OP2_UINT_TO_FLT: return as_uint(m->op(S::OpConvertUToF, t_float, {a}));
-		// The angle is in revolutions (gpushader.cpp sin_cos; the fixed point steps
-		// of the hardware are not modelled here)
-		case OP2_SIN: return as_uint(fext(S::GLSL_Sin, fop(S::OpFMul, fa, cf(6.28318530717958647692f))));
-		case OP2_COS: return as_uint(fext(S::GLSL_Cos, fop(S::OpFMul, fa, cf(6.28318530717958647692f))));
+		case OP2_RECIPSQRT_FF: {
+			uint32_t r = recip_sqrt();
+			return unary(dsel(cmp(S::OpFOrdGreaterThan, r, cd(FLT_MAX)), cd(FLT_MAX), r));
+		}
+		case OP2_SQRT_IEEE: return unary(sqrt_double(fa));
+		case OP2_FLT_TO_INT: return flt_to_int();
+		// (float)int: exact in double, rounded once
+		case OP2_INT_TO_FLT: return as_uint(to_float(m->op(S::OpConvertSToF, t_double, {ia})));
+		case OP2_UINT_TO_FLT: return as_uint(to_float(m->op(S::OpConvertUToF, t_double, {a})));
+		// sin_cos: the angle in revolutions, cut to 24 fractional bits, the
+		// result cut to 25 fractional bits, both towards zero
+		case OP2_SIN:
+		case OP2_COS: {
+			uint32_t angle = dmul(dext(S::GLSL_Trunc, dmul(fa, cd(16777216.0))), cd(1.0 / 16777216.0));
+			uint32_t value = sin_cos_double(angle, inst.opcode == OP2_COS);
+			value = dmul(dext(S::GLSL_Trunc, dmul(value, cd(33554432.0))), cd(1.0 / 33554432.0));
+			uint32_t result = select(cmp(S::OpFOrdEqual, value, cd(0)), zero, alu_result(value));
+			return select(is_nan_bits(a), a, result);
+		}
 		case OP2_ASHR_INT: return as_uint(m->op(S::OpShiftRightArithmetic, t_int, {ia, uop(S::OpBitwiseAnd, b, c(31))}));
 		case OP2_LSHR_INT: return uop(S::OpShiftRightLogical, a, uop(S::OpBitwiseAnd, b, c(31)));
 		case OP2_LSHL_INT: return uop(S::OpShiftLeftLogical, a, uop(S::OpBitwiseAnd, b, c(31)));
@@ -1128,7 +1287,7 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 			uint32_t pair = m->op(S::OpUMulExtended, t_pair, {a, b});
 			return m->op(S::OpCompositeExtract, t_uint, {pair, 1});
 		}
-		case OP2_FLT_TO_UINT: return flt_to_uint(fa);
+		case OP2_FLT_TO_UINT: return flt_to_uint();
 	}
 
 	warn(0x08000000 | inst.opcode, StringUtils::format("ALU OP2 instruction 0x%X not implemented", inst.opcode).c_str());
@@ -1137,25 +1296,38 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 }
 
 uint32_t GPUShaderTranslator::alu_op3(const AluInst &inst, const uint32_t *src) {
-	uint32_t a = as_float(src[0]), b = as_float(src[1]), cc = as_float(src[2]);
-	auto fop = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_float, {x, y}); };
+	uint32_t a = alu_input(src[0]), b = alu_input(src[1]), cc = alu_input(src[2]);
 	auto cmp = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_bool, {x, y}); };
-	auto mul_dx9 = [&](uint32_t x, uint32_t y) {
-		uint32_t zero_in = m->op(S::OpLogicalOr, t_bool, {cmp(S::OpFOrdEqual, x, cf(0)), cmp(S::OpFOrdEqual, y, cf(0))});
-		return m->op(S::OpSelect, t_float, {zero_in, cf(0), fop(S::OpFMul, x, y)});
-	};
+	auto is_zero = [&](uint32_t x) { return cmp(S::OpFOrdEqual, x, cd(0)); };
 	uint32_t ia = m->op(S::OpBitcast, t_int, {src[0]});
-
+	// muladd of gpushader.cpp: NaN operands in operand order; for
+	// MULADD_IEEE the NaN of 0 * inf comes before a NaN in c
+	auto muladd = [&](uint32_t product, double scale) {
+		uint32_t value = alu_result(dmul(dadd(product, cc), cd(scale)));
+		value = select(is_nan_bits(src[2]), src[2], value);
+		value = select(m->op(S::OpIsNan, t_bool, {product}), c(GENERATED_NAN), value);
+		value = select(is_nan_bits(src[1]), src[1], value);
+		value = select(is_nan_bits(src[0]), src[0], value);
+		if (inst.opcode != OP3_MULADD_IEEE) {
+			uint32_t zero_product = lor(is_zero(a), is_zero(b));
+			uint32_t dx9 = select(is_nan_bits(src[2]), src[2], alu_result(dmul(cc, cd(scale))));
+			value = select(zero_product, dx9, value);
+		}
+		return value;
+	};
+	auto mul_dx9 = [&]() { return select_type(t_double, lor(is_zero(a), is_zero(b)), cd(0), dmul(a, b)); };
 	switch (inst.opcode) {
-		case OP3_MULADD: return as_uint(fop(S::OpFAdd, mul_dx9(a, b), cc));
-		case OP3_MULADD_M2: return as_uint(fop(S::OpFMul, fop(S::OpFAdd, mul_dx9(a, b), cc), cf(2)));
-		case OP3_MULADD_M4: return as_uint(fop(S::OpFMul, fop(S::OpFAdd, mul_dx9(a, b), cc), cf(4)));
-		case OP3_MULADD_D2: return as_uint(fop(S::OpFDiv, fop(S::OpFAdd, mul_dx9(a, b), cc), cf(2)));
-		case OP3_MULADD_IEEE: return as_uint(fop(S::OpFAdd, fop(S::OpFMul, a, b), cc));
-		case OP3_CNDE: return select(cmp(S::OpFOrdEqual, a, cf(0)), src[1], src[2]);
-		case OP3_CNDGT: return select(cmp(S::OpFOrdGreaterThan, a, cf(0)), src[1], src[2]);
-		case OP3_CNDGE: return select(cmp(S::OpFOrdGreaterThanEqual, a, cf(0)), src[1], src[2]);
-		case OP3_CNDE_INT: return select(cmp(S::OpIEqual, src[0], c(0)), src[1], src[2]);
+		case OP3_MULADD: return muladd(mul_dx9(), 1);
+		case OP3_MULADD_M2: return muladd(mul_dx9(), 2);
+		case OP3_MULADD_M4: return muladd(mul_dx9(), 4);
+		case OP3_MULADD_D2: return muladd(mul_dx9(), 0.5);
+		// Fused: the product of two floats is exact in double, so the sum
+		// rounds once like std::fma
+		case OP3_MULADD_IEEE: return muladd(dmul(a, b), 1);
+		case OP3_CNDE: return select(is_zero(a), src[1], src[2]);
+		case OP3_CNDGT: return select(cmp(S::OpFOrdGreaterThan, a, cd(0)), src[1], src[2]);
+		case OP3_CNDGE: return select(cmp(S::OpFOrdGreaterThanEqual, a, cd(0)), src[1], src[2]);
+		case OP3_CNDE_INT: return select(ieq(src[0], c(0)), src[1], src[2]);
 		case OP3_CNDGT_INT: return select(cmp(S::OpSGreaterThan, ia, m->const_int(0)), src[1], src[2]);
 		case OP3_CNDGE_INT: return select(cmp(S::OpSGreaterThanEqual, ia, m->const_int(0)), src[1], src[2]);
 	}
@@ -1169,81 +1341,83 @@ void GPUShaderTranslator::emit_vtx_clause(Flow &flow, uint32_t addr, uint32_t co
 		uint32_t base = flow.program + addr * 8 + i * 16;
 		uint64_t lo = read64(base);
 		uint64_t hi = read64(base + 8);
-		uint32_t word0 = lo & 0xFFFFFFFF;
-		uint32_t word1 = lo >> 32;
-		uint32_t word2 = hi & 0xFFFFFFFF;
-
-		// VC_INST: 0 = FETCH, 1 = SEMANTIC (destination GPR n + 1 for the
-		// semantic id in SQ_VTX_SEMANTIC_n)
-		uint32_t inst = word0 & 0x1F;
-		uint32_t dst = word1 & 0x7F;
-		if (inst == 1) {
-			uint32_t semantic = word1 & 0xFF;
-			bool found = false;
-			for (uint32_t n = 0; n < 32 && !found; n++) {
-				if ((reg(SQ_VTX_SEMANTIC_0 + n * 4) & 0xFF) == semantic) {
-					dst = n + 1;
-					found = true;
-				}
-			}
-			if (!found) continue;
-		}
-		else if (inst != 0) {
-			warn(0x0A000000 | inst, StringUtils::format("VTX instruction %i not implemented", inst).c_str());
-			continue;
-		}
-
-		uint32_t buffer = (word0 >> 8) & 0xFF;
-		if (flow.type != TYPE_PIXEL) buffer += 160;
-		uint32_t src_gpr = (word0 >> 16) & 0x7F;
-		uint32_t src_sel = (word0 >> 24) & 3;
-		bool use_const_fields = (word1 >> 21) & 1;
-		uint32_t format = (word1 >> 22) & 0x3F;
-		uint32_t num_format = (word1 >> 28) & 3;
-		bool format_signed = (word1 >> 30) & 1;
-		uint32_t offset = word2 & 0xFFFF;
-		uint32_t endian = (word2 >> 16) & 3;
-
-		uint32_t res6 = reg(SQ_TEX_RESOURCE_WORD0_0 + buffer * 0x1C + 24);
-		if ((res6 >> 30) != RESOURCE_BUFFER) {
-			warn(0x0D000000 | buffer, StringUtils::format("vertex fetch from resource %i, which is not a buffer", buffer).c_str());
-			continue;
-		}
-		if (use_const_fields) {
-			uint32_t res2 = reg(SQ_TEX_RESOURCE_WORD0_0 + buffer * 0x1C + 8);
-			format = (res2 >> 20) & 0x3F;
-			num_format = (res2 >> 26) & 3;
-			format_signed = (res2 >> 28) & 1;
-			endian = res2 >> 30;
-		}
-		uint32_t slot = buffer_slot(buffer);
-		if (slot == MAX_BUFFERS) {
-			warn(0x0E000000, "too many vertex buffers");
-			continue;
-		}
-
-		uint32_t index = load(t_uint, gpr_pointer(c(src_gpr), src_sel));
-		uint32_t data[4];
-		emit_vertex_fetch(slot, index, offset, format, num_format, format_signed, endian, data);
-		if (!data[0]) {
-			warn(0x0F000000 | format, StringUtils::format("vertex format 0x%X not implemented", format).c_str());
-			continue;
-		}
-
-		uint32_t sel[4] = {(word1 >> 9) & 7, (word1 >> 12) & 7, (word1 >> 15) & 7, (word1 >> 18) & 7};
-		for (int k = 0; k < 4; k++) {
-			uint32_t value;
-			if (sel[k] < 4) value = data[sel[k]];
-			else if (sel[k] == 4) value = c(0);
-			else if (sel[k] == 5) value = c(FLOAT_ONE);
-			else continue;
-			store(gpr_pointer(c(dst), k), value);
-		}
+		emit_vtx_inst(flow, lo & 0xFFFFFFFF, lo >> 32, hi & 0xFFFFFFFF);
 	}
 }
 
-// Reads one element from vertex buffer slot and converts it like
-// GPUTextureUnit::decode. Out of bounds fetches return 0.
+// Like GPUShader::exec_vtx_fetch
+void GPUShaderTranslator::emit_vtx_inst(Flow &flow, uint32_t word0, uint32_t word1, uint32_t word2) {
+	// VC_INST: 0 = FETCH, 1 = SEMANTIC (destination GPR n + 1 for the
+	// semantic id in SQ_VTX_SEMANTIC_n)
+	uint32_t inst = word0 & 0x1F;
+	uint32_t dst = word1 & 0x7F;
+	if (inst == 1) {
+		uint32_t semantic = word1 & 0xFF;
+		bool found = false;
+		for (uint32_t n = 0; n < 32 && !found; n++) {
+			if ((reg(SQ_VTX_SEMANTIC_0 + n * 4) & 0xFF) == semantic) {
+				dst = n + 1;
+				found = true;
+			}
+		}
+		if (!found) return;
+	}
+	else if (inst != 0) {
+		warn(0x0A000000 | inst, StringUtils::format("VTX instruction %i not implemented", inst).c_str());
+		return;
+	}
+
+	uint32_t buffer = (word0 >> 8) & 0xFF;
+	if (flow.type != TYPE_PIXEL) buffer += 160;
+	uint32_t src_gpr = (word0 >> 16) & 0x7F;
+	uint32_t src_sel = (word0 >> 24) & 3;
+	bool use_const_fields = (word1 >> 21) & 1;
+	uint32_t format = (word1 >> 22) & 0x3F;
+	uint32_t num_format = (word1 >> 28) & 3;
+	bool format_signed = (word1 >> 30) & 1;
+	uint32_t offset = word2 & 0xFFFF;
+	uint32_t endian = (word2 >> 16) & 3;
+
+	uint32_t res6 = reg(SQ_TEX_RESOURCE_WORD0_0 + buffer * 0x1C + 24);
+	if ((res6 >> 30) != RESOURCE_BUFFER) {
+		warn(0x0D000000 | buffer, StringUtils::format("vertex fetch from resource %i, which is not a buffer", buffer).c_str());
+		return;
+	}
+	if (use_const_fields) {
+		uint32_t res2 = reg(SQ_TEX_RESOURCE_WORD0_0 + buffer * 0x1C + 8);
+		format = (res2 >> 20) & 0x3F;
+		num_format = (res2 >> 26) & 3;
+		format_signed = (res2 >> 28) & 1;
+		endian = res2 >> 30;
+	}
+	uint32_t slot = buffer_slot(buffer);
+	if (slot == MAX_BUFFERS) {
+		warn(0x0E000000, "too many vertex buffers");
+		return;
+	}
+
+	uint32_t index = load(t_uint, gpr_pointer(c(src_gpr), src_sel));
+	uint32_t data[4];
+	emit_vertex_fetch(slot, index, offset, format, num_format, format_signed, endian, data);
+	if (!data[0]) {
+		warn(0x0F000000 | format, StringUtils::format("vertex format 0x%X not implemented", format).c_str());
+		return;
+	}
+
+	// SEL_1 is the integer 1 for integer data
+	uint32_t one = num_format == GPUTextureUnit::NUM_INT ? 1 : FLOAT_ONE;
+	uint32_t sel[4] = {(word1 >> 9) & 7, (word1 >> 12) & 7, (word1 >> 15) & 7, (word1 >> 18) & 7};
+	for (int k = 0; k < 4; k++) {
+		uint32_t value;
+		if (sel[k] < 4) value = data[sel[k]];
+		else if (sel[k] == 4) value = c(0);
+		else if (sel[k] == 5) value = c(one);
+		else continue;
+		store(gpr_pointer(c(dst), k), value);
+	}
+	clear_interpolated(c(dst), 0);
+}
+
 void GPUShaderTranslator::emit_vertex_fetch(uint32_t slot, uint32_t index, uint32_t offset, uint32_t format,
 	uint32_t num_format, bool format_signed, uint32_t endian, uint32_t *result)
 {
@@ -1327,7 +1501,7 @@ void GPUShaderTranslator::emit_vertex_fetch(uint32_t slot, uint32_t index, uint3
 	}
 }
 
-// Texture clause: 16 bytes per instruction
+// Texture clause: 16 bytes per instruction, like GPUShader::exec_tex_clause
 void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t count) {
 	for (uint32_t i = 0; i < count; i++) {
 		uint32_t base = flow.program + addr * 8 + i * 16;
@@ -1338,124 +1512,76 @@ void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t co
 		uint32_t word2 = hi & 0xFFFFFFFF;
 
 		uint32_t inst = word0 & 0x1F;
+		if (inst == TEX_VTX_FETCH) {
+			emit_vtx_inst(flow, word0, word1, word2);
+			continue;
+		}
 		uint32_t resource = (word0 >> 8) & 0xFF;
 		uint32_t sampler = (word2 >> 15) & 0x1F;
 		if (flow.type != TYPE_PIXEL) {
 			resource += 160;
 			sampler += 18;
 		}
-		if (inst != TEX_LD && inst != TEX_GET_RESINFO && (inst < TEX_SAMPLE || inst > TEX_SAMPLE_LZ)) {
-			warn(0x0B000000 | inst, StringUtils::format("TEX instruction %i not implemented", inst).c_str());
-			continue;
-		}
 
+		TexFetch fetch;
+		fetch.inst = inst;
 		uint32_t src_gpr = (word0 >> 16) & 0x7F;
 		uint32_t src_sel[4] = {(word2 >> 20) & 7, (word2 >> 23) & 7, (word2 >> 26) & 7, (word2 >> 29) & 7};
 		uint32_t src = load(t_uvec4, gpr_pointer(c(src_gpr), -1));
-		uint32_t coord_bits[4], coord[4];
-		bool normalized[4];
 		for (int k = 0; k < 4; k++) {
 			uint32_t s = src_sel[k];
-			coord_bits[k] = s < 4 ? m->op(S::OpCompositeExtract, t_uint, {src, s}) : c(0);
-			coord[k] = s < 4 ? as_float(coord_bits[k]) : cf(s == 5 ? 1.0f : 0.0f);
-			normalized[k] = (word1 >> (28 + k)) & 1; // COORD_TYPE: 1 = normalized
+			fetch.coord_bits[k] = s < 4 ? m->op(S::OpCompositeExtract, t_uint, {src, s}) : c(s == 5 ? FLOAT_ONE : 0);
+			fetch.coord[k] = as_float(fetch.coord_bits[k]);
+			fetch.normalized[k] = (word1 >> (28 + k)) & 1; // COORD_TYPE: 1 = normalized
 		}
-		int32_t offset[3];
-		offset[0] = ((int32_t)(word2 << 27)) >> 28;
-		offset[1] = ((int32_t)(word2 << 22)) >> 28;
-		offset[2] = ((int32_t)(word2 << 17)) >> 28;
+		// coord_bits of SEL_1 is 0 in the interpreter
+		for (int k = 0; k < 4; k++) {
+			if (src_sel[k] == 5) fetch.coord_bits[k] = c(0);
+		}
+		fetch.offset[0] = ((int32_t)(word2 << 27)) >> 28;
+		fetch.offset[1] = ((int32_t)(word2 << 22)) >> 28;
+		fetch.offset[2] = ((int32_t)(word2 << 17)) >> 28;
+		uint32_t interpolated_word = load(t_uint, m->op(S::OpAccessChain, p_uint_private, {v_interpolated, c(src_gpr / 32)}));
+		fetch.interpolated = flow.type == TYPE_PIXEL ? bit(interpolated_word, c(src_gpr % 32)) : m->const_bool(false);
 
-		uint32_t raw[4] = {c(0), c(0), c(0), c(0)};
-		bool valid = false, integer = false;
-		uint32_t swizzle[4] = {4, 4, 4, 4};
+		if (inst == TEX_SET_GRADIENTS_H || inst == TEX_SET_GRADIENTS_V) {
+			// The interpreter stores the floats (SEL_1: 1.0)
+			uint32_t values[4];
+			for (int k = 0; k < 4; k++) values[k] = src_sel[k] == 5 ? c(FLOAT_ONE) : fetch.coord_bits[k];
+			uint32_t bits = m->op(S::OpCompositeConstruct, t_uvec4, {values[0], values[1], values[2], values[3]});
+			store(m->op(S::OpAccessChain, p_uvec4_private, {v_gradients, c(inst - TEX_SET_GRADIENTS_H)}), bits);
+			continue;
+		}
+		if (inst != TEX_LD && inst != TEX_GET_RESINFO && inst != TEX_FETCH4 && (inst < TEX_SAMPLE || inst > TEX_SAMPLE_C_G_LZ)) {
+			warn(0x0B000000 | inst, StringUtils::format("TEX instruction %i not implemented", inst).c_str());
+			continue;
+		}
+		for (int g = 0; g < 2; g++) {
+			uint32_t bits = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_gradients, c(g)}));
+			for (int k = 0; k < 4; k++) fetch.gradients[g][k] = as_float(m->op(S::OpCompositeExtract, t_uint, {bits, (uint32_t)k}));
+		}
 
+		// The resource words without the addresses, which the shader does not
+		// need (the texels are in the draw data)
+		uint32_t res_words[7];
 		const uint32_t res = SQ_TEX_RESOURCE_WORD0_0 + resource * 0x1C;
-		if ((reg(res + 24) >> 30) != RESOURCE_TEXTURE) {
+		for (int k = 0; k < 7; k++) res_words[k] = k == 2 || k == 3 ? 0 : reg(res + k * 4);
+		uint32_t result[4] = {c(0), c(0), c(0), c(0)};
+		if ((res_words[6] >> 30) != RESOURCE_TEXTURE) {
 			warn(0x10000000 | resource, StringUtils::format("texture fetch from resource %i, which is not a texture", resource).c_str());
 		}
-		else {
-			uint32_t word0r = reg(res), word1r = reg(res + 4), word4r = reg(res + 16);
-			uint32_t dim = word0r & 7;
-			uint32_t format = word1r >> 26;
-			integer = ((word4r >> 8) & 3) == GPUTextureUnit::NUM_INT;
-			for (int k = 0; k < 4; k++) swizzle[k] = (word4r >> (16 + k * 3)) & 7;
-			bool array = dim == DIM_1D_ARRAY || dim == DIM_2D_ARRAY;
-			valid = GPUTextureUnit::format_bits(format) != 0;
-
-			uint32_t slot = valid ? texture_slot(resource, sampler) : MAX_TEXTURES;
-			if (slot == MAX_TEXTURES) {
-				if (valid) warn(0x11000000, "too many textures");
-				valid = false;
-			}
-			else {
-				uint32_t info = DD_TEXTURES + slot * 4;
-				uint32_t t_image = m->type_image_2d_array(t_float);
-				uint32_t sampled = load(m->type_sampled_image(t_image), v_textures[slot]);
-				uint32_t texel = 0;
-				if (inst == TEX_GET_RESINFO) {
-					for (int k = 0; k < 4; k++) raw[k] = data(c(info + k));
-				}
-				else if (inst == TEX_LD) {
-					// Integer texel coordinates
-					uint32_t x = m->op(S::OpIAdd, t_uint, {coord_bits[0], c((uint32_t)offset[0])});
-					uint32_t y = dim == DIM_1D ? c(0) : m->op(S::OpIAdd, t_uint, {coord_bits[1], c((uint32_t)offset[1])});
-					uint32_t layer = array ? coord_bits[dim == DIM_1D_ARRAY ? 1 : 2] : c(0);
-					uint32_t inside = m->op(S::OpLogicalAnd, t_bool, {
-						m->op(S::OpULessThan, t_bool, {x, data(c(info))}),
-						m->op(S::OpULessThan, t_bool, {y, data(c(info + 1))})
-					});
-					uint32_t max_layer = m->op(S::OpISub, t_uint, {m->ext(S::GLSL_UMax, t_uint, {data(c(info + 2)), c(1)}), c(1)});
-					layer = m->ext(S::GLSL_UMin, t_uint, {layer, max_layer});
-					x = select(inside, x, c(0));
-					y = select(inside, y, c(0));
-					uint32_t pos = m->op(S::OpCompositeConstruct, t_ivec3, {
-						m->op(S::OpBitcast, t_int, {x}), m->op(S::OpBitcast, t_int, {y}), m->op(S::OpBitcast, t_int, {layer})
-					});
-					uint32_t image = m->op(S::OpImage, t_image, {sampled});
-					texel = m->op(S::OpImageFetch, t_vec4, {image, pos, 2, m->const_int(0)});
-					uint32_t zero4 = m->const_null(t_vec4);
-					uint32_t t_bvec4 = m->type_vector(t_bool, 4);
-					uint32_t inside4 = m->op(S::OpCompositeConstruct, t_bvec4, {inside, inside, inside, inside});
-					texel = m->op(S::OpSelect, t_vec4, {inside4, texel, zero4});
-				}
-				else {
-					// Texel space coordinates like the interpreter, then
-					// normalized for Vulkan. No mip selection: level 0.
-					uint32_t width = m->op(S::OpConvertUToF, t_float, {data(c(info))});
-					uint32_t height = m->op(S::OpConvertUToF, t_float, {data(c(info + 1))});
-					uint32_t u = coord[0];
-					uint32_t v = dim == DIM_1D || dim == DIM_1D_ARRAY ? cf(0) : coord[1];
-					if (normalized[0]) u = m->op(S::OpFMul, t_float, {u, width});
-					if (normalized[1]) v = m->op(S::OpFMul, t_float, {v, height});
-					u = m->op(S::OpFAdd, t_float, {u, cf((float)offset[0])});
-					v = m->op(S::OpFAdd, t_float, {v, cf((float)offset[1])});
-					u = m->op(S::OpFDiv, t_float, {u, width});
-					v = m->op(S::OpFDiv, t_float, {v, height});
-					uint32_t layer = cf(0);
-					if (array) {
-						uint32_t s = coord[dim == DIM_1D_ARRAY ? 1 : 2];
-						layer = m->ext(S::GLSL_FMax, t_float, {cf(0), m->ext(S::GLSL_Floor, t_float, {m->op(S::OpFAdd, t_float, {s, cf(0.5f)})})});
-					}
-					uint32_t pos = m->op(S::OpCompositeConstruct, t_vec3, {u, v, layer});
-					texel = m->op(S::OpImageSampleExplicitLod, t_vec4, {sampled, pos, 2, cf(0)});
-				}
-				if (texel) {
-					for (int k = 0; k < 4; k++) {
-						uint32_t f = m->op(S::OpCompositeExtract, t_float, {texel, (uint32_t)k});
-						raw[k] = integer ? m->op(S::OpConvertFToU, t_uint, {f}) : as_uint(f);
-					}
-				}
-			}
+		else if (!GPUTextureUnit::parse_resource(res_words, &fetch.texture)) {
+			warn(0x16000000 | fetch.texture.element.format, StringUtils::format(
+				"texture format 0x%X not implemented", fetch.texture.element.format).c_str());
 		}
-
-		// DST_SEL of the resource: 0-3 = x-w, 4 = 0, 5 = 1
-		uint32_t result[4];
-		for (int k = 0; k < 4; k++) {
-			uint32_t s = swizzle[k];
-			if (!valid) result[k] = c(0);
-			else if (s < 4) result[k] = raw[s];
-			else if (s == 5) result[k] = c(integer ? 1 : FLOAT_ONE);
-			else result[k] = c(0);
+		else {
+			fetch.slot = texture_slot(resource, sampler);
+			if (fetch.slot == MAX_TEXTURES) warn(0x11000000, "too many textures");
+			else {
+				fetch.sampler[0] = reg(SQ_TEX_SAMPLER_WORD0_0 + sampler * 12);
+				fetch.sampler[1] = reg(SQ_TEX_SAMPLER_WORD0_0 + sampler * 12 + 4);
+				emit_texture_fetch(fetch, result);
+			}
 		}
 
 		uint32_t dst = word1 & 0x7F;
@@ -1468,329 +1594,14 @@ void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t co
 			else continue;
 			store(gpr_pointer(c(dst), k), value);
 		}
+		clear_interpolated(c(dst), 0);
 	}
 }
 
 
-// Window coordinates of the position export, like GPURenderer::shade_vertex
-void GPUShaderTranslator::window_position(const Config &config, uint32_t *wx, uint32_t *wy, uint32_t *wz, uint32_t *winv_w) {
-	uint32_t pos = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_pos, c(0)}));
-	uint32_t x = as_float(m->op(S::OpCompositeExtract, t_uint, {pos, 0}));
-	uint32_t y = as_float(m->op(S::OpCompositeExtract, t_uint, {pos, 1}));
-	uint32_t z = as_float(m->op(S::OpCompositeExtract, t_uint, {pos, 2}));
-	uint32_t w = as_float(m->op(S::OpCompositeExtract, t_uint, {pos, 3}));
-
-	// PA_CL_VTE_CNTL: VTX_XY_FMT (8), VTX_Z_FMT (9): no division by w;
-	// VTX_W0_FMT (10): w is not 1/w yet
-	uint32_t vte = data(c(DD_VTE));
-	auto flag = [&](uint32_t bit) {
-		return m->op(S::OpINotEqual, t_bool, {m->op(S::OpBitwiseAnd, t_uint, {vte, c(1 << bit)}), c(0)});
-	};
-	uint32_t inv_w = m->op(S::OpSelect, t_float, {flag(10), m->op(S::OpFDiv, t_float, {cf(1), w}), w});
-	x = m->op(S::OpSelect, t_float, {flag(8), x, m->op(S::OpFMul, t_float, {x, inv_w})});
-	y = m->op(S::OpSelect, t_float, {flag(8), y, m->op(S::OpFMul, t_float, {y, inv_w})});
-	z = m->op(S::OpSelect, t_float, {flag(9), z, m->op(S::OpFMul, t_float, {z, inv_w})});
-
-	x = m->op(S::OpFAdd, t_float, {m->op(S::OpFMul, t_float, {x, data_float(c(DD_VIEWPORT))}), data_float(c(DD_VIEWPORT + 1))});
-	y = m->op(S::OpFAdd, t_float, {m->op(S::OpFMul, t_float, {y, data_float(c(DD_VIEWPORT + 2))}), data_float(c(DD_VIEWPORT + 3))});
-	z = m->op(S::OpFAdd, t_float, {m->op(S::OpFMul, t_float, {z, data_float(c(DD_VIEWPORT + 4))}), data_float(c(DD_VIEWPORT + 5))});
-
-	// Snapped to the subpixel grid like GPURenderState::snap
-	uint32_t subpixels = data_float(c(DD_SUBPIXELS));
-	auto snap = [&](uint32_t value) {
-		uint32_t scaled = m->op(S::OpFMul, t_float, {value, subpixels});
-		uint32_t lower = m->ext(S::GLSL_Floor, t_float, {scaled});
-		switch (config.round_mode) {
-			case 0: scaled = lower; break;
-			case 1: scaled = m->ext(S::GLSL_Floor, t_float, {m->op(S::OpFAdd, t_float, {scaled, cf(0.5f)})}); break;
-			case 2: scaled = m->ext(S::GLSL_RoundEven, t_float, {scaled}); break;
-			default: {
-				uint32_t half = m->op(S::OpFMul, t_float, {lower, cf(0.5f)});
-				uint32_t lower_odd = m->op(S::OpFUnordNotEqual, t_bool, {m->ext(S::GLSL_Floor, t_float, {half}), half});
-				uint32_t keep = m->op(S::OpLogicalOr, t_bool, {m->op(S::OpFOrdEqual, t_bool, {scaled, lower}), lower_odd});
-				scaled = m->op(S::OpSelect, t_float, {keep, lower, m->op(S::OpFAdd, t_float, {lower, cf(1)})});
-				break;
-			}
-		}
-		return m->op(S::OpFDiv, t_float, {scaled, subpixels});
-	};
-	*wx = snap(x);
-	*wy = snap(y);
-	*wz = z;
-	*winv_w = inv_w;
-}
-
-void GPUShaderTranslator::translate_vertex_shader(const GPURenderState &state, const Config &config, std::vector<uint32_t> *spirv) {
-	std::unique_ptr<SPIRVModule> module(new SPIRVModule());
-	m = module.get();
-	begin_module(false);
-
-	if (fetch_program) fetch_function = translate_program(fetch_program, TYPE_FETCH);
-	vs_params = 0;
-	uint32_t guest = translate_program(reg(SQ_PGM_START_VS) << 8, TYPE_VERTEX);
-
-	// Interface
-	uint32_t p_in_uint = m->type_pointer(S::STORAGE_INPUT, t_int);
-	uint32_t v_vertex_index = m->variable(p_in_uint, S::STORAGE_INPUT);
-	m->decorate(v_vertex_index, S::DECORATION_BUILTIN, {S::BUILTIN_VERTEX_INDEX});
-	uint32_t v_instance_index = m->variable(p_in_uint, S::STORAGE_INPUT);
-	m->decorate(v_instance_index, S::DECORATION_BUILTIN, {S::BUILTIN_INSTANCE_INDEX});
-	uint32_t p_out_vec4 = m->type_pointer(S::STORAGE_OUTPUT, t_vec4);
-	uint32_t v_position = m->variable(p_out_vec4, S::STORAGE_OUTPUT);
-	m->decorate(v_position, S::DECORATION_BUILTIN, {S::BUILTIN_POSITION});
-	std::vector<uint32_t> interface = {v_vertex_index, v_instance_index, v_position};
-
-	// One output per pixel shader input that reads a parameter
-	uint32_t outputs[32] = {0};
-	for (uint32_t i = 0; i < state.ps_input_count; i++) {
-		ps_input_param[i] = state.vs_param(i, vs_params);
-		if (ps_input_param[i] < 0) continue;
-		outputs[i] = m->variable(p_out_vec4, S::STORAGE_OUTPUT);
-		m->decorate(outputs[i], S::DECORATION_LOCATION, {i});
-		uint32_t cntl = state.ps_input_cntl[i];
-		if ((cntl >> 10) & 1) m->decorate(outputs[i], S::DECORATION_FLAT);
-		else if ((cntl >> 12) & 1) m->decorate(outputs[i], S::DECORATION_NO_PERSPECTIVE);
-		interface.push_back(outputs[i]);
-	}
-
-	uint32_t main = m->begin_function(t_void, t_fn_void);
-	uint32_t vertex = as_uint(load(t_int, v_vertex_index));
-	uint32_t instance = as_uint(load(t_int, v_instance_index));
-	uint32_t indices = data(c(DD_INDICES));
-
-	// Runs the guest program for vertex index n (first dword of the index
-	// list + n) and returns the window position and the parameters
-	struct Shaded {
-		uint32_t pos[4]; // x, y, z, inv_w
-		uint32_t params[32];
-	};
-	auto shade = [&](uint32_t n) {
-		Shaded shaded;
-		init_state();
-		uint32_t index = data(m->op(S::OpIAdd, t_uint, {indices, n}));
-		store(gpr_pointer(c(0), 0), m->op(S::OpIAdd, t_uint, {index, data(c(DD_INDEX_OFFSET))}));
-		store(gpr_pointer(c(0), 3), instance);
-		m->op(S::OpFunctionCall, t_void, {guest});
-		window_position(config, &shaded.pos[0], &shaded.pos[1], &shaded.pos[2], &shaded.pos[3]);
-		for (uint32_t i = 0; i < state.ps_input_count; i++) {
-			if (!outputs[i]) continue;
-			uint32_t param = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_param, c(ps_input_param[i])}));
-			shaded.params[i] = m->op(S::OpBitcast, t_vec4, {param});
-		}
-		return shaded;
-	};
-
-	Shaded out;
-	if (!config.rect) {
-		out = shade(vertex);
-	}
-	else {
-		// RECTLIST: three corners of a screen aligned rectangle per three
-		// indices, drawn as the triangles (c, a, b) and (a, d, b) where c is
-		// the corner with the right angle and d = a + (b - c) (like
-		// GPURenderer::draw_rect)
-		uint32_t rect = m->op(S::OpUDiv, t_uint, {vertex, c(6)});
-		uint32_t k = m->op(S::OpUMod, t_uint, {vertex, c(6)});
-		Shaded v[3];
-		for (int i = 0; i < 3; i++) {
-			v[i] = shade(m->op(S::OpIAdd, t_uint, {m->op(S::OpIMul, t_uint, {rect, c(3)}), c(i)}));
-		}
-		auto feq = [&](uint32_t a, uint32_t b) { return m->op(S::OpFOrdEqual, t_bool, {a, b}); };
-		auto lor = [&](uint32_t a, uint32_t b) { return m->op(S::OpLogicalOr, t_bool, {a, b}); };
-		auto land = [&](uint32_t a, uint32_t b) { return m->op(S::OpLogicalAnd, t_bool, {a, b}); };
-		uint32_t is_corner[3];
-		for (int i = 0; i < 3; i++) {
-			const Shaded &a = v[(i + 1) % 3], &b = v[(i + 2) % 3];
-			uint32_t shares_x = lor(feq(v[i].pos[0], a.pos[0]), feq(v[i].pos[0], b.pos[0]));
-			uint32_t shares_y = lor(feq(v[i].pos[1], a.pos[1]), feq(v[i].pos[1], b.pos[1]));
-			is_corner[i] = land(shares_x, shares_y);
-		}
-		uint32_t corner = select(is_corner[0], c(0), select(is_corner[1], c(1), select(is_corner[2], c(2), c(0))));
-
-		// OpSelect of a vector needs a vector condition in SPIR-V 1.3
-		uint32_t t_bvec4 = m->type_vector(t_bool, 4);
-		auto choose = [&](uint32_t type, uint32_t cond, uint32_t a, uint32_t b) {
-			if (type == t_vec4) cond = m->op(S::OpCompositeConstruct, t_bvec4, {cond, cond, cond, cond});
-			return m->op(S::OpSelect, type, {cond, a, b});
-		};
-		// Picks a value of vertex (corner + offset) % 3
-		auto pick = [&](uint32_t type, const uint32_t *values, uint32_t offset) {
-			uint32_t index = m->op(S::OpUMod, t_uint, {m->op(S::OpIAdd, t_uint, {corner, c(offset)}), c(3)});
-			uint32_t value = values[2];
-			value = choose(type, m->op(S::OpIEqual, t_bool, {index, c(1)}), values[1], value);
-			value = choose(type, m->op(S::OpIEqual, t_bool, {index, c(0)}), values[0], value);
-			return value;
-		};
-		// Vertex k of (c, a, b, a, d, b), d = a + (b - c)
-		auto vertex_value = [&](uint32_t type, const uint32_t *values) {
-			uint32_t cv = pick(type, values, 0), av = pick(type, values, 1), bv = pick(type, values, 2);
-			uint32_t dv = m->op(S::OpFAdd, type, {av, m->op(S::OpFSub, type, {bv, cv})});
-			uint32_t value = bv;
-			value = choose(type, m->op(S::OpIEqual, t_bool, {k, c(4)}), dv, value);
-			value = choose(type, m->op(S::OpLogicalOr, t_bool, {
-				m->op(S::OpIEqual, t_bool, {k, c(1)}), m->op(S::OpIEqual, t_bool, {k, c(3)})}), av, value);
-			value = choose(type, m->op(S::OpIEqual, t_bool, {k, c(0)}), cv, value);
-			return value;
-		};
-		for (int p = 0; p < 4; p++) {
-			uint32_t values[3] = {v[0].pos[p], v[1].pos[p], v[2].pos[p]};
-			out.pos[p] = vertex_value(t_float, values);
-		}
-		for (uint32_t i = 0; i < state.ps_input_count; i++) {
-			if (!outputs[i]) continue;
-			uint32_t values[3] = {v[0].params[i], v[1].params[i], v[2].params[i]};
-			out.params[i] = vertex_value(t_vec4, values);
-		}
-	}
-
-	// Window coordinates to Vulkan clip coordinates. The viewport of the
-	// pipeline covers the render area, the pixel center is moved to the
-	// Vulkan convention, and the clip w is 1 / inv_w so that the
-	// interpolation is perspective correct like in the software renderer.
-	uint32_t shift = data_float(c(DD_PIXEL_SHIFT));
-	uint32_t clip_w = m->op(S::OpFDiv, t_float, {cf(1), out.pos[3]});
-	uint32_t ndc_x = m->op(S::OpFSub, t_float, {m->op(S::OpFMul, t_float, {m->op(S::OpFAdd, t_float, {out.pos[0], shift}), data_float(c(DD_NDC_SCALE))}), cf(1)});
-	uint32_t ndc_y = m->op(S::OpFSub, t_float, {m->op(S::OpFMul, t_float, {m->op(S::OpFAdd, t_float, {out.pos[1], shift}), data_float(c(DD_NDC_SCALE + 1))}), cf(1)});
-	uint32_t position = m->op(S::OpCompositeConstruct, t_vec4, {
-		m->op(S::OpFMul, t_float, {ndc_x, clip_w}),
-		m->op(S::OpFMul, t_float, {ndc_y, clip_w}),
-		m->op(S::OpFMul, t_float, {out.pos[2], clip_w}),
-		clip_w
-	});
-	store(v_position, position);
-	for (uint32_t i = 0; i < state.ps_input_count; i++) {
-		if (outputs[i]) store(outputs[i], out.params[i]);
-	}
-	m->op_void(S::OpReturn, {});
-	m->end_function();
-
-	m->entry_point(S::MODEL_VERTEX, main, "main", interface);
-	*spirv = m->finish();
-	m = nullptr;
-}
-
-static bool alpha_compare_needs_ord(uint32_t func) {
-	return func != 5;
-}
-
-void GPUShaderTranslator::translate_pixel_shader(const GPURenderState &state, const Config &config, std::vector<uint32_t> *spirv) {
-	std::unique_ptr<SPIRVModule> module(new SPIRVModule());
-	m = module.get();
-	begin_module(true);
-
-	uint32_t guest = translate_program(reg(SQ_PGM_START_PS) << 8, TYPE_PIXEL);
-
-	std::vector<uint32_t> interface;
-	uint32_t p_in_vec4 = m->type_pointer(S::STORAGE_INPUT, t_vec4);
-	uint32_t inputs[32] = {0};
-	for (uint32_t i = 0; i < state.ps_input_count; i++) {
-		if (ps_input_param[i] < 0) continue;
-		inputs[i] = m->variable(p_in_vec4, S::STORAGE_INPUT);
-		m->decorate(inputs[i], S::DECORATION_LOCATION, {i});
-		uint32_t cntl = state.ps_input_cntl[i];
-		if ((cntl >> 10) & 1) m->decorate(inputs[i], S::DECORATION_FLAT);
-		else if ((cntl >> 12) & 1) m->decorate(inputs[i], S::DECORATION_NO_PERSPECTIVE);
-		interface.push_back(inputs[i]);
-	}
-	uint32_t v_frag_coord = 0, v_front = 0, v_depth = 0;
-	if (state.ps_position) {
-		v_frag_coord = m->variable(p_in_vec4, S::STORAGE_INPUT);
-		m->decorate(v_frag_coord, S::DECORATION_BUILTIN, {S::BUILTIN_FRAG_COORD});
-		interface.push_back(v_frag_coord);
-	}
-	if (state.ps_face) {
-		v_front = m->variable(m->type_pointer(S::STORAGE_INPUT, t_bool), S::STORAGE_INPUT);
-		m->decorate(v_front, S::DECORATION_BUILTIN, {S::BUILTIN_FRONT_FACING});
-		interface.push_back(v_front);
-	}
-	uint32_t outputs[8] = {0};
-	uint32_t output_types[8] = {0};
-	for (uint32_t i = 0; i < 8; i++) {
-		if (config.targets[i] == TARGET_NONE) continue;
-		uint32_t component = config.targets[i] == TARGET_FLOAT ? t_float : config.targets[i] == TARGET_UINT ? t_uint : t_int;
-		output_types[i] = m->type_vector(component, 4);
-		outputs[i] = m->variable(m->type_pointer(S::STORAGE_OUTPUT, output_types[i]), S::STORAGE_OUTPUT);
-		m->decorate(outputs[i], S::DECORATION_LOCATION, {i});
-		interface.push_back(outputs[i]);
-	}
-	if (config.depth_clear) {
-		v_depth = m->variable(m->type_pointer(S::STORAGE_OUTPUT, t_float), S::STORAGE_OUTPUT);
-		m->decorate(v_depth, S::DECORATION_BUILTIN, {S::BUILTIN_FRAG_DEPTH});
-		interface.push_back(v_depth);
-	}
-
-	uint32_t main = m->begin_function(t_void, t_fn_void);
-	init_state();
-
-	// Interpolated inputs, or DEFAULT_VAL (9-8)
-	for (uint32_t i = 0; i < state.ps_input_count; i++) {
-		uint32_t value;
-		if (inputs[i]) {
-			value = m->op(S::OpBitcast, t_uvec4, {load(t_vec4, inputs[i])});
-		}
-		else {
-			uint32_t def = (state.ps_input_cntl[i] >> 8) & 3;
-			uint32_t xyz = c(def >= 2 ? FLOAT_ONE : 0);
-			value = m->const_composite(t_uvec4, {xyz, xyz, xyz, c(def & 1 ? FLOAT_ONE : 0)});
-		}
-		store(gpr_pointer(c(i), -1), value);
-	}
-	if (v_frag_coord) {
-		uint32_t frag = load(t_vec4, v_frag_coord);
-		uint32_t shift = data_float(c(DD_PIXEL_SHIFT));
-		uint32_t x = m->op(S::OpFSub, t_float, {m->op(S::OpCompositeExtract, t_float, {frag, 0}), shift});
-		uint32_t y = m->op(S::OpFSub, t_float, {m->op(S::OpCompositeExtract, t_float, {frag, 1}), shift});
-		uint32_t value = m->op(S::OpCompositeConstruct, t_vec4, {x, y,
-			m->op(S::OpCompositeExtract, t_float, {frag, 2}), m->op(S::OpCompositeExtract, t_float, {frag, 3})});
-		store(gpr_pointer(c(state.ps_position_gpr), -1), m->op(S::OpBitcast, t_uvec4, {value}));
-	}
-	if (v_front) {
-		uint32_t front = load(t_bool, v_front);
-		store(gpr_pointer(c(state.ps_face_gpr), state.ps_face_chan),
-			select(front, c(state.ps_face_all_bits ? 0xFFFFFFFF : FLOAT_ONE), c(0)));
-	}
-
-	m->op_void(S::OpFunctionCall, {t_void, m->id(), guest});
-
-	kill_if(load(t_bool, v_killed));
-	if (config.alpha_test) {
-		uint32_t pixel0 = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_pixel, c(0)}));
-		uint32_t alpha = as_float(m->op(S::OpCompositeExtract, t_uint, {pixel0, 3}));
-		uint32_t ref = data_float(c(DD_ALPHA_REF));
-		uint32_t pass;
-		switch (config.alpha_func) {
-			case 0: pass = m->const_bool(false); break;
-			case 1: pass = m->op(S::OpFOrdLessThan, t_bool, {alpha, ref}); break;
-			case 2: pass = m->op(S::OpFOrdEqual, t_bool, {alpha, ref}); break;
-			case 3: pass = m->op(S::OpFOrdLessThanEqual, t_bool, {alpha, ref}); break;
-			case 4: pass = m->op(S::OpFOrdGreaterThan, t_bool, {alpha, ref}); break;
-			case 5: pass = m->op(S::OpFUnordNotEqual, t_bool, {alpha, ref}); break;
-			case 6: pass = m->op(S::OpFOrdGreaterThanEqual, t_bool, {alpha, ref}); break;
-			default: pass = m->const_bool(true); break;
-		}
-		(void)alpha_compare_needs_ord;
-		uint32_t exported = m->op(S::OpINotEqual, t_bool, {m->op(S::OpBitwiseAnd, t_uint, {load(t_uint, v_pixel_mask), c(1)}), c(0)});
-		kill_if(m->op(S::OpLogicalAnd, t_bool, {exported, m->op(S::OpLogicalNot, t_bool, {pass})}));
-	}
-
-	for (uint32_t i = 0; i < 8; i++) {
-		if (!outputs[i]) continue;
-		uint32_t value = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_pixel, c(i)}));
-		store(outputs[i], m->op(S::OpBitcast, output_types[i], {value}));
-	}
-	if (v_depth) store(v_depth, data_float(c(DD_DEPTH_CLEAR)));
-	m->op_void(S::OpReturn, {});
-	m->end_function();
-
-	m->entry_point(S::MODEL_FRAGMENT, main, "main", interface);
-	m->execution_mode(main, S::MODE_ORIGIN_UPPER_LEFT);
-	if (v_depth) m->execution_mode(main, S::MODE_DEPTH_REPLACING);
-	*spirv = m->finish();
-	m = nullptr;
-}
-
-void GPUShaderTranslator::translate(const uint32_t *regs, const GPURenderState &state, const Config &config, Program *program) {
+void GPUShaderTranslator::translate(const uint32_t *regs, const Config &config, Program *program) {
 	this->regs = regs;
+	this->config = &config;
 	this->program = program;
 	code_words.clear();
 	program->kcache.clear();
@@ -1799,15 +1610,7 @@ void GPUShaderTranslator::translate(const uint32_t *regs, const GPURenderState &
 	program->regs.clear();
 	program->code.clear();
 
-	// Registers that GPURenderState read for the parameter routing
-	for (uint32_t i = 0; i < 8; i++) reg(SPI_VS_OUT_ID_0 + i * 4);
-	for (uint32_t i = 0; i < 32; i++) reg(SPI_PS_INPUT_CNTL_0 + i * 4);
-	reg(SPI_PS_IN_CONTROL_0);
-	reg(SPI_PS_IN_CONTROL_1);
-	fetch_program = reg(SQ_PGM_START_FS) << 8;
-
-	translate_vertex_shader(state, config, &program->vs);
-	translate_pixel_shader(state, config, &program->ps);
+	translate_pixel_shader(&program->ps);
 
 	// Shader code as ranges of bytes
 	uint32_t start = 0, end = 0;

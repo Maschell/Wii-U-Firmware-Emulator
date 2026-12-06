@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 
 static const uint32_t RESOURCE_BASE = 0x38000; // SQ_TEX_RESOURCE_WORD0_0, 7 dwords each
@@ -32,6 +33,7 @@ static const uint32_t DIM_2D_ARRAY_MSAA = 7;
 // TEX_INST
 static const uint32_t TEX_LD = 0x03;
 static const uint32_t TEX_GET_RESINFO = 0x04;
+static const uint32_t TEX_FETCH4 = 0x0F;
 static const uint32_t TEX_SAMPLE = 0x10;
 static const uint32_t TEX_SAMPLE_L = 0x11;
 static const uint32_t TEX_SAMPLE_LB = 0x12;
@@ -228,9 +230,7 @@ uint32_t GPUTextureUnit::format_bits(uint32_t format) {
 	return bits;
 }
 
-// Number of components a texture fetch of the format returns before they are
-// repeated (0 = unknown format)
-static uint32_t texture_components(uint32_t format) {
+uint32_t GPUTextureUnit::fetch_components(uint32_t format) {
 	switch (format) {
 		case GPUTextureUnit::FMT_BC1:
 		case GPUTextureUnit::FMT_BC2:
@@ -491,7 +491,17 @@ bool GPUTextureUnit::read_texture(const uint32_t *regs, uint32_t index, Texture 
 		).c_str());
 		return false;
 	}
+	bool valid = parse_resource(res, texture);
+	if (!valid) {
+		warn_once(0x06000000 | texture->element.format, StringUtils::format(
+			"texture format 0x%X not implemented", texture->element.format
+		).c_str());
+		return false;
+	}
+	return true;
+}
 
+bool GPUTextureUnit::parse_resource(const uint32_t *res, Texture *texture) {
 	texture->dim = res[0] & 7;
 	texture->tile_mode = (res[0] >> 3) & 0xF;
 	texture->tile_thick = (res[0] >> 7) & 1;
@@ -532,20 +542,95 @@ bool GPUTextureUnit::read_texture(const uint32_t *regs, uint32_t index, Texture 
 		texture->samples = 1 << std::min(texture->last_level, 3u);
 		texture->last_level = texture->base_level;
 	}
+	return (res[6] >> 30) == RESOURCE_TEXTURE && format_bits(texture->element.format) != 0;
+}
 
-	if (texture->dim == DIM_CUBEMAP) {
-		warn_once(0x04000000 | texture->dim, StringUtils::format("texture dimension %i not implemented", texture->dim).c_str());
+bool GPUTextureUnit::filters_codes(const Element &element) {
+	uint32_t bits[4];
+	bool is_float = true;
+	return element.num_format == NUM_NORM && !element.srgb && format_components(element.format, bits, &is_float) && !is_float;
+}
+
+bool GPUTextureUnit::read_texels(const uint32_t *regs, uint32_t resource, std::vector<uint32_t> *data,
+	std::vector<TexelLevel> *levels, uint32_t *range)
+{
+	Texture texture;
+	if (!read_texture(regs, resource, &texture)) return false;
+	if (range) {
+		range[0] = 0xFFFFFFFF;
+		range[1] = 0;
 	}
-	if (!format_bits(texture->element.format)) {
-		warn_once(0x06000000 | texture->element.format, StringUtils::format(
-			"texture format 0x%X not implemented", texture->element.format
-		).c_str());
-		return false;
+	bool codes = filters_codes(texture.element);
+	bool array = texture.dim == DIM_1D_ARRAY || texture.dim == DIM_2D_ARRAY || texture.dim == DIM_2D_ARRAY_MSAA;
+	uint32_t count = texture.last_level >= texture.base_level ? texture.last_level - texture.base_level + 1 : 1;
+	uint32_t stride = codes ? 8 : 4;
+	std::vector<Texture> current(count);
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		select_level(texture, texture.base_level + i, &current[i]);
+		TexelLevel level;
+		level.width = current[i].width;
+		level.height = current[i].height;
+		level.slices = texture.dim == DIM_3D ? current[i].depth : array ? texture.depth :
+			texture.dim == DIM_CUBEMAP ? std::max(texture.depth, 6u) : 1; // [V] the faces of a cube
+		level.offset = (uint32_t)total;
+		levels->push_back(level);
+		total += (uint64_t)level.slices * level.height * level.width * texture.samples * stride;
+	}
+	data->assign(total, 0);
+
+	// Rows of all levels and slices, decoded by several threads: they only
+	// read memory
+	struct Row {
+		uint32_t level, slice, y;
+	};
+	std::vector<Row> all_rows;
+	for (uint32_t i = 0; i < count; i++) {
+		for (uint32_t s = 0; s < (*levels)[i].slices; s++) {
+			for (uint32_t y = 0; y < (*levels)[i].height; y++) all_rows.push_back(Row{i, s, y});
+		}
+	}
+	uint32_t first = texture.dim == DIM_3D ? 0 : texture.base_array;
+	auto decode_rows = [&](size_t begin, size_t end, uint32_t *row_range) {
+		for (size_t r = begin; r < end; r++) {
+			const Row &row = all_rows[r];
+			const TexelLevel &level = (*levels)[row.level];
+			Texture integer = current[row.level];
+			integer.element.num_format = NUM_INT;
+			uint32_t *out = &(*data)[level.offset + (size_t)(row.slice * level.height + row.y) * level.width * texture.samples * stride];
+			for (uint32_t x = 0; x < level.width; x++) {
+				for (uint32_t sample = 0; sample < texture.samples; sample++) {
+					read_texel_raw(current[row.level], x, row.y, first + row.slice, out, sample, row_range);
+					if (codes) read_texel_raw(integer, x, row.y, first + row.slice, out + 4, sample);
+					out += stride;
+				}
+			}
+		}
+	};
+	uint32_t thread_count = std::min<uint64_t>(std::max(1u, std::thread::hardware_concurrency()), total / 65536 + 1);
+	std::vector<uint32_t> ranges(thread_count * 2);
+	for (uint32_t t = 0; t < thread_count; t++) {
+		ranges[t * 2] = 0xFFFFFFFF;
+		ranges[t * 2 + 1] = 0;
+	}
+	std::vector<std::thread> threads;
+	for (uint32_t t = 1; t < thread_count; t++) {
+		threads.emplace_back(decode_rows, all_rows.size() * t / thread_count, all_rows.size() * (t + 1) / thread_count, &ranges[t * 2]);
+	}
+	decode_rows(0, all_rows.size() / thread_count, &ranges[0]);
+	for (std::thread &thread : threads) thread.join();
+	if (range) {
+		for (uint32_t t = 0; t < thread_count; t++) {
+			range[0] = std::min(range[0], ranges[t * 2]);
+			range[1] = std::max(range[1], ranges[t * 2 + 1]);
+		}
 	}
 	return true;
 }
 
-void GPUTextureUnit::read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result, uint32_t sample) {
+void GPUTextureUnit::read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result, uint32_t sample,
+	uint32_t *range)
+{
 	uint32_t bpp = format_bits(texture.element.format);
 	bool compressed = is_compressed(texture.element.format);
 
@@ -561,6 +646,10 @@ void GPUTextureUnit::read_texel_raw(const Texture &texture, uint32_t x, uint32_t
 	surface.samples = texture.samples;
 	uint32_t addr = compressed ? tiling->address(surface, x / 4, y / 4, slice) : tiling->address(surface, x, y, slice, sample);
 
+	if (range) {
+		range[0] = std::min(range[0], addr);
+		range[1] = std::max(range[1], addr + bpp / 8);
+	}
 	uint8_t data[16];
 	physmem->read(addr, data, bpp / 8);
 	swap_bytes(data, bpp / 8, texture.endian);
@@ -774,14 +863,41 @@ static void border_color(const uint32_t *regs, uint32_t sampler, uint32_t type, 
 	for (int c = 0; c < 4; c++) color[c] = as_float(reg[c]);
 }
 
+// The border color goes through the precision of the format: an RGBA8
+// texture with the color (0.25, 0.5, 0.75, 0.125) gives 64, 128, 191 and
+// 32 / 255 [V gx2t_texture border_variable], so unsigned normalized
+// components get the nearest code.
+void GPUTextureUnit::sampler_border(const uint32_t *regs, uint32_t sampler, const Element &element, uint32_t *values,
+	uint32_t *codes)
+{
+	uint32_t word0 = regs[(SAMPLER_BASE + sampler * 12) / 4];
+	float border[4];
+	border_color(regs, sampler, (word0 >> 22) & 3, border);
+	uint32_t comp_bits[4];
+	bool comp_float = true;
+	bool known = format_components(element.format, comp_bits, &comp_float) && !comp_float;
+	for (int c = 0; c < 4; c++) {
+		codes[c] = 0;
+		if (known && comp_bits[c] && !element.format_signed[c]) {
+			double max = (double)((1ull << comp_bits[c]) - 1);
+			codes[c] = (uint32_t)std::floor(std::min(std::max((double)border[c], 0.0), 1.0) * max + 0.5);
+			if (element.num_format == NUM_NORM) border[c] = (float)(codes[c] / max);
+		}
+		values[c] = as_bits(border[c]);
+	}
+}
+
 // The surface of one mip level (see GPUTiling::level)
 void GPUTextureUnit::select_level(const Texture &texture, uint32_t level, Texture *result) {
 	*result = texture;
 	if (level == 0) return;
 	bool compressed = is_compressed(texture.element.format);
+	// The resource of a cube map has depth 1 (gx2t_texture); its levels hold
+	// the 6 faces [V]
+	uint32_t depth = texture.dim == DIM_CUBEMAP ? std::max(texture.depth, 6u) : texture.depth;
 	GPUTiling::Level info = tiling->level(
 		texture.tile_mode, format_bits(texture.element.format), compressed, texture.width, texture.height,
-		texture.depth, texture.dim == DIM_3D, texture.dim == DIM_CUBEMAP, level
+		depth, texture.dim == DIM_3D, texture.dim == DIM_CUBEMAP, level
 	);
 	result->base = texture.mip_base + info.offset;
 	result->tile_mode = info.tile_mode;
@@ -834,22 +950,13 @@ void GPUTextureUnit::sample_level(const uint32_t *regs, const TextureFetch &fetc
 	u = prepare_coord(u, w, clamp_x, bilinear);
 	v = prepare_coord(v, h, clamp_y, bilinear);
 
-	// The border color goes through the precision of the format: an RGBA8
-	// texture with the color (0.25, 0.5, 0.75, 0.125) gives 64, 128, 191
-	// and 32 / 255 [V gx2t_texture border_variable], so unsigned
-	// normalized components get the nearest code.
 	float border[4];
-	border_color(regs, fetch.sampler, (sampler[0] >> 22) & 3, border);
+	uint32_t border_bits[4], border_code[4];
+	sampler_border(regs, fetch.sampler, texture.element, border_bits, border_code);
+	for (int c = 0; c < 4; c++) border[c] = as_float(border_bits[c]);
 	uint32_t comp_bits[4];
 	bool comp_float = true;
 	bool known = format_components(texture.element.format, comp_bits, &comp_float) && !comp_float;
-	uint32_t border_code[4] = {};
-	for (int c = 0; c < 4; c++) {
-		if (!known || !comp_bits[c] || texture.element.format_signed[c]) continue;
-		double max = (double)((1ull << comp_bits[c]) - 1);
-		border_code[c] = (uint32_t)std::floor(std::min(std::max((double)border[c], 0.0), 1.0) * max + 0.5);
-		if (texture.element.num_format == NUM_NORM) border[c] = (float)(border_code[c] / max);
-	}
 
 	if (!bilinear) { // point
 		int32_t x = apply_clamp((int32_t)std::floor(u), w, clamp_x, false);
@@ -994,7 +1101,9 @@ void GPUTextureUnit::sample_level(const uint32_t *regs, const TextureFetch &fetc
 
 bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fetch, uint32_t *result) {
 	Texture texture;
-	if (fetch.inst != TEX_LD && fetch.inst != TEX_GET_RESINFO && (fetch.inst < TEX_SAMPLE || fetch.inst > TEX_SAMPLE_C_G_LZ)) {
+	if (fetch.inst != TEX_LD && fetch.inst != TEX_GET_RESINFO && fetch.inst != TEX_FETCH4 &&
+		(fetch.inst < TEX_SAMPLE || fetch.inst > TEX_SAMPLE_C_G_LZ))
+	{
 		return false;
 	}
 	if (!read_texture(regs, fetch.resource, &texture)) {
@@ -1058,7 +1167,41 @@ bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fet
 			float s = fetch.coord[texture.dim == DIM_1D_ARRAY ? 1 : 2];
 			slice = (uint32_t)std::min(std::max(0.0f, std::floor(s + 0.5f)), (float)(texture.depth - 1));
 		}
+		// Cube maps: the face in z, S and T in 1-2 (see OP2_CUBE) [R AMD
+		// R600/R700 ISA, Cemu]. Filtering does not cross the edges of the
+		// face [V].
+		float coord[2] = {fetch.coord[0], fetch.coord[1]};
+		if (texture.dim == DIM_CUBEMAP) {
+			slice = (uint32_t)std::min(std::max(0.0f, std::floor(fetch.coord[2] + 0.5f)), 5.0f);
+			coord[0] -= 1;
+			coord[1] -= 1;
+		}
 		slice += texture.base_array;
+
+		// FETCH4: the first component (after DST_SEL) of the four texels
+		// that bilinear filtering of level 0 would read. Order of the
+		// texels [R Cemu, FETCH4 = textureGather with the components 2, 0,
+		// 1, 3]: x (u1, v0), y (u0, v1), z (u1, v1), w (u0, v0) [V: not
+		// checked on the console].
+		if (fetch.inst == TEX_FETCH4) {
+			Texture current;
+			select_level(texture, texture.base_level, &current);
+			float lu = (fetch.normalized[0] ? coord[0] * current.width : coord[0]) + fetch.offset[0] - 0.5f;
+			float lv = (fetch.normalized[1] ? coord[1] * current.height : coord[1]) + fetch.offset[1] - 0.5f;
+			float u0 = std::floor(lu), v0 = std::floor(lv);
+			static const int du[4] = {1, 0, 1, 0}, dv[4] = {0, 1, 1, 0};
+			uint32_t count = fetch_components(texture.element.format);
+			uint32_t sel = texture.swizzle[0];
+			for (int k = 0; k < 4; k++) {
+				uint32_t texel[4];
+				sample_level(regs, fetch, current, u0 + du[k] + 0.5f, v0 + dv[k] + 0.5f, slice, false, texel);
+				for (uint32_t c = count; c < 4 && count; c++) texel[c] = texel[c % count];
+				if (sel < 4) result[k] = texel[sel];
+				else if (sel == 5) result[k] = texture.element.num_format == NUM_INT ? 1 : FLOAT_ONE;
+				else result[k] = 0;
+			}
+			return true;
+		}
 
 		// LOD: SAMPLE_L takes it from w, the *_LZ instructions use 0, the
 		// SAMPLE_G* instructions compute it from the gradients (log2 of the
@@ -1125,9 +1268,9 @@ bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fet
 		for (uint32_t i = 0; i < count; i++) {
 			Texture current;
 			select_level(texture, texture.base_level + level + i, &current);
-			float lu = fetch.normalized[0] ? fetch.coord[0] * current.width : fetch.coord[0];
+			float lu = fetch.normalized[0] ? coord[0] * current.width : coord[0];
 			float lv = texture.dim == DIM_1D || texture.dim == DIM_1D_ARRAY ? 0 :
-				fetch.normalized[1] ? fetch.coord[1] * current.height : fetch.coord[1];
+				fetch.normalized[1] ? coord[1] * current.height : coord[1];
 			if (texture.dim != DIM_3D) {
 				sample_level(regs, fetch, current, lu + fetch.offset[0], lv + fetch.offset[1], slice, filter != 0, values[i]);
 				continue;
@@ -1161,7 +1304,7 @@ bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fet
 	// R8 gives (r, r, r, r), R8_G8 (r, g, r, g), R5_G6_B5 (r, g, b, r), BC4
 	// (r, r, r, r), BC5 (r, g, r, g), with DST_SEL x, y, z, w [V console
 	// gx2t_texture fmt_*]. The vertex fetch gives 0 and 1 instead [V gx2t_vertex].
-	uint32_t count = texture_components(texture.element.format);
+	uint32_t count = fetch_components(texture.element.format);
 	for (uint32_t c = count; c < 4 && count; c++) raw[c] = raw[c % count];
 
 	// DST_SEL of the resource: 0-3 = x-w, 4 = 0, 5 = 1

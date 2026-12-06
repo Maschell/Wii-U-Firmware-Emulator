@@ -10,7 +10,6 @@
 #include "config.h"
 
 #include <algorithm>
-#include <cfloat>
 #include <chrono>
 
 #include <cmath>
@@ -26,21 +25,10 @@ static const uint32_t MAX_VERTEX_BUFFER = 64 << 20; // bytes per vertex buffer a
 static const uint32_t DRAW_LOG_LIMIT = 64;
 static const uint32_t COMPARE_LOG_LIMIT = 100;
 static const uint64_t SURFACE_LIFETIME = 256; // flushes without a use
+static const uint32_t VIEWPORT_SIZE = 16384; // of the raster vertex shader
+static const uint64_t TEXTURE_CACHE_LIMIT = 1024ull << 20; // bytes of decoded texels and snapshots
 
-// TYPE of SQ_TEX_RESOURCE_WORD6 and DIM of SQ_TEX_RESOURCE_WORD0
-static const uint32_t RESOURCE_TEXTURE = 2;
-static const uint32_t DIM_3D = 2;
-static const uint32_t DIM_CUBEMAP = 3;
-static const uint32_t DIM_1D_ARRAY = 4;
-static const uint32_t DIM_2D_ARRAY = 5;
-
-// COMP_SWAP: which shader output goes to the memory components x-w [R]
-static const int COMP_SWAP[4][4] = {
-	{0, 1, 2, 3}, // STD: RGBA
-	{2, 1, 0, 3}, // ALT: BGRA
-	{3, 2, 1, 0}, // STD_REV: ABGR
-	{3, 0, 1, 2}  // ALT_REV: ARGB
-};
+static const uint32_t FLOAT_ONE = 0x3F800000;
 
 
 static float as_float(uint32_t value) {
@@ -66,60 +54,6 @@ static double seconds_since(std::chrono::steady_clock::time_point start) {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-// Blend factors of CB_BLEND*_CONTROL; 11, 12 and 17-20 (dual source) are
-// treated as one, like in the software renderer
-static VkBlendFactor blend_factor(uint32_t factor) {
-	switch (factor) {
-		case 0: return VK_BLEND_FACTOR_ZERO;
-		case 1: return VK_BLEND_FACTOR_ONE;
-		case 2: return VK_BLEND_FACTOR_SRC_COLOR;
-		case 3: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-		case 4: return VK_BLEND_FACTOR_SRC_ALPHA;
-		case 5: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		case 6: return VK_BLEND_FACTOR_DST_ALPHA;
-		case 7: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-		case 8: return VK_BLEND_FACTOR_DST_COLOR;
-		case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
-		case 10: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
-		// BOTH_SRC_ALPHA (11) / BOTH_INV_SRC_ALPHA (12): see blend_factors
-		case 13: return VK_BLEND_FACTOR_CONSTANT_COLOR;
-		case 14: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
-		// 15-18: the second color export (dual source), not translated
-		case 19: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
-		case 20: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
-	}
-	return VK_BLEND_FACTOR_ONE;
-}
-
-// Source and destination factor of a CB_BLENDn_CONTROL pair, like the
-// software renderer (gpurender.cpp blend_factor)
-static void blend_factors(uint32_t src, uint32_t dst, VkBlendFactor *src_factor, VkBlendFactor *dst_factor) {
-	*src_factor = blend_factor(src);
-	*dst_factor = dst == 11 || dst == 12 ? VK_BLEND_FACTOR_ZERO : blend_factor(dst);
-	if (src == 11 || src == 12) {
-		*src_factor = src == 11 ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		*dst_factor = src == 11 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_SRC_ALPHA;
-	}
-}
-
-static VkBlendOp blend_op(uint32_t func) {
-	switch (func) {
-		case 1: return VK_BLEND_OP_SUBTRACT;
-		case 2: return VK_BLEND_OP_MIN;
-		case 3: return VK_BLEND_OP_MAX;
-		case 4: return VK_BLEND_OP_REVERSE_SUBTRACT;
-	}
-	return VK_BLEND_OP_ADD;
-}
-
-// Sampler clamp modes: wrap, mirror, everything else clamps to the edge
-// like in the software renderer
-static VkSamplerAddressMode address_mode(uint32_t clamp) {
-	if (clamp == 0) return VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	if (clamp == 1) return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-	return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-}
-
 static uint64_t hash_words(const uint32_t *words, size_t count) {
 	uint64_t hash = 0xCBF29CE484222325ull;
 	for (size_t i = 0; i < count; i++) {
@@ -130,8 +64,11 @@ static uint64_t hash_words(const uint32_t *words, size_t count) {
 
 
 GPUVulkanRenderer::GPUVulkanRenderer(PhysicalMemory *physmem, const GPUTiling *tiling, bool compare) :
-	translator(physmem, &warnings),
-	warnings("GPU Vulkan renderer")
+	warnings("GPU Vulkan renderer"),
+	textures(physmem, tiling),
+	shader(physmem, &textures),
+	assembler(physmem, &shader, &warnings),
+	translator(physmem, &warnings)
 {
 	this->physmem = physmem;
 	this->tiling = tiling;
@@ -142,6 +79,8 @@ GPUVulkanRenderer::GPUVulkanRenderer(PhysicalMemory *physmem, const GPUTiling *t
 	set_layout = VK_NULL_HANDLE;
 	pipeline_layout = VK_NULL_HANDLE;
 	descriptor_pool = VK_NULL_HANDLE;
+	raster_vs = VK_NULL_HANDLE;
+	dummy = DeviceBuffer{VK_NULL_HANDLE, VK_NULL_HANDLE, 0};
 	descriptor_sets = 0;
 	recording = false;
 	init();
@@ -172,17 +111,18 @@ void GPUVulkanRenderer::init() {
 	fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
 	VulkanDevice::check(vk.vkCreateFence(device, &fence_info, nullptr, &fence), "vkCreateFence");
 
-	// Binding 0: draw data, 1-16: textures
-	VkDescriptorSetLayoutBinding bindings[1 + Translator::MAX_TEXTURES] = {};
-	for (uint32_t i = 0; i <= Translator::MAX_TEXTURES; i++) {
+	// Draw data and surfaces (GPUShaderTranslator::Binding)
+	VkDescriptorSetLayoutBinding bindings[Translator::BINDING_COUNT] = {};
+	for (uint32_t i = 0; i < Translator::BINDING_COUNT; i++) {
 		bindings[i].binding = i;
-		bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 		bindings[i].descriptorCount = 1;
-		bindings[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+		bindings[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		if (i == Translator::BINDING_DATA) bindings[i].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
 	}
 	VkDescriptorSetLayoutCreateInfo layout_info = {};
 	layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout_info.bindingCount = 1 + Translator::MAX_TEXTURES;
+	layout_info.bindingCount = Translator::BINDING_COUNT;
 	layout_info.pBindings = bindings;
 	VulkanDevice::check(vk.vkCreateDescriptorSetLayout(device, &layout_info, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
 
@@ -192,33 +132,39 @@ void GPUVulkanRenderer::init() {
 	pipeline_layout_info.pSetLayouts = &set_layout;
 	VulkanDevice::check(vk.vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout");
 
-	VkDescriptorPoolSize sizes[2] = {};
+	VkDescriptorPoolSize sizes[1] = {};
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[0].descriptorCount = MAX_SETS;
-	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[1].descriptorCount = MAX_SETS * Translator::MAX_TEXTURES;
+	sizes[0].descriptorCount = MAX_SETS * Translator::BINDING_COUNT;
 	VkDescriptorPoolCreateInfo descriptor_pool_info = {};
 	descriptor_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	descriptor_pool_info.maxSets = MAX_SETS;
-	descriptor_pool_info.poolSizeCount = 2;
+	descriptor_pool_info.poolSizeCount = 1;
 	descriptor_pool_info.pPoolSizes = sizes;
 	VulkanDevice::check(vk.vkCreateDescriptorPool(device, &descriptor_pool_info, nullptr, &descriptor_pool), "vkCreateDescriptorPool");
+
+	std::vector<uint32_t> code;
+	translator.raster_vertex_shader(&code);
+	VkShaderModuleCreateInfo module_info = {};
+	module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	module_info.codeSize = code.size() * 4;
+	module_info.pCode = code.data();
+	VulkanDevice::check(vk.vkCreateShaderModule(device, &module_info, nullptr, &raster_vs), "vkCreateShaderModule");
+
+	create_buffer(&dummy, 256);
+	init_srgb_tables();
 }
 
 void GPUVulkanRenderer::destroy() {
 	VkDevice device = vk.device;
 	if (!device) return;
 	vk.vkDeviceWaitIdle(device);
-	for (auto &surface : surfaces) destroy_image(&surface->image);
+	for (auto &surface : surfaces) destroy_surface(surface.get());
 	surfaces.clear();
-	for (Image &image : batch_images) destroy_image(&image);
-	batch_images.clear();
-	for (auto &it : pipelines) vk.vkDestroyPipeline(device, it.second, nullptr);
 	for (auto &it : programs) {
-		vk.vkDestroyShaderModule(device, it.second->vs, nullptr);
+		vk.vkDestroyPipeline(device, it.second->pipeline, nullptr);
 		vk.vkDestroyShaderModule(device, it.second->ps, nullptr);
 	}
-	for (auto &it : samplers) vk.vkDestroySampler(device, it.second, nullptr);
+	vk.vkDestroyShaderModule(device, raster_vs, nullptr);
 	for (HostBuffer &buffer : uploads) {
 		vk.vkDestroyBuffer(device, buffer.buffer, nullptr);
 		vk.vkFreeMemory(device, buffer.memory, nullptr);
@@ -227,6 +173,7 @@ void GPUVulkanRenderer::destroy() {
 		vk.vkDestroyBuffer(device, buffer.buffer, nullptr);
 		vk.vkFreeMemory(device, buffer.memory, nullptr);
 	}
+	destroy_buffer(&dummy);
 	vk.vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
 	vk.vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
 	vk.vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
@@ -236,15 +183,21 @@ void GPUVulkanRenderer::destroy() {
 
 void GPUVulkanRenderer::reset() {
 	if (recording) submit_and_wait();
-	for (auto &surface : surfaces) destroy_image(&surface->image);
+	for (auto &surface : surfaces) destroy_surface(surface.get());
 	surfaces.clear();
 	warnings.reset();
+	textures.reset();
+	shader.reset();
+	for (auto &entry : texture_cache) destroy_buffer(&entry.second.buffer);
+	texture_cache.clear();
+	texture_cache_bytes = 0;
+	texture_hits = 0;
+	texture_misses = 0;
 	draw_count = 0;
 	log_budget = DRAW_LOG_LIMIT;
 	flush_count = 0;
 	compared = 0;
 	mismatched = 0;
-	rounding = 0;
 	upload_time = 0;
 	upload_count = 0;
 	download_time = 0;
@@ -256,6 +209,43 @@ void GPUVulkanRenderer::warn_once(uint32_t key, const std::string &message) {
 
 void GPUVulkanRenderer::log_draws(uint32_t count) {
 	log_budget = count;
+}
+
+// The sRGB conversions of GPUTextureUnit for 8 bit components as tables for
+// the shader: the decoded value of each code, and the smallest float that
+// encodes to each code (found by bisection over the float bits; the curve
+// rises monotonically)
+void GPUVulkanRenderer::init_srgb_tables() {
+	GPUTextureUnit::Element element;
+	element.format = GPUTextureUnit::FMT_8;
+	element.num_format = GPUTextureUnit::NUM_NORM;
+	element.srgb = true;
+	for (int i = 0; i < 4; i++) element.format_signed[i] = false;
+	for (uint32_t v = 0; v < 256; v++) {
+		uint8_t byte = v;
+		uint32_t values[4];
+		GPUTextureUnit::decode(element, &byte, values);
+		srgb_decode[v] = values[0];
+	}
+	auto code = [&](uint32_t bits) {
+		uint32_t values[4] = {bits, 0, 0, FLOAT_ONE};
+		uint8_t data[4] = {0};
+		GPUTextureUnit::encode(element, values, data);
+		return (uint32_t)data[0];
+	};
+	srgb_encode[0] = 0;
+	for (uint32_t k = 1; k < 256; k++) {
+		uint32_t low = 0, high = FLOAT_ONE; // code(high) = 255
+		while (low < high) {
+			uint32_t mid = low + (high - low) / 2;
+			if (code(mid) >= k) high = mid;
+			else low = mid + 1;
+		}
+		srgb_encode[k] = low;
+		if (k > 1 && srgb_encode[k] <= srgb_encode[k - 1]) {
+			Logger::warning("GPU Vulkan renderer: sRGB encode table not monotonic at %i", k);
+		}
+	}
 }
 
 
@@ -285,9 +275,8 @@ void GPUVulkanRenderer::submit_and_wait() {
 	descriptor_sets = 0;
 	for (HostBuffer &buffer : uploads) buffer.used = 0;
 	for (HostBuffer &buffer : readbacks) buffer.used = 0;
-	for (Image &image : batch_images) destroy_image(&image);
-	batch_images.clear();
-	batch_textures.clear();
+	for (DeviceBuffer &buffer : retired) destroy_buffer(&buffer);
+	retired.clear();
 	recording = false;
 }
 
@@ -350,115 +339,60 @@ GPUVulkanRenderer::Allocation GPUVulkanRenderer::allocate_readback(VkDeviceSize 
 	return allocate(readbacks, size, true);
 }
 
-// The image is in the general layout from the start of the batch on
-void GPUVulkanRenderer::create_image(Image *image, VkFormat format, uint32_t width, uint32_t height, uint32_t layers,
-	bool depth, bool texture)
-{
-	image->format = format;
-	image->width = width;
-	image->height = height;
-	image->layers = layers;
 
-	VkImageCreateInfo info = {};
-	info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	info.imageType = VK_IMAGE_TYPE_2D;
-	info.format = format;
-	info.extent.width = width;
-	info.extent.height = height;
-	info.extent.depth = 1;
-	info.mipLevels = 1;
-	info.arrayLayers = layers;
-	info.samples = VK_SAMPLE_COUNT_1_BIT;
-	info.tiling = VK_IMAGE_TILING_OPTIMAL;
-	info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-	if (texture) info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-	else if (depth) info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-	else info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+// Device local storage buffer, also a copy source and destination
+void GPUVulkanRenderer::create_buffer(DeviceBuffer *buffer, VkDeviceSize size) {
+	buffer->size = std::max<VkDeviceSize>((size + 3) & ~3, 4);
+	VkBufferCreateInfo info = {};
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = buffer->size;
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	VulkanDevice::check(vk.vkCreateImage(vk.device, &info, nullptr, &image->image), "vkCreateImage");
+	VulkanDevice::check(vk.vkCreateBuffer(vk.device, &info, nullptr, &buffer->buffer), "vkCreateBuffer");
 
 	VkMemoryRequirements requirements;
-	vk.vkGetImageMemoryRequirements(vk.device, image->image, &requirements);
+	vk.vkGetBufferMemoryRequirements(vk.device, buffer->buffer, &requirements);
 	int type = vk.memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 	if (type < 0) type = vk.memory_type(requirements.memoryTypeBits, 0);
 	VkMemoryAllocateInfo alloc = {};
 	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	alloc.allocationSize = requirements.size;
 	alloc.memoryTypeIndex = type;
-	VulkanDevice::check(vk.vkAllocateMemory(vk.device, &alloc, nullptr, &image->memory), "vkAllocateMemory");
-	VulkanDevice::check(vk.vkBindImageMemory(vk.device, image->image, image->memory, 0), "vkBindImageMemory");
-
-	VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-	VkImageViewCreateInfo view = {};
-	view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	view.image = image->image;
-	view.viewType = texture ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-	view.format = format;
-	view.subresourceRange.aspectMask = aspect;
-	view.subresourceRange.levelCount = 1;
-	view.subresourceRange.layerCount = layers;
-	VulkanDevice::check(vk.vkCreateImageView(vk.device, &view, nullptr, &image->view), "vkCreateImageView");
-
-	begin_batch();
-	VkImageMemoryBarrier barrier = {};
-	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-	barrier.srcAccessMask = 0;
-	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-	barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.image = image->image;
-	barrier.subresourceRange = view.subresourceRange;
-	vk.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		0, 0, nullptr, 0, nullptr, 1, &barrier);
+	VulkanDevice::check(vk.vkAllocateMemory(vk.device, &alloc, nullptr, &buffer->memory), "vkAllocateMemory");
+	VulkanDevice::check(vk.vkBindBufferMemory(vk.device, buffer->buffer, buffer->memory, 0), "vkBindBufferMemory");
 }
 
-void GPUVulkanRenderer::destroy_image(Image *image) {
-	vk.vkDestroyImageView(vk.device, image->view, nullptr);
-	vk.vkDestroyImage(vk.device, image->image, nullptr);
-	vk.vkFreeMemory(vk.device, image->memory, nullptr);
+void GPUVulkanRenderer::destroy_buffer(DeviceBuffer *buffer) {
+	vk.vkDestroyBuffer(vk.device, buffer->buffer, nullptr);
+	vk.vkFreeMemory(vk.device, buffer->memory, nullptr);
+	buffer->buffer = VK_NULL_HANDLE;
+	buffer->memory = VK_NULL_HANDLE;
+}
+
+void GPUVulkanRenderer::upload_buffer(const DeviceBuffer &buffer, VkDeviceSize offset, const void *data, VkDeviceSize size) {
+	Allocation staging = allocate_upload(size);
+	memcpy(staging.data, data, size);
+	begin_batch();
+	barrier();
+	VkBufferCopy copy = {staging.offset, offset, size};
+	vk.vkCmdCopyBuffer(command_buffer, staging.buffer, buffer.buffer, 1, &copy);
+}
+
+void GPUVulkanRenderer::destroy_surface(Surface *surface) {
+	destroy_buffer(&surface->data);
+	destroy_buffer(&surface->offset_buffer);
 }
 
 
 // Surface cache
 
-// Image format of a color buffer, and the element that describes it. The
-// image holds the components in shader order (RGBA). Formats without an
-// exact image format use 32 bit floats, so that converting a value from
-// memory and back is exact.
-VkFormat GPUVulkanRenderer::color_format(uint32_t format, uint32_t number_type, GPUTextureUnit::Element *element) {
-	element->srgb = false;
-	for (int i = 0; i < 4; i++) element->format_signed[i] = number_type == NUMBER_SINT;
-	if (number_type == NUMBER_UINT || number_type == NUMBER_SINT) {
-		element->format = GPUTextureUnit::FMT_32_32_32_32;
-		element->num_format = GPUTextureUnit::NUM_INT;
-		return number_type == NUMBER_UINT ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SINT;
-	}
-	if (format == GPUTextureUnit::FMT_8_8_8_8 && (number_type == NUMBER_UNORM || number_type == NUMBER_SRGB)) {
-		element->format = GPUTextureUnit::FMT_8_8_8_8;
-		element->num_format = GPUTextureUnit::NUM_NORM;
-		element->srgb = number_type == NUMBER_SRGB;
-		return number_type == NUMBER_SRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-	}
-	if (format == GPUTextureUnit::FMT_16_16_16_16_FLOAT) {
-		element->format = GPUTextureUnit::FMT_16_16_16_16_FLOAT;
-		element->num_format = GPUTextureUnit::NUM_NORM;
-		return VK_FORMAT_R16G16B16A16_SFLOAT;
-	}
-	element->format = GPUTextureUnit::FMT_32_32_32_32_FLOAT;
-	element->num_format = GPUTextureUnit::NUM_NORM;
-	return VK_FORMAT_R32G32B32A32_SFLOAT;
-}
-
 GPUVulkanRenderer::Surface *GPUVulkanRenderer::find_color(const GPURenderState::Target &target) {
+	uint32_t samples = std::max<uint32_t>(target.samples, 1);
 	for (auto &surface : surfaces) {
 		Surface *s = surface.get();
 		if (!s->depth && s->layout.base == target.base && s->layout.pitch == target.pitch &&
-			s->layout.height == target.height && s->layout.tile_mode == target.tile_mode &&
-			s->format == target.format && s->number_type == target.number_type && s->slice == target.slice &&
-			s->comp_swap == target.comp_swap && s->endian == target.endian && s->element.srgb == target.srgb)
+			s->layout.height == target.height && s->layout.bpp == target.bpp && s->layout.tile_mode == target.tile_mode &&
+			s->samples == samples && s->slice == target.slice)
 		{
 			return use_surface(s);
 		}
@@ -472,42 +406,22 @@ GPUVulkanRenderer::Surface *GPUVulkanRenderer::find_color(const GPURenderState::
 	s->layout.bpp = target.bpp;
 	s->layout.tile_mode = target.tile_mode;
 	s->layout.tile_type = GPUTiling::TILE_DISPLAYABLE;
+	s->layout.samples = target.samples;
 	s->slice = target.slice;
 	s->format = target.format;
-	s->number_type = target.number_type;
-	s->comp_swap = target.comp_swap;
 	s->endian = target.endian;
-
-	// Like GPURenderer::write_target
-	s->element.format = target.format;
-	s->element.srgb = target.srgb;
-	bool sign = target.number_type == NUMBER_SNORM || target.number_type == NUMBER_SSCALED || target.number_type == NUMBER_SINT;
-	for (int i = 0; i < 4; i++) s->element.format_signed[i] = sign;
-	if (target.number_type == NUMBER_UINT || target.number_type == NUMBER_SINT) s->element.num_format = GPUTextureUnit::NUM_INT;
-	else if (target.number_type == NUMBER_USCALED || target.number_type == NUMBER_SSCALED) s->element.num_format = GPUTextureUnit::NUM_SCALED;
-	else s->element.num_format = GPUTextureUnit::NUM_NORM;
-	if (target.comp_swap && target.bpp < 32) {
-		warn_once(0x09000000 | target.format, "component swap of a small color format [V]");
-	}
-
-	VkFormat format = color_format(target.format, target.number_type, &s->image_element);
-	create_image(&s->image, format, target.pitch, target.height, 1, false, false);
-	s->image.texel_size = GPUTextureUnit::format_bits(s->image_element.format) / 8;
-
-	// The image holds exactly the values in memory if both formats are the
-	// same. Otherwise the shader writes values that memory cannot hold, and
-	// the surface is loaded again after a flush.
-	const GPUTextureUnit::Element &a = s->element, &b = s->image_element;
-	s->exact = a.format == b.format && a.num_format == b.num_format && a.srgb == b.srgb && a.format_signed[0] == b.format_signed[0];
-	s->copy = s->exact && a.format == GPUTextureUnit::FMT_8_8_8_8;
+	s->element_bytes = target.bpp / 8;
+	s->samples = samples;
 	return add_surface(s);
 }
 
 GPUVulkanRenderer::Surface *GPUVulkanRenderer::find_depth(const GPURenderState::DepthBuffer &depth) {
+	uint32_t samples = std::max<uint32_t>(depth.samples, 1);
 	for (auto &surface : surfaces) {
 		Surface *s = surface.get();
 		if (s->depth && s->layout.base == depth.base && s->layout.pitch == depth.pitch &&
-			s->layout.height == depth.height && s->layout.tile_mode == depth.tile_mode && s->format == depth.format)
+			s->layout.height == depth.height && s->layout.bpp == depth.bpp && s->layout.tile_mode == depth.tile_mode &&
+			s->samples == samples && s->format == depth.format)
 		{
 			return use_surface(s);
 		}
@@ -521,49 +435,58 @@ GPUVulkanRenderer::Surface *GPUVulkanRenderer::find_depth(const GPURenderState::
 	s->layout.bpp = depth.bpp;
 	s->layout.tile_mode = depth.tile_mode;
 	s->layout.tile_type = GPUTiling::TILE_DEPTH_SAMPLE_ORDER;
+	s->layout.samples = depth.samples;
 	s->slice = 0;
 	s->format = depth.format;
-	s->number_type = 0;
-	s->comp_swap = 0;
 	s->endian = 0;
-	create_image(&s->image, VK_FORMAT_D32_SFLOAT, depth.pitch, depth.height, 1, true, false);
-	s->image.texel_size = 4;
-	s->copy = false;
-	s->exact = GPUDepthLayout::depth_bytes(depth.format) == 4;
+	s->element_bytes = GPUDepthLayout::depth_bytes(depth.format);
+	s->samples = samples;
 	return add_surface(s);
 }
 
-// Bytes of one element in memory: the depth value for depth buffers
-static uint32_t element_bytes(const GPUVulkanRenderer::Surface *s) {
-	return s->depth ? GPUDepthLayout::depth_bytes(s->format) : s->layout.bpp / 8;
-}
-
-// Computes the address of every element once; the surface is loaded with
-// one read of its address range
+// Computes the address of every element and sample once, like
+// GPURenderer::write_target and GPURenderer::depth_test
 GPUVulkanRenderer::Surface *GPUVulkanRenderer::add_surface(Surface *s) {
 	uint32_t width = s->layout.pitch, height = s->layout.height;
-	uint32_t bytes = element_bytes(s);
-	std::vector<uint32_t> addresses((size_t)width * height);
-	s->addr_min = 0xFFFFFFFF;
-	s->addr_max = 0;
+	uint32_t per_sample = s->depth ? 2 : 1;
+	std::vector<uint32_t> addresses((size_t)width * height * s->samples * per_sample);
+	uint32_t addr_min = 0xFFFFFFFF, addr_max = 0;
 	for (uint32_t y = 0; y < height; y++) {
 		for (uint32_t x = 0; x < width; x++) {
-			uint32_t addr;
-			if (s->depth) {
-				uint32_t stencil; // not used: the Vulkan renderer has no stencil
-				GPUDepthLayout::address(tiling, s->layout, s->format, x, y, 0, &addr, &stencil);
+			for (uint32_t sample = 0; sample < s->samples; sample++) {
+				size_t index = (((size_t)y * width + x) * s->samples + sample) * per_sample;
+				if (s->depth) {
+					uint32_t depth, stencil;
+					GPUDepthLayout::address(tiling, s->layout, s->format, x, y, sample, &depth, &stencil);
+					addresses[index] = depth;
+					addresses[index + 1] = stencil;
+					addr_min = std::min(addr_min, depth);
+					addr_max = std::max(addr_max, depth + s->element_bytes);
+					if (stencil) {
+						addr_min = std::min(addr_min, stencil);
+						addr_max = std::max(addr_max, stencil + 1);
+					}
+				}
+				else {
+					uint32_t addr = tiling->address(s->layout, x, y, s->slice, sample);
+					addresses[index] = addr;
+					addr_min = std::min(addr_min, addr);
+					addr_max = std::max(addr_max, addr + s->element_bytes);
+				}
 			}
-			else {
-				addr = tiling->address(s->layout, x, y, s->slice);
-			}
-			addresses[(size_t)y * width + x] = addr;
-			s->addr_min = std::min(s->addr_min, addr);
-			s->addr_max = std::max(s->addr_max, addr + bytes);
 		}
 	}
+	s->addr_min = addr_min & ~3;
+	s->addr_max = (addr_max + 3) & ~3;
 	s->offsets.resize(addresses.size());
-	for (size_t i = 0; i < addresses.size(); i++) s->offsets[i] = addresses[i] - s->addr_min;
+	for (size_t i = 0; i < addresses.size(); i++) {
+		bool none = s->depth && (i & 1) && !addresses[i];
+		s->offsets[i] = none ? Translator::NO_STENCIL : addresses[i] - s->addr_min;
+	}
 
+	create_buffer(&s->data, s->addr_max - s->addr_min);
+	create_buffer(&s->offset_buffer, s->offsets.size() * 4);
+	upload_buffer(s->offset_buffer, 0, s->offsets.data(), s->offsets.size() * 4);
 	s->dirty = false;
 	s->dirty_rect = GPURenderState::Scissor{0x4000, 0x4000, 0, 0};
 	s->checked = false;
@@ -572,197 +495,63 @@ GPUVulkanRenderer::Surface *GPUVulkanRenderer::add_surface(Surface *s) {
 	return use_surface(s);
 }
 
-// Loads the surface again if memory changed since the image matched it last
+// Loads the surface again if memory changed since the buffer matched it last
 // (CPU writes, DMA, the software renderer in compare mode, another surface
-// at the same address). Done once per batch: within a batch only the draws
+// at the same addresses). Done once per batch: within a batch only the draws
 // of the batch write the surface.
 GPUVulkanRenderer::Surface *GPUVulkanRenderer::use_surface(Surface *s) {
 	s->last_flush = flush_count;
 	if (s->checked) return s;
-	s->checked = true;
 
 	// A dirty surface at the same addresses has newer data
 	for (auto &other : surfaces) {
 		if (other.get() != s && other->dirty && s->addr_min < other->addr_max && other->addr_min < s->addr_max) {
 			flush();
-			s->checked = true;
 			break;
 		}
 	}
+	s->checked = true;
 
-	std::vector<uint8_t> memory(s->addr_max - s->addr_min);
-	physmem->read(s->addr_min, memory.data(), memory.size());
-	if (memory != s->snapshot) {
-		upload_surface(s, memory.data());
+	auto start = std::chrono::steady_clock::now();
+	size_t size = s->addr_max - s->addr_min;
+	if (size != s->snapshot.size() || memcmp(physmem->hostPointer(s->addr_min), s->snapshot.data(), size) != 0) {
+		std::vector<uint8_t> memory(size);
+		physmem->read(s->addr_min, memory.data(), memory.size());
+		upload_buffer(s->data, 0, memory.data(), memory.size());
 		s->snapshot.swap(memory);
+		upload_count++;
 	}
+	upload_time += seconds_since(start);
 	return s;
 }
 
-// Element in memory converted to the image format
-void GPUVulkanRenderer::color_texel(const Surface *s, const uint8_t *element, uint8_t *texel) {
-	uint8_t data[16];
-	uint32_t bytes = s->layout.bpp / 8;
-	memcpy(data, element, bytes);
-	swap_bytes(data, bytes, s->endian);
-	const int *swap = COMP_SWAP[s->comp_swap];
-	if (s->copy) {
-		for (int c = 0; c < 4; c++) texel[swap[c]] = data[c];
-		return;
-	}
-	uint32_t values[4] = {0, 0, 0, 0};
-	GPUTextureUnit::decode(s->element, data, values);
-	uint32_t rgba[4];
-	for (int c = 0; c < 4; c++) rgba[swap[c]] = values[c];
-	GPUTextureUnit::encode(s->image_element, rgba, texel);
-}
-
-// Image texel converted to the bytes in memory, like the software renderer
-// writes them. element holds the current bytes in memory.
-void GPUVulkanRenderer::memory_texel(const Surface *s, const uint8_t *texel, uint8_t *element) {
-	uint32_t bytes = element_bytes(s);
-	if (s->depth) {
-		float z;
-		memcpy(&z, texel, 4);
-		GPUDepthLayout::encode(s->format, z, element);
-		return;
-	}
-
-	uint8_t data[16];
-	const int *swap = COMP_SWAP[s->comp_swap];
-	if (s->copy) {
-		for (int c = 0; c < 4; c++) data[c] = texel[swap[c]];
-	}
-	else {
-		uint32_t rgba[4];
-		GPUTextureUnit::decode(s->image_element, texel, rgba);
-		uint32_t values[4];
-		for (int c = 0; c < 4; c++) values[c] = rgba[swap[c]];
-		if (!GPUTextureUnit::encode(s->element, values, data)) return;
-	}
-	swap_bytes(data, bytes, s->endian);
-	memcpy(element, data, bytes);
-}
-
-// memory holds the address range of the surface
-void GPUVulkanRenderer::upload_surface(Surface *s, const uint8_t *memory) {
-	auto start = std::chrono::steady_clock::now();
-	uint32_t width = s->layout.pitch, height = s->layout.height;
-	uint32_t texel_size = s->image.texel_size;
-	Allocation staging = allocate_upload((VkDeviceSize)width * height * texel_size);
-
-	size_t count = (size_t)width * height;
-	for (size_t i = 0; i < count; i++) {
-		const uint8_t *element = memory + s->offsets[i];
-		uint8_t *texel = staging.data + i * texel_size;
-		if (s->depth) {
-			float z = GPUDepthLayout::decode(s->format, element);
-			memcpy(texel, &z, 4);
-		}
-		else {
-			color_texel(s, element, texel);
-		}
-	}
-
-	begin_batch();
-	barrier();
-	VkBufferImageCopy copy = {};
-	copy.bufferOffset = staging.offset;
-	copy.imageSubresource.aspectMask = s->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-	copy.imageSubresource.layerCount = 1;
-	copy.imageExtent.width = width;
-	copy.imageExtent.height = height;
-	copy.imageExtent.depth = 1;
-	vk.vkCmdCopyBufferToImage(command_buffer, staging.buffer, s->image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-	upload_count++;
-	upload_time += seconds_since(start);
-}
-
-// Converts the pixels of the dirty rectangle into memory (the bytes of the
-// address range of the surface)
-void GPUVulkanRenderer::convert_back(const Surface *s, const uint8_t *pixels, uint8_t *memory) {
+// Compares the result with memory, which holds the results of the software
+// renderer: the bytes of every element (and stencil byte) of the dirty
+// rectangle
+void GPUVulkanRenderer::compare(const Surface *s, const uint8_t *expected, const uint8_t *result) {
 	const GPURenderState::Scissor &r = s->dirty_rect;
 	uint32_t width = s->layout.pitch;
-	for (int32_t y = r.y0; y < r.y1; y++) {
-		for (int32_t x = r.x0; x < r.x1; x++) {
-			size_t i = (size_t)y * width + x;
-			memory_texel(s, pixels + i * s->image.texel_size, memory + s->offsets[i]);
-		}
-	}
-}
-
-// Difference of two elements in units of the last place: per byte for 8 bit
-// components, per 16 or 32 bit value for wider components and depth (for
-// floats of the same sign this is the distance in ULPs). *tolerance is set
-// to the difference that still counts as rounding.
-static uint32_t element_difference(const GPUVulkanRenderer::Surface *s, const uint8_t *a, const uint8_t *b, uint32_t *tolerance) {
-	uint32_t bytes = element_bytes(s);
-	uint8_t x[16], y[16];
-	memcpy(x, a, bytes);
-	memcpy(y, b, bytes);
-	uint32_t unit = 1;
-	bool is_float = false;
-	if (s->depth) {
-		unit = bytes;
-		is_float = bytes == 4;
-	}
-	else {
-		swap_bytes(x, bytes, s->endian);
-		swap_bytes(y, bytes, s->endian);
-		uint32_t bits[4];
-		if (GPUTextureUnit::format_components(s->format, bits, &is_float) && (bits[0] == 16 || bits[0] == 32)) {
-			unit = bits[0] / 8;
-		}
-	}
-	// Floats: the host GPU interpolates with a few bits less than the
-	// software renderer
-	*tolerance = is_float ? 8 : 1;
-	uint32_t diff = 0;
-	for (uint32_t i = 0; i + unit <= bytes; i += unit) {
-		int64_t u = 0, v = 0;
-		for (uint32_t k = 0; k < unit; k++) {
-			u |= (int64_t)x[i + k] << (k * 8);
-			v |= (int64_t)y[i + k] << (k * 8);
-		}
-		if (is_float && unit == 4) {
-			u = (int32_t)u;
-			v = (int32_t)v;
-		}
-		uint64_t d = u > v ? u - v : v - u;
-		diff = std::max(diff, (uint32_t)std::min<uint64_t>(d, 0xFFFFFFFF));
-	}
-	return diff;
-}
-
-// Compares the converted image with memory, which holds the results of the
-// software renderer. A difference of one unit in the last place (a few for
-// floats) counts as rounding: interpolation and blending on the host GPU
-// are not bit exact.
-// Returns false if they differ at all.
-bool GPUVulkanRenderer::compare(const Surface *s, const uint8_t *expected, const uint8_t *result) {
-	const GPURenderState::Scissor &r = s->dirty_rect;
-	uint32_t width = s->layout.pitch;
-	uint32_t bytes = element_bytes(s);
-	uint64_t total = 0, rounded = 0, different = 0;
-	uint32_t max_diff = 0;
+	uint32_t per_sample = s->depth ? 2 : 1;
+	uint64_t total = 0, different = 0;
 	int32_t first_x = -1, first_y = -1;
 	uint32_t first_vk = 0, first_sw = 0;
-	for (int32_t y = r.y0; y < r.y1; y++) {
-		for (int32_t x = r.x0; x < r.x1; x++) {
-			uint32_t offset = s->offsets[(size_t)y * width + x];
-			const uint8_t *a = result + offset, *b = expected + offset;
-			total++;
-			uint32_t tolerance;
-			uint32_t diff = element_difference(s, a, b, &tolerance);
-			max_diff = std::max(max_diff, diff);
-			if (diff && diff <= tolerance) rounded++;
-			else if (diff > tolerance) {
+	for (int32_t y = std::max(r.y0, 0); y < std::min<int32_t>(r.y1, s->layout.height); y++) {
+		for (int32_t x = std::max(r.x0, 0); x < std::min<int32_t>(r.x1, width); x++) {
+			for (uint32_t sample = 0; sample < s->samples; sample++) {
+				size_t index = (((size_t)y * width + x) * s->samples + sample) * per_sample;
+				uint32_t offset = s->offsets[index];
+				bool same = memcmp(expected + offset, result + offset, s->element_bytes) == 0;
+				if (s->depth && s->offsets[index + 1] != Translator::NO_STENCIL) {
+					same &= expected[s->offsets[index + 1]] == result[s->offsets[index + 1]];
+				}
+				total++;
+				if (same) continue;
 				if (!different) {
 					first_x = x;
 					first_y = y;
-					for (uint32_t i = 0; i < std::min(bytes, 4u); i++) {
-						first_vk |= a[i] << (i * 8);
-						first_sw |= b[i] << (i * 8);
+					for (uint32_t i = 0; i < std::min(s->element_bytes, 4u); i++) {
+						first_vk |= result[offset + i] << (i * 8);
+						first_sw |= expected[offset + i] << (i * 8);
 					}
 				}
 				different++;
@@ -775,24 +564,18 @@ bool GPUVulkanRenderer::compare(const Surface *s, const uint8_t *expected, const
 		mismatched++;
 		if (mismatched <= COMPARE_LOG_LIMIT) {
 			Logger::warning(
-				"GPU compare: flush %i, %s 0x%08X (%ix%i, format 0x%X): %i of %i pixels differ, max difference %i, "
+				"GPU compare: flush %i, %s 0x%08X (%ix%i, format 0x%X): %i of %i elements differ, "
 				"first at %i,%i: vulkan %08X software %08X",
 				(int)flush_count, std::string(s->depth ? "depth buffer" : "color buffer"), s->layout.base,
-				s->layout.pitch, s->layout.height, s->format, (int)different, (int)total, max_diff,
+				s->layout.pitch, s->layout.height, s->format, (int)different, (int)total,
 				first_x, first_y, first_vk, first_sw
 			);
 		}
 	}
-	else if (rounded) {
-		rounding++;
-	}
 	if (compared % 256 == 0 || (different && mismatched <= COMPARE_LOG_LIMIT)) {
-		Logger::info(
-			"GPU compare: %i surfaces compared, %i identical, %i with rounding differences only, %i with differences",
-			(int)compared, (int)(compared - rounding - mismatched), (int)rounding, (int)mismatched
-		);
+		Logger::info("GPU compare: %i surfaces compared, %i identical, %i with differences",
+			(int)compared, (int)(compared - mismatched), (int)mismatched);
 	}
-	return !different && !rounded;
 }
 
 // A dirty surface that overlaps a range that a draw reads is written back
@@ -806,6 +589,8 @@ void GPUVulkanRenderer::flush_overlapping(uint32_t start, uint32_t end) {
 	}
 }
 
+// Writes back the bytes that the draws changed: the bytes that differ from
+// the snapshot the buffer was loaded from
 void GPUVulkanRenderer::flush() {
 	if (!recording) return;
 	auto start = std::chrono::steady_clock::now();
@@ -817,33 +602,40 @@ void GPUVulkanRenderer::flush() {
 		barrier();
 		Readback readback;
 		readback.surface = s;
-		readback.memory = allocate_readback((VkDeviceSize)s->layout.pitch * s->layout.height * s->image.texel_size);
-		VkBufferImageCopy copy = {};
-		copy.bufferOffset = readback.memory.offset;
-		copy.imageSubresource.aspectMask = s->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-		copy.imageSubresource.layerCount = 1;
-		copy.imageExtent.width = s->layout.pitch;
-		copy.imageExtent.height = s->layout.height;
-		copy.imageExtent.depth = 1;
-		vk.vkCmdCopyImageToBuffer(command_buffer, s->image.image, VK_IMAGE_LAYOUT_GENERAL, readback.memory.buffer, 1, &copy);
+		readback.memory = allocate_readback(s->addr_max - s->addr_min);
+		VkBufferCopy copy = {0, readback.memory.offset, s->addr_max - s->addr_min};
+		vk.vkCmdCopyBuffer(command_buffer, s->data.buffer, readback.memory.buffer, 1, &copy);
 		pending.push_back(readback);
 	}
 	submit_and_wait();
 
-	// The image still matches memory afterwards, unless the conversion lost
-	// precision or (in compare mode) the software renderer wrote something
-	// else
 	for (Readback &readback : pending) {
 		Surface *s = readback.surface;
-		std::vector<uint8_t> memory(s->addr_max - s->addr_min);
-		physmem->read(s->addr_min, memory.data(), memory.size());
-		std::vector<uint8_t> result = memory;
-		convert_back(s, readback.memory.data, result.data());
-		bool same = true;
-		if (compare_mode) same = compare(s, memory.data(), result.data());
-		else physmem->write(s->addr_min, result.data(), result.size());
-		if (same && s->exact) s->snapshot.swap(result);
-		else s->snapshot.clear();
+		size_t size = s->addr_max - s->addr_min;
+		std::vector<uint8_t> result(readback.memory.data, readback.memory.data + size);
+		if (compare_mode) {
+			std::vector<uint8_t> memory(size);
+			physmem->read(s->addr_min, memory.data(), size);
+			compare(s, memory.data(), result.data());
+		}
+		else {
+			// Only the bytes that changed, found in blocks of 64
+			for (size_t i = 0; i < size;) {
+				size_t block = std::min<size_t>(64, size - i);
+				if (memcmp(&result[i], &s->snapshot[i], block) == 0) {
+					i += block;
+					continue;
+				}
+				while (result[i] == s->snapshot[i]) i++;
+				size_t end = i;
+				while (end < size && result[end] != s->snapshot[end]) end++;
+				physmem->write(s->addr_min + i, &result[i], end - i);
+				i = end;
+			}
+		}
+		// In compare mode memory differs where the renderers differ: the
+		// surface is loaded again at its next use
+		s->snapshot.swap(result);
 		s->dirty = false;
 		s->dirty_rect = GPURenderState::Scissor{0x4000, 0x4000, 0, 0};
 	}
@@ -855,7 +647,7 @@ void GPUVulkanRenderer::flush() {
 		Surface *s = surfaces[i].get();
 		s->checked = false;
 		if (flush_count - s->last_flush > SURFACE_LIFETIME) {
-			destroy_image(&s->image);
+			destroy_surface(s);
 			surfaces.erase(surfaces.begin() + i);
 		}
 		else i++;
@@ -865,270 +657,98 @@ void GPUVulkanRenderer::flush() {
 
 // Draw inputs
 
-// Like GPUTextureUnit::read_texture
-bool GPUVulkanRenderer::read_texture(const uint32_t *regs, uint32_t index, Texture *texture) {
-	const uint32_t *res = &regs[(SQ_TEX_RESOURCE_WORD0_0 + index * 0x1C) / 4];
-	if ((res[6] >> 30) != RESOURCE_TEXTURE) return false;
-
-	texture->dim = res[0] & 7;
-	texture->tile_mode = (res[0] >> 3) & 0xF;
-	texture->tile_thick = (res[0] >> 7) & 1;
-	texture->pitch = (((res[0] >> 8) & 0x7FF) + 1) * 8;
-	texture->width = (res[0] >> 19) + 1;
-	texture->height = (res[1] & 0x1FFF) + 1;
-	texture->depth = ((res[1] >> 13) & 0x1FFF) + 1;
-	texture->base = res[2] << 8;
-	texture->endian = (res[4] >> 12) & 3;
-	for (int c = 0; c < 4; c++) {
-		texture->element.format_signed[c] = ((res[4] >> (c * 2)) & 3) == 1;
+// What the shader code depends on, from the render state
+void GPUVulkanRenderer::make_config(Translator::Config *config) {
+	memset(config, 0, sizeof(*config));
+	for (int i = 0; i < 8; i++) {
+		const GPURenderState::Target &t = state.targets[i];
+		if (!t.enabled) continue;
+		Translator::TargetConfig &c = config->targets[i];
+		c.enabled = 1;
+		c.format = t.format;
+		c.number_type = t.number_type;
+		c.comp_swap = t.comp_swap;
+		c.endian = t.endian;
+		c.bpp = t.bpp;
+		c.mask = t.mask;
+		c.blend = t.blend;
+		c.blend_control = t.blend ? t.blend_control : 0;
+		c.rop3 = t.rop3;
+		c.srgb = t.srgb;
 	}
-	texture->element.format = res[1] >> 26;
-	texture->element.num_format = (res[4] >> 8) & 3;
-	texture->element.srgb = (res[4] >> 11) & 1;
-	texture->last_level = res[5] & 0xF;
-	texture->base_array = (res[5] >> 4) & 0x1FFF;
-	bool array = texture->dim == DIM_1D_ARRAY || texture->dim == DIM_2D_ARRAY;
-	texture->layers = array ? texture->depth : 1;
-
-	if (texture->dim == DIM_CUBEMAP || texture->dim == DIM_3D) {
-		warn_once(0x04000000 | texture->dim, StringUtils::format("texture dimension %i not implemented", texture->dim));
-	}
-	if (res[4] >> 28) {
-		warn_once(0x05000000, "texture base level other than 0 not implemented");
-	}
-	return GPUTextureUnit::format_bits(texture->element.format) != 0;
-}
-
-// Texels as 32 bit floats: the decoded values, or integers converted to
-// float (the shader converts them back)
-VkImageView GPUVulkanRenderer::upload_texture(const uint32_t *regs, uint32_t resource, const Texture &t) {
-	std::vector<uint32_t> key(&regs[(SQ_TEX_RESOURCE_WORD0_0 + resource * 0x1C) / 4], &regs[(SQ_TEX_RESOURCE_WORD0_0 + resource * 0x1C) / 4] + 7);
-	auto it = batch_textures.find(key);
-	if (it != batch_textures.end()) return it->second;
-
-	auto start = std::chrono::steady_clock::now();
-	Image image;
-	create_image(&image, VK_FORMAT_R32G32B32A32_SFLOAT, t.width, t.height, t.layers, false, true);
-	image.texel_size = 16;
-	Allocation staging = allocate_upload((VkDeviceSize)t.width * t.height * t.layers * 16);
-
-	uint32_t bpp = GPUTextureUnit::format_bits(t.element.format);
-	bool compressed = GPUTextureUnit::is_compressed(t.element.format);
-	GPUTiling::Surface surface;
-	surface.base = t.base;
-	surface.pitch = compressed ? std::max(t.pitch / 4, 1u) : t.pitch;
-	surface.height = compressed ? (t.height + 3) / 4 : t.height;
-	surface.bpp = bpp;
-	surface.tile_mode = t.tile_mode;
-	surface.tile_type = t.tile_thick ? GPUTiling::TILE_NON_DISPLAYABLE : GPUTiling::TILE_DISPLAYABLE;
-
-	float *out = (float *)staging.data;
-	for (uint32_t layer = 0; layer < t.layers; layer++) {
-		uint32_t slice = t.base_array + layer;
-		for (uint32_t y = 0; y < t.height; y++) {
-			for (uint32_t x = 0; x < t.width; x++) {
-				uint32_t addr = compressed ? tiling->address(surface, x / 4, y / 4, slice) : tiling->address(surface, x, y, slice);
-				uint8_t data[16];
-				physmem->read(addr, data, bpp / 8);
-				swap_bytes(data, bpp / 8, t.endian);
-				uint32_t raw[4] = {0, 0, 0, 0};
-				if (compressed) GPUTextureUnit::decode_block(t.element.format, data, x & 3, y & 3, raw);
-				else GPUTextureUnit::decode(t.element, data, raw);
-				for (int c = 0; c < 4; c++) {
-					*out++ = t.element.num_format == GPUTextureUnit::NUM_INT ? (float)raw[c] : as_float(raw[c]);
-				}
-			}
+	const GPURenderState::DepthBuffer &d = state.depth;
+	if (d.enabled) {
+		config->depth_enabled = 1;
+		config->depth_format = d.format;
+		config->depth_test = d.test;
+		config->depth_write = d.write;
+		config->depth_func = d.func;
+		config->depth_clear = d.clear;
+		config->depth_clamp = d.clamp;
+		config->depth_copy = d.copy;
+		config->shader_z = d.shader_z;
+		config->stencil = d.stencil;
+		config->stencil_clear = d.stencil_clear;
+		config->backface = d.backface;
+		for (int f = 0; f < 2; f++) {
+			config->stencil_func[f] = d.face[f].func;
+			config->stencil_fail[f] = d.face[f].fail;
+			config->stencil_zpass[f] = d.face[f].zpass;
+			config->stencil_zfail[f] = d.face[f].zfail;
 		}
 	}
-
-	barrier();
-	VkBufferImageCopy copy = {};
-	copy.bufferOffset = staging.offset;
-	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	copy.imageSubresource.layerCount = t.layers;
-	copy.imageExtent.width = t.width;
-	copy.imageExtent.height = t.height;
-	copy.imageExtent.depth = 1;
-	vk.vkCmdCopyBufferToImage(command_buffer, staging.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-	batch_images.push_back(image);
-	batch_textures[key] = image.view;
-	upload_time += seconds_since(start);
-	return image.view;
-}
-
-// SQ_TEX_SAMPLER_WORD0: CLAMP_X (2-0), CLAMP_Y (5-3), CLAMP_Z (8-6),
-// XY_MAG_FILTER (11-9). No mip maps: the magnification filter is used
-// for minification too, like in the software renderer.
-VkSampler GPUVulkanRenderer::sampler(const uint32_t *regs, uint32_t index) {
-	uint32_t word0 = regs[(SQ_TEX_SAMPLER_WORD0_0 + index * 12) / 4];
-	uint32_t key = word0 & 0xFFF;
-	auto it = samplers.find(key);
-	if (it != samplers.end()) return it->second;
-
-	VkFilter filter = ((word0 >> 9) & 7) == 0 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-	VkSamplerCreateInfo info = {};
-	info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-	info.magFilter = filter;
-	info.minFilter = filter;
-	info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-	info.addressModeU = address_mode(word0 & 7);
-	info.addressModeV = address_mode((word0 >> 3) & 7);
-	info.addressModeW = address_mode((word0 >> 6) & 7);
-	info.maxLod = 0;
-	VkSampler sampler;
-	VulkanDevice::check(vk.vkCreateSampler(vk.device, &info, nullptr, &sampler), "vkCreateSampler");
-	samplers[key] = sampler;
-	return sampler;
-}
-
-// The guest vertex indices of the triangles (or of the RECTLIST corners),
-// like GPURenderer::draw_triangles
-bool GPUVulkanRenderer::build_indices(const uint32_t *regs, const Draw &draw, uint32_t prim, std::vector<uint32_t> &indices) {
-	std::vector<uint32_t> fetched(draw.count);
-	for (uint32_t i = 0; i < draw.count; i++) {
-		uint32_t index = i;
-		if (draw.indexed && draw.immediate) {
-			if (draw.index_type == 1) index = draw.immediate[i];
-			else index = (draw.immediate[i / 2] >> ((i % 2) * 16)) & 0xFFFF; // [V] first index in the low half
-		}
-		else if (draw.indexed) {
-			uint32_t size = draw.index_type == 1 ? 4 : 2;
-			uint8_t data[4];
-			physmem->read(draw.index_addr + i * size, data, size);
-			swap_bytes(data, size, draw.index_swap);
-			index = size == 4 ? data[0] | (data[1] << 8) | (data[2] << 16) | ((uint32_t)data[3] << 24) : data[0] | (data[1] << 8);
-		}
-		fetched[i] = index;
+	config->samples = std::max<uint32_t>(state.samples, 1);
+	config->special_op = state.special_op;
+	config->alpha_test = state.alpha_test;
+	config->alpha_func = state.alpha_test ? state.alpha_func : 0;
+	config->alpha_to_mask = state.alpha_to_mask;
+	config->alpha_to_mask_round = state.alpha_to_mask && state.alpha_to_mask_round;
+	config->ps_position = state.ps_position;
+	config->ps_position_gpr = state.ps_position ? state.ps_position_gpr : 0;
+	config->ps_face = state.ps_face;
+	if (state.ps_face) {
+		config->ps_face_gpr = state.ps_face_gpr;
+		config->ps_face_chan = state.ps_face_chan;
+		config->ps_face_all_bits = state.ps_face_all_bits;
 	}
-
-	auto triangle = [&](uint32_t a, uint32_t b, uint32_t c) {
-		indices.push_back(fetched[a]);
-		indices.push_back(fetched[b]);
-		indices.push_back(fetched[c]);
-	};
-	uint32_t count = draw.count;
-	switch (prim) {
-		case PRIM_TRILIST:
-		case PRIM_RECTLIST:
-			for (uint32_t i = 0; i + 2 < count; i += 3) triangle(i, i + 1, i + 2);
-			return true;
-		case PRIM_TRISTRIP:
-			for (uint32_t i = 0; i + 2 < count; i++) {
-				if (i & 1) triangle(i + 1, i, i + 2);
-				else triangle(i, i + 1, i + 2);
-			}
-			return true;
-		case PRIM_TRIFAN:
-			for (uint32_t i = 1; i + 1 < count; i++) triangle(0, i, i + 1);
-			return true;
-		case PRIM_QUADLIST:
-			for (uint32_t i = 0; i + 3 < count; i += 4) {
-				triangle(i, i + 1, i + 2);
-				triangle(i, i + 2, i + 3);
-			}
-			return true;
-	}
-	return false;
+	config->ps_input_count = state.ps_input_count;
+	for (uint32_t i = 0; i < state.ps_input_count; i++) config->ps_input_cntl[i] = state.ps_input_cntl[i];
 }
 
 GPUVulkanRenderer::Program *GPUVulkanRenderer::program(const uint32_t *regs, const Translator::Config &config) {
-	uint32_t key_words[3 + sizeof(Translator::Config) / 4 + 1] = {
-		regs[SQ_PGM_START_VS / 4], regs[SQ_PGM_START_PS / 4], regs[SQ_PGM_START_FS / 4]
-	};
-	memcpy(&key_words[3], &config, sizeof(config));
+	uint32_t key_words[1 + (sizeof(Translator::Config) + 3) / 4] = {regs[SQ_PGM_START_PS / 4]};
+	memcpy(&key_words[1], &config, sizeof(config));
 	uint64_t key = hash_words(key_words, sizeof(key_words) / 4);
 
 	auto range = programs.equal_range(key);
 	for (auto it = range.first; it != range.second; ++it) {
-		if (translator.matches(it->second->code, regs)) return it->second.get();
+		if (memcmp(&config, &it->second->config, sizeof(config)) == 0 && translator.matches(it->second->code, regs)) {
+			return it->second.get();
+		}
 	}
 
 	std::unique_ptr<Program> program(new Program());
-	translator.translate(regs, state, config, &program->code);
-	Logger::info(
-		"GPU Vulkan renderer: translated vs 0x%08X ps 0x%08X fs 0x%08X (%i + %i words of SPIR-V)",
-		regs[SQ_PGM_START_VS / 4] << 8, regs[SQ_PGM_START_PS / 4] << 8, regs[SQ_PGM_START_FS / 4] << 8,
-		(int)program->code.vs.size(), (int)program->code.ps.size()
-	);
+	program->config = config;
+	translator.translate(regs, config, &program->code);
+	Logger::info("GPU Vulkan renderer: translated ps 0x%08X (%i words of SPIR-V)",
+		regs[SQ_PGM_START_PS / 4] << 8, (int)program->code.ps.size());
 
 #if GPU_SPIRV_DUMP
-	FileUtils::save(StringUtils::format("gpu_spirv/%i_vs.spv", (int)programs.size()),
-		Buffer(program->code.vs.data(), program->code.vs.size() * 4, Buffer::CreateCopy));
 	FileUtils::save(StringUtils::format("gpu_spirv/%i_ps.spv", (int)programs.size()),
 		Buffer(program->code.ps.data(), program->code.ps.size() * 4, Buffer::CreateCopy));
 #endif
 
 	VkShaderModuleCreateInfo info = {};
 	info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	info.codeSize = program->code.vs.size() * 4;
-	info.pCode = program->code.vs.data();
-	VulkanDevice::check(vk.vkCreateShaderModule(vk.device, &info, nullptr, &program->vs), "vkCreateShaderModule");
 	info.codeSize = program->code.ps.size() * 4;
 	info.pCode = program->code.ps.data();
 	VulkanDevice::check(vk.vkCreateShaderModule(vk.device, &info, nullptr, &program->ps), "vkCreateShaderModule");
 
-	Program *result = program.get();
-	programs.emplace(key, std::move(program));
-	return result;
-}
-
-// The depth block clamps z to PA_SC_VPORT_ZMIN/ZMAX_0, or not at all with
-// DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP. Vulkan clamps to the depth range
-// of the viewport, 0 - 1 because the vertex shader outputs the window z,
-// unless VK_EXT_depth_clamp_control gives another range. Returns false for
-// the range 0 - 1.
-bool GPUVulkanRenderer::depth_clamp_range(const GPURenderState &state, VkDepthClampRangeEXT *range) {
-	range->minDepthClamp = state.depth.clamp ? state.depth.zmin : -FLT_MAX;
-	range->maxDepthClamp = state.depth.clamp ? state.depth.zmax : FLT_MAX;
-	if (range->minDepthClamp == 0.0f && range->maxDepthClamp == 1.0f) return false;
-	bool inside = range->minDepthClamp >= 0.0f && range->maxDepthClamp <= 1.0f;
-	if (!vk.depth_clamp_control || (!inside && !vk.depth_range_unrestricted)) {
-		warn_once(0x0D000000, "depth clamp range other than 0 - 1 without VK_EXT_depth_clamp_control and "
-			"VK_EXT_depth_range_unrestricted");
-		return false;
-	}
-	return true;
-}
-
-VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Config &config, const Surface *const *colors,
-	const Surface *depth, bool rect)
-{
-	uint32_t color_count = 0;
-	for (uint32_t i = 0; i < 8; i++) {
-		if (colors[i]) color_count = i + 1;
-	}
-
-	VkDepthClampRangeEXT range = {0.0f, 1.0f};
-	bool clamp_range = depth && depth_clamp_range(state, &range);
-
-	// Everything that the pipeline is created from
-	std::vector<uint32_t> key;
-	uint64_t id = (uint64_t)(uintptr_t)program;
-	key.push_back((uint32_t)id);
-	key.push_back((uint32_t)(id >> 32));
-	key.push_back(rect);
-	key.push_back(state.cull_front | (state.cull_back << 1) | (state.front_ccw << 2));
-	key.push_back(depth ? 1 : 0);
-	if (depth) {
-		key.push_back(state.depth.test | (state.depth.write << 1) | (state.depth.clear << 2) | (state.depth.func << 4));
-		key.push_back(clamp_range);
-		key.push_back(as_bits(range.minDepthClamp));
-		key.push_back(as_bits(range.maxDepthClamp));
-	}
-	key.push_back(color_count);
-	for (uint32_t i = 0; i < color_count; i++) {
-		const GPURenderState::Target &t = state.targets[i];
-		key.push_back(colors[i] ? colors[i]->image.format : 0);
-		key.push_back(colors[i] ? t.mask | (t.blend << 4) : 0);
-		key.push_back(colors[i] && t.blend ? t.blend_control : 0);
-	}
-	auto it = pipelines.find(key);
-	if (it != pipelines.end()) return it->second;
-
+	// No attachments: the fragment shader writes the surfaces itself
 	VkPipelineShaderStageCreateInfo stages[2] = {};
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = program->vs;
+	stages[0].module = raster_vs;
 	stages[0].pName = "main";
 	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -1144,106 +764,149 @@ VkPipeline GPUVulkanRenderer::pipeline(Program *program, const Translator::Confi
 	viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
 	viewport.viewportCount = 1;
 	viewport.scissorCount = 1;
-	VkPipelineViewportDepthClampControlCreateInfoEXT clamp_control = {};
-	clamp_control.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO_EXT;
-	clamp_control.depthClampMode = VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
-	clamp_control.pDepthClampRange = &range;
-	if (clamp_range) viewport.pNext = &clamp_control;
-
-	// Window coordinates have y pointing down like Vulkan framebuffer
-	// coordinates, so the winding is the same. Rectangles are never culled.
 	VkPipelineRasterizationStateCreateInfo raster = {};
 	raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-	raster.depthClampEnable = VK_TRUE; // the software renderer does not clip against z, see depth_clamp_range
 	raster.polygonMode = VK_POLYGON_MODE_FILL;
 	raster.cullMode = VK_CULL_MODE_NONE;
-	if (!rect) {
-		if (state.cull_front) raster.cullMode |= VK_CULL_MODE_FRONT_BIT;
-		if (state.cull_back) raster.cullMode |= VK_CULL_MODE_BACK_BIT;
-	}
-	raster.frontFace = state.front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+	raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	raster.lineWidth = 1.0f;
-
 	VkPipelineMultisampleStateCreateInfo multisample = {};
 	multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-	// A depth clear writes the clear value without a test (the pixel
-	// shader exports it)
-	VkPipelineDepthStencilStateCreateInfo depth_stencil = {};
-	depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-	if (depth) {
-		depth_stencil.depthTestEnable = VK_TRUE;
-		depth_stencil.depthWriteEnable = state.depth.write || state.depth.clear;
-		if (state.depth.clear || !state.depth.test) depth_stencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-		else depth_stencil.depthCompareOp = (VkCompareOp)state.depth.func; // same order as the register
-	}
-
-	VkPipelineColorBlendAttachmentState blends[8] = {};
-	VkFormat formats[8];
-	for (uint32_t i = 0; i < color_count; i++) {
-		const GPURenderState::Target &t = state.targets[i];
-		formats[i] = colors[i] ? colors[i]->image.format : VK_FORMAT_UNDEFINED;
-		if (!colors[i]) continue;
-		VkPipelineColorBlendAttachmentState &b = blends[i];
-		b.colorWriteMask = t.mask; // R, G, B, A like the shader outputs
-		bool integer = config.targets[i] != Translator::TARGET_FLOAT;
-		if (t.rop3 != 0xCC) {
-			warn_once(0x0A000000 | t.rop3, StringUtils::format("CB ROP3 0x%02X not implemented", t.rop3));
-		}
-		if (t.blend && !integer) {
-			uint32_t c = t.blend_control;
-			uint32_t color_src = c & 0x1F, color_func = (c >> 5) & 7, color_dst = (c >> 8) & 0x1F;
-			uint32_t alpha_src = color_src, alpha_func = color_func, alpha_dst = color_dst;
-			if ((c >> 29) & 1) {
-				alpha_src = (c >> 16) & 0x1F;
-				alpha_func = (c >> 21) & 7;
-				alpha_dst = (c >> 24) & 0x1F;
-			}
-			b.blendEnable = VK_TRUE;
-			blend_factors(color_src, color_dst, &b.srcColorBlendFactor, &b.dstColorBlendFactor);
-			b.colorBlendOp = blend_op(color_func);
-			blend_factors(alpha_src, alpha_dst, &b.srcAlphaBlendFactor, &b.dstAlphaBlendFactor);
-			b.alphaBlendOp = blend_op(alpha_func);
-		}
-	}
 	VkPipelineColorBlendStateCreateInfo blend = {};
 	blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-	blend.attachmentCount = color_count;
-	blend.pAttachments = blends;
-
-	VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+	VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
 	VkPipelineDynamicStateCreateInfo dynamic = {};
 	dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-	dynamic.dynamicStateCount = 3;
+	dynamic.dynamicStateCount = 2;
 	dynamic.pDynamicStates = dynamic_states;
-
 	VkPipelineRenderingCreateInfo rendering = {};
 	rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-	rendering.colorAttachmentCount = color_count;
-	rendering.pColorAttachmentFormats = formats;
-	rendering.depthAttachmentFormat = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
 
-	VkGraphicsPipelineCreateInfo info = {};
-	info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-	info.pNext = &rendering;
-	info.stageCount = 2;
-	info.pStages = stages;
-	info.pVertexInputState = &vertex_input;
-	info.pInputAssemblyState = &input_assembly;
-	info.pViewportState = &viewport;
-	info.pRasterizationState = &raster;
-	info.pMultisampleState = &multisample;
-	info.pDepthStencilState = &depth_stencil;
-	info.pColorBlendState = &blend;
-	info.pDynamicState = &dynamic;
-	info.layout = pipeline_layout;
-	VkPipeline pipeline;
-	VulkanDevice::check(vk.vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
-	pipelines[key] = pipeline;
-	return pipeline;
+	VkGraphicsPipelineCreateInfo pipeline_info = {};
+	pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pipeline_info.pNext = &rendering;
+	pipeline_info.stageCount = 2;
+	pipeline_info.pStages = stages;
+	pipeline_info.pVertexInputState = &vertex_input;
+	pipeline_info.pInputAssemblyState = &input_assembly;
+	pipeline_info.pViewportState = &viewport;
+	pipeline_info.pRasterizationState = &raster;
+	pipeline_info.pMultisampleState = &multisample;
+	pipeline_info.pColorBlendState = &blend;
+	pipeline_info.pDynamicState = &dynamic;
+	pipeline_info.layout = pipeline_layout;
+	VulkanDevice::check(vk.vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &program->pipeline),
+		"vkCreateGraphicsPipelines");
+
+	Program *result = program.get();
+	programs.emplace(key, std::move(program));
+	return result;
 }
 
+// Triangle record (GPUShaderTranslator::Record) of a setup
+void GPUVulkanRenderer::write_record(uint32_t *words, const GPUPrimitiveAssembler::Setup &setup) {
+	uint32_t flags = 0;
+	for (int i = 0; i < 3; i++) {
+		const GPUPrimitiveAssembler::Setup::Edge &edge = setup.edges[i];
+		int64_t values[3] = {edge.a, edge.b, edge.c};
+		for (int k = 0; k < 3; k++) {
+			words[Translator::TR_EDGES + i * 6 + k * 2] = (uint32_t)values[k];
+			words[Translator::TR_EDGES + i * 6 + k * 2 + 1] = (uint32_t)((uint64_t)values[k] >> 32);
+		}
+		if (edge.inclusive) flags |= 1 << i;
+	}
+	if (setup.front) flags |= 8;
+	if (setup.affine) flags |= 16;
+	words[Translator::TR_FLAGS] = flags;
+	words[Translator::TR_AREA] = (uint32_t)setup.fixed_area;
+	words[Translator::TR_AREA + 1] = (uint32_t)((uint64_t)setup.fixed_area >> 32);
+	words[Translator::TR_Z_OFFSET] = as_bits(setup.z_offset);
+	words[Translator::TR_BOX] = setup.x0;
+	words[Translator::TR_BOX + 1] = setup.y0;
+	words[Translator::TR_BOX + 2] = setup.x1;
+	words[Translator::TR_BOX + 3] = setup.y1;
+	words[Translator::TR_SCALE] = (uint32_t)setup.scale;
+	words[Translator::TR_CENTER] = (uint32_t)setup.center;
+
+	// Parameters by the semantic of each pixel shader input, like
+	// GPURenderer::shade_pixel
+	uint32_t defaults = 0;
+	int params[32];
+	for (uint32_t i = 0; i < state.ps_input_count; i++) {
+		params[i] = state.vs_param(i, setup.v[0]->param_mask);
+		if (params[i] < 0) defaults |= 1 << i;
+	}
+	words[Translator::TR_DEFAULT] = defaults;
+	const GPUPrimitiveAssembler::Vertex *vertices[4] = {setup.v[0], setup.v[1], setup.v[2], setup.provoking};
+	uint32_t size = Translator::TR_VERTEX_HEADER + 4 * state.ps_input_count;
+	for (int k = 0; k < 4; k++) {
+		uint32_t *out = &words[Translator::TR_VERTICES + k * size];
+		out[0] = as_bits(vertices[k]->z);
+		out[1] = as_bits(vertices[k]->inv_w);
+		out[2] = out[3] = 0;
+		for (uint32_t i = 0; i < state.ps_input_count; i++) {
+			for (int c = 0; c < 4; c++) {
+				out[Translator::TR_VERTEX_HEADER + i * 4 + c] = params[i] < 0 ? 0 : vertices[k]->param[params[i]].v[c];
+			}
+		}
+	}
+}
+
+
+// The decoded texels of a texture resource, from the cache if the memory
+// they were read from still holds the same bytes; nullptr if the resource is
+// not a texture of a supported format
+const GPUVulkanRenderer::CachedTexture *GPUVulkanRenderer::texels(const uint32_t *regs, uint32_t resource) {
+	const uint32_t *res = &regs[(SQ_TEX_RESOURCE_WORD0_0 + resource * 0x1C) / 4];
+	std::vector<uint32_t> key(res, res + 7);
+	auto it = texture_cache.find(key);
+	if (it != texture_cache.end()) {
+		CachedTexture &entry = it->second;
+		uint32_t size = entry.range[1] - entry.range[0];
+		if (!entry.device && (!size || memcmp(physmem->hostPointer(entry.range[0]), entry.snapshot.data(), size) == 0)) {
+			entry.last_use = draw_count;
+			texture_hits++;
+			return &entry;
+		}
+		texture_cache_bytes -= entry.buffer.size + entry.snapshot.size();
+		retired.push_back(entry.buffer);
+		texture_cache.erase(it);
+	}
+	texture_misses++;
+
+	CachedTexture entry;
+	if (!textures.read_texels(regs, resource, &entry.texels, &entry.levels, entry.range)) return nullptr;
+	if (entry.range[1] <= entry.range[0]) entry.range[0] = entry.range[1] = 0;
+	// Only plain memory can be compared: a texture in device memory is read
+	// again at its next use
+	entry.device = false;
+	for (uint64_t addr = entry.range[0] & ~0xFFFFF; addr < entry.range[1]; addr += 0x100000) {
+		entry.device |= isHardware((uint32_t)addr);
+	}
+	uint32_t size = entry.device ? 0 : entry.range[1] - entry.range[0];
+	entry.snapshot.resize(size);
+	if (size) memcpy(entry.snapshot.data(), physmem->hostPointer(entry.range[0]), size);
+	entry.last_use = draw_count;
+
+	create_buffer(&entry.buffer, entry.texels.size() * 4);
+	if (!entry.texels.empty()) upload_buffer(entry.buffer, 0, entry.texels.data(), entry.texels.size() * 4);
+	entry.texels = std::vector<uint32_t>(); // only the device copy is used
+
+	// Least recently used entries out above the limit
+	texture_cache_bytes += entry.buffer.size + entry.snapshot.size();
+	while (texture_cache_bytes > TEXTURE_CACHE_LIMIT && !texture_cache.empty()) {
+		auto oldest = texture_cache.begin();
+		for (auto i = texture_cache.begin(); i != texture_cache.end(); i++) {
+			if (i->second.last_use < oldest->second.last_use) oldest = i;
+		}
+		if (oldest->second.last_use == draw_count) break; // in use by this draw
+		texture_cache_bytes -= oldest->second.buffer.size + oldest->second.snapshot.size();
+		retired.push_back(oldest->second.buffer);
+		texture_cache.erase(oldest);
+	}
+	return &(texture_cache[key] = std::move(entry));
+}
 
 void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	state.read(regs, warnings);
@@ -1255,44 +918,42 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 			(int)draw_count, (int)flush_count, (int)upload_count, (int)(upload_time * 1000), (int)(download_time * 1000));
 	}
 
-	bool any_target = state.depth.enabled && state.depth.write;
+	// Like GPURenderer::draw_triangles
+	bool any_target = state.depth.enabled && (state.depth.write || state.depth.stencil || state.depth.clear || state.depth.stencil_clear);
 	for (int i = 0; i < 8; i++) any_target |= state.targets[i].enabled;
 	if (!any_target || !draw.count) return;
 
-	uint32_t prim = regs[VGT_PRIMITIVE_TYPE / 4] & 0x3F;
-	std::vector<uint32_t> indices;
-	if (!build_indices(regs, draw, prim, indices)) {
-		warn_once(0x08000000 | prim, StringUtils::format("primitive type 0x%X not implemented", prim));
-		return;
+	// The front end on the CPU: the triangle records of all instances, in
+	// order
+	if (!assembler.begin(regs, draw, &state)) return;
+	uint32_t record_size = Translator::record_size(state.ps_input_count);
+	std::vector<uint32_t> records;
+	uint32_t count = 0;
+	GPURenderState::Scissor box = {0x4000, 0x4000, 0, 0};
+	int64_t scale = 0;
+	for (uint32_t instance = 0; instance < std::max<uint32_t>(draw.instances, 1); instance++) {
+		triangles.clear();
+		assembler.assemble(instance, triangles);
+		for (const GPUPrimitiveAssembler::Triangle &t : triangles) {
+			GPUPrimitiveAssembler::Setup setup;
+			if (!GPUPrimitiveAssembler::setup(state, t, &setup)) continue;
+			records.resize((size_t)(count + 1) * record_size);
+			write_record(&records[(size_t)count * record_size], setup);
+			count++;
+			box.x0 = std::min(box.x0, setup.x0);
+			box.y0 = std::min(box.y0, setup.y0);
+			box.x1 = std::max(box.x1, setup.x1);
+			box.y1 = std::max(box.y1, setup.y1);
+			scale = setup.scale;
+		}
 	}
-	bool rect = prim == PRIM_RECTLIST;
-	uint32_t vertices = rect ? indices.size() / 3 * 6 : indices.size();
-	if (!vertices) return;
+	if (!count) return;
+	if (box.x1 > (int32_t)VIEWPORT_SIZE || box.y1 > (int32_t)VIEWPORT_SIZE) {
+		warn_once(0x10000000, "draw outside of the host viewport");
+	}
 
 	Translator::Config config;
-	memset(&config, 0, sizeof(config));
-	for (int i = 0; i < 8; i++) {
-		const GPURenderState::Target &t = state.targets[i];
-		if (!t.enabled) config.targets[i] = Translator::TARGET_NONE;
-		else if (t.number_type == NUMBER_UINT) config.targets[i] = Translator::TARGET_UINT;
-		else if (t.number_type == NUMBER_SINT) config.targets[i] = Translator::TARGET_SINT;
-		else config.targets[i] = Translator::TARGET_FLOAT;
-	}
-	config.rect = rect;
-	config.depth_clear = state.depth.enabled && state.depth.clear;
-	config.alpha_test = state.alpha_test;
-	config.alpha_func = state.alpha_test ? state.alpha_func : 0;
-	if (state.alpha_to_mask) {
-		warn_once(0x0B000000, "alpha to mask not implemented");
-	}
-	if (state.samples > 1 || state.special_op == GPURenderState::SPECIAL_RESOLVE_BOX ||
-		state.special_op == GPURenderState::SPECIAL_EXPAND_SAMPLES) {
-		warn_once(0x0F000000, "MSAA not implemented (one sample, no resolve or expand; --gpu sw has it)");
-	}
-	if ((state.depth.enabled && (state.depth.copy || state.depth.stencil_clear)) || state.poly_offset[0] || state.poly_offset[1]) {
-		warn_once(0x0E000000, "depth copy, stencil clear and polygon offset not implemented");
-	}
-	config.round_mode = state.round_mode;
+	make_config(&config);
 	Program *prog = program(regs, config);
 	const Translator::Program &code = prog->code;
 
@@ -1311,43 +972,35 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 		buffers.push_back(buffer);
 		flush_overlapping(buffer.base, buffer.base + buffer.size);
 	}
-	std::vector<Texture> textures(code.textures.size());
-	std::vector<bool> texture_valid(code.textures.size());
+	// Textures: the texels of every level, decoded on the CPU (the shader
+	// filters them like GPUTextureUnit) or from the texture cache. [V] The
+	// memory range of the mip levels is taken as large as level 0.
+	std::vector<const CachedTexture *> cached(code.textures.size(), nullptr);
 	for (size_t i = 0; i < code.textures.size(); i++) {
-		texture_valid[i] = read_texture(regs, code.textures[i].resource, &textures[i]);
-		if (!texture_valid[i]) continue;
-		const Texture &t = textures[i];
-		uint32_t size = t.pitch * (t.height + 127) / 128 * 128 * GPUTextureUnit::format_bits(t.element.format) / 8 * t.layers;
-		if (GPUTextureUnit::is_compressed(t.element.format)) size /= 16;
+		GPUTextureUnit::Texture t;
+		if (!GPUTextureUnit::parse_resource(&regs[(SQ_TEX_RESOURCE_WORD0_0 + code.textures[i].resource * 0x1C) / 4], &t)) continue;
+		uint32_t rows = GPUTextureUnit::is_compressed(t.element.format) ? (t.height + 3) / 4 : t.height;
+		uint32_t pitch = GPUTextureUnit::is_compressed(t.element.format) ? std::max(t.pitch / 4, 1u) : t.pitch;
+		uint32_t slices = t.dim == 2 || t.dim >= 4 ? t.depth : 1;
+		uint32_t size = pitch * (rows + 127) / 128 * 128 * GPUTextureUnit::format_bits(t.element.format) / 8 * slices * t.samples;
 		flush_overlapping(t.base, t.base + size);
+		if (t.last_level > t.base_level) flush_overlapping(t.mip_base, t.mip_base + size);
 	}
+	auto texture_start = std::chrono::steady_clock::now();
+	for (size_t i = 0; i < code.textures.size(); i++) {
+		cached[i] = texels(regs, code.textures[i].resource);
+	}
+	upload_time += seconds_since(texture_start);
 
-	// Render targets
+	// Surfaces
 	begin_batch();
-	const Surface *colors[8] = {nullptr};
-	Surface *color_surfaces[8] = {nullptr};
-	uint32_t width = 0x4000, height = 0x4000;
+	Surface *colors[8] = {nullptr};
 	for (int i = 0; i < 8; i++) {
-		if (!state.targets[i].enabled) continue;
-		color_surfaces[i] = find_color(state.targets[i]);
-		colors[i] = color_surfaces[i];
-		width = std::min(width, state.targets[i].pitch);
-		height = std::min(height, state.targets[i].height);
+		if (state.targets[i].enabled) colors[i] = find_color(state.targets[i]);
 	}
-	Surface *depth = nullptr;
-	if (state.depth.enabled) {
-		depth = find_depth(state.depth);
-		width = std::min(width, state.depth.pitch);
-		height = std::min(height, state.depth.height);
-	}
+	Surface *depth = state.depth.enabled ? find_depth(state.depth) : nullptr;
+	if (descriptor_sets == MAX_SETS) flush();
 	begin_batch(); // loading a surface may have flushed
-
-	GPURenderState::Scissor scissor = state.scissor;
-	scissor.x0 = std::max(scissor.x0, 0);
-	scissor.y0 = std::max(scissor.y0, 0);
-	scissor.x1 = std::min(scissor.x1, (int32_t)width);
-	scissor.y1 = std::min(scissor.y1, (int32_t)height);
-	if (scissor.x0 >= scissor.x1 || scissor.y0 >= scissor.y1) return;
 
 	// Draw data
 	uint32_t kcache_dwords = code.kcache.size() * Translator::KCACHE_DWORDS;
@@ -1359,43 +1012,74 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 		size += buffer.size;
 	}
 	size = (size + 15) & ~15;
-	uint32_t index_offset = size;
-	size += indices.size() * 4;
+	uint32_t record_offset = size;
+	size += records.size() * 4;
 
 	Allocation data = allocate_upload(size);
 	uint32_t *words = (uint32_t *)data.data;
 	memset(words, 0, Translator::DD_HEADER_SIZE * 4);
-	uint32_t vte = state.vte_control;
-	const float *vp = state.viewport;
-	float viewport[6] = {
-		vte & 1 ? vp[0] : 1.0f, vte & 2 ? vp[1] : 0.0f, vte & 4 ? vp[2] : 1.0f,
-		vte & 8 ? vp[3] : 0.0f, vte & 16 ? vp[4] : 1.0f, vte & 32 ? vp[5] : 0.0f
-	};
-	for (int i = 0; i < 6; i++) words[Translator::DD_VIEWPORT + i] = as_bits(viewport[i]);
-	words[Translator::DD_VTE] = vte;
-	words[Translator::DD_NDC_SCALE] = as_bits(2.0f / width);
-	words[Translator::DD_NDC_SCALE + 1] = as_bits(2.0f / height);
-	words[Translator::DD_PIXEL_SHIFT] = as_bits(0.5f - state.pixel_center);
-	words[Translator::DD_INDICES] = index_offset / 4;
+	words[Translator::DD_PIXEL_CENTER] = as_bits(state.pixel_center);
 	words[Translator::DD_ALPHA_REF] = as_bits(state.alpha_ref);
 	words[Translator::DD_DEPTH_CLEAR] = as_bits(state.depth.clear_value);
 	words[Translator::DD_BOOL_PS] = regs[SQ_BOOL_CONST_0 / 4];
-	words[Translator::DD_BOOL_VS] = regs[SQ_BOOL_CONST_0 / 4 + 1];
-	words[Translator::DD_INDEX_OFFSET] = regs[VGT_INDX_OFFSET / 4];
-	words[Translator::DD_SUBPIXELS] = as_bits(state.subpixels);
+	words[Translator::DD_ZMIN] = as_bits(state.depth.zmin);
+	words[Translator::DD_ZMAX] = as_bits(state.depth.zmax);
+	words[Translator::DD_STENCIL_CLEAR] = state.depth.stencil_clear_value;
+	words[Translator::DD_A2M_OFFSETS] = state.alpha_to_mask_offsets;
+	for (int f = 0; f < 2; f++) {
+		words[Translator::DD_STENCIL + f * 3] = state.depth.face[f].ref & 0xFF;
+		words[Translator::DD_STENCIL + f * 3 + 1] = state.depth.face[f].mask & 0xFF;
+		words[Translator::DD_STENCIL + f * 3 + 2] = state.depth.face[f].write_mask & 0xFF;
+	}
+	for (int q = 0; q < 4; q++) words[Translator::DD_AA_MASK + q] = state.aa_mask[q];
+	// MSAA sample positions on the grid of the setup, like
+	// GPURenderer::rasterize_triangle
+	if (state.samples > 1) {
+		if (scale % 16) warn_once(0x0D000000, "MSAA sample positions not on the subpixel grid");
+		for (uint32_t s = 0; s < state.samples && s < 8; s++) {
+			words[Translator::DD_SAMPLE_D + s * 2] = (uint32_t)(int32_t)(state.sample_x[s] * scale / 16);
+			words[Translator::DD_SAMPLE_D + s * 2 + 1] = (uint32_t)(int32_t)(state.sample_y[s] * scale / 16);
+		}
+	}
+	for (int i = 0; i < 4; i++) words[Translator::DD_BLEND_CONSTANT + i] = regs[CB_BLEND_RED / 4 + i];
+	words[Translator::DD_TRIANGLES] = record_offset / 4;
+	words[Translator::DD_RECORD_SIZE] = record_size;
+	for (int i = 0; i < 8; i++) {
+		if (!colors[i]) continue;
+		words[Translator::DD_TARGETS + i * 4] = colors[i]->layout.pitch;
+		words[Translator::DD_TARGETS + i * 4 + 1] = colors[i]->layout.height;
+		words[Translator::DD_TARGETS + i * 4 + 2] = colors[i]->samples;
+	}
+	if (depth) {
+		words[Translator::DD_DEPTH_INFO] = depth->layout.pitch;
+		words[Translator::DD_DEPTH_INFO + 1] = depth->layout.height;
+		words[Translator::DD_DEPTH_INFO + 2] = depth->samples;
+	}
 	for (size_t i = 0; i < buffers.size(); i++) {
 		words[Translator::DD_BUFFERS + i * 4] = buffer_offsets[i];
 		words[Translator::DD_BUFFERS + i * 4 + 1] = buffers[i].size;
 		words[Translator::DD_BUFFERS + i * 4 + 2] = buffers[i].stride;
 		physmem->read(buffers[i].base, data.data + buffer_offsets[i], buffers[i].size);
 	}
-	for (size_t i = 0; i < textures.size(); i++) {
-		if (!texture_valid[i]) continue;
-		words[Translator::DD_TEXTURES + i * 4] = textures[i].width;
-		words[Translator::DD_TEXTURES + i * 4 + 1] = textures[i].height;
-		words[Translator::DD_TEXTURES + i * 4 + 2] = textures[i].depth;
-		words[Translator::DD_TEXTURES + i * 4 + 3] = textures[i].last_level + 1;
+	for (size_t i = 0; i < cached.size(); i++) {
+		uint32_t *info = &words[Translator::DD_TEXTURES + i * Translator::TD_SIZE];
+		if (!cached[i]) continue;
+		GPUTextureUnit::Texture t;
+		const uint32_t *res = &regs[(SQ_TEX_RESOURCE_WORD0_0 + code.textures[i].resource * 0x1C) / 4];
+		if (!GPUTextureUnit::parse_resource(res, &t)) continue;
+		GPUTextureUnit::sampler_border(regs, code.textures[i].sampler, t.element, &info[Translator::TD_BORDER],
+			&info[Translator::TD_BORDER_CODES]);
+		for (size_t l = 0; l < cached[i]->levels.size() && l < Translator::MAX_TEXTURE_LEVELS; l++) {
+			const GPUTextureUnit::TexelLevel &level = cached[i]->levels[l];
+			uint32_t *out = &info[Translator::TD_LEVELS + l * 4];
+			out[0] = level.width;
+			out[1] = level.height;
+			out[2] = level.slices;
+			out[3] = level.offset;
+		}
 	}
+	memcpy(&words[Translator::DD_SRGB_DECODE], srgb_decode, sizeof(srgb_decode));
+	memcpy(&words[Translator::DD_SRGB_ENCODE], srgb_encode, sizeof(srgb_encode));
 	memcpy(&words[Translator::DD_CFILE], &regs[SQ_ALU_CONSTANT0_0 / 4], 512 * 16);
 
 	// Constant cache windows, like GPUShader::exec_alu_clause
@@ -1411,13 +1095,9 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 			physmem->read(buffer + windows.addr[k] * 16 * 4 * 4, &out[k * 128], constants * 16);
 		}
 	}
-	memcpy(data.data + index_offset, indices.data(), indices.size() * 4);
+	memcpy(data.data + record_offset, records.data(), records.size() * 4);
 
 	// Descriptors
-	if (descriptor_sets == MAX_SETS) {
-		warn_once(0x0B000000, "descriptor sets of a batch used up");
-		return;
-	}
 	VkDescriptorSet set;
 	VkDescriptorSetAllocateInfo set_info = {};
 	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1427,101 +1107,69 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	VulkanDevice::check(vk.vkAllocateDescriptorSets(vk.device, &set_info, &set), "vkAllocateDescriptorSets");
 	descriptor_sets++;
 
-	VkDescriptorBufferInfo buffer_info = {data.buffer, data.offset, size};
-	VkDescriptorImageInfo image_infos[Translator::MAX_TEXTURES] = {};
-	VkWriteDescriptorSet writes[1 + Translator::MAX_TEXTURES] = {};
+	VkDescriptorBufferInfo buffer_infos[Translator::BINDING_COUNT] = {};
+	VkWriteDescriptorSet writes[Translator::BINDING_COUNT] = {};
 	uint32_t write_count = 0;
-	writes[write_count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[write_count].dstSet = set;
-	writes[write_count].dstBinding = 0;
-	writes[write_count].descriptorCount = 1;
-	writes[write_count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writes[write_count].pBufferInfo = &buffer_info;
-	write_count++;
-	for (size_t i = 0; i < textures.size(); i++) {
-		if (!texture_valid[i]) {
-			// The shader reads zeros for an invalid resource; it still
-			// needs an image
-			Texture dummy = {};
-			dummy.width = dummy.height = dummy.depth = dummy.layers = 1;
-			dummy.pitch = 8;
-			dummy.element.format = GPUTextureUnit::FMT_8;
-			textures[i] = dummy;
-		}
-		image_infos[i].imageView = upload_texture(regs, code.textures[i].resource, textures[i]);
-		image_infos[i].sampler = sampler(regs, code.textures[i].sampler);
-		image_infos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-		writes[write_count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[write_count].dstSet = set;
-		writes[write_count].dstBinding = 1 + i;
-		writes[write_count].descriptorCount = 1;
-		writes[write_count].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		writes[write_count].pImageInfo = &image_infos[i];
-		write_count++;
+	auto write_buffer = [&](uint32_t binding, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range) {
+		buffer_infos[binding] = VkDescriptorBufferInfo{buffer, offset, range};
+		VkWriteDescriptorSet &write = writes[write_count++];
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet = set;
+		write.dstBinding = binding;
+		write.descriptorCount = 1;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		write.pBufferInfo = &buffer_infos[binding];
+	};
+	write_buffer(Translator::BINDING_DATA, data.buffer, data.offset, size);
+	for (uint32_t i = 0; i < 8; i++) {
+		const DeviceBuffer &bytes = colors[i] ? colors[i]->data : dummy;
+		const DeviceBuffer &offsets = colors[i] ? colors[i]->offset_buffer : dummy;
+		write_buffer(Translator::BINDING_COLOR + i, bytes.buffer, 0, bytes.size);
+		write_buffer(Translator::BINDING_COLOR_OFFSETS + i, offsets.buffer, 0, offsets.size);
 	}
+	for (uint32_t i = 0; i < 16; i++) {
+		const DeviceBuffer &texels = i < cached.size() && cached[i] ? cached[i]->buffer : dummy;
+		write_buffer(Translator::BINDING_TEXELS + i, texels.buffer, 0, texels.size);
+	}
+	write_buffer(Translator::BINDING_DEPTH, depth ? depth->data.buffer : dummy.buffer, 0, depth ? depth->data.size : dummy.size);
+	write_buffer(Translator::BINDING_DEPTH_OFFSETS, depth ? depth->offset_buffer.buffer : dummy.buffer, 0,
+		depth ? depth->offset_buffer.size : dummy.size);
 	vk.vkUpdateDescriptorSets(vk.device, write_count, writes, 0, nullptr);
 
-	VkPipeline pipe = pipeline(prog, config, colors, depth, rect);
-
-	// Record the draw
+	// Record the draw: the bounding box of every triangle
 	barrier();
-	VkRenderingAttachmentInfo color_attachments[8] = {};
-	uint32_t color_count = 0;
-	for (uint32_t i = 0; i < 8; i++) {
-		color_attachments[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		color_attachments[i].imageView = colors[i] ? colors[i]->image.view : VK_NULL_HANDLE;
-		color_attachments[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-		color_attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		color_attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-		if (colors[i]) color_count = i + 1;
-	}
-	VkRenderingAttachmentInfo depth_attachment = {};
-	depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-	depth_attachment.imageView = depth ? depth->image.view : VK_NULL_HANDLE;
-	depth_attachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-	depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-
 	VkRenderingInfo rendering = {};
 	rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-	rendering.renderArea.extent.width = width;
-	rendering.renderArea.extent.height = height;
+	rendering.renderArea.extent.width = VIEWPORT_SIZE;
+	rendering.renderArea.extent.height = VIEWPORT_SIZE;
 	rendering.layerCount = 1;
-	rendering.colorAttachmentCount = color_count;
-	rendering.pColorAttachments = color_attachments;
-	rendering.pDepthAttachment = depth ? &depth_attachment : nullptr;
 	vk.vkCmdBeginRendering(command_buffer, &rendering);
-
-	vk.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+	vk.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, prog->pipeline);
 	vk.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &set, 0, nullptr);
-	VkViewport vkviewport = {0, 0, (float)width, (float)height, 0, 1};
+	VkViewport vkviewport = {0, 0, (float)VIEWPORT_SIZE, (float)VIEWPORT_SIZE, 0, 1};
 	vk.vkCmdSetViewport(command_buffer, 0, 1, &vkviewport);
-	VkRect2D vkscissor = {{scissor.x0, scissor.y0}, {(uint32_t)(scissor.x1 - scissor.x0), (uint32_t)(scissor.y1 - scissor.y0)}};
+	VkRect2D vkscissor = {{0, 0}, {VIEWPORT_SIZE, VIEWPORT_SIZE}};
 	vk.vkCmdSetScissor(command_buffer, 0, 1, &vkscissor);
-	float constants[4];
-	for (int i = 0; i < 4; i++) constants[i] = as_float(regs[CB_BLEND_RED / 4 + i]);
-	vk.vkCmdSetBlendConstants(command_buffer, constants);
-	vk.vkCmdDraw(command_buffer, vertices, std::max<uint32_t>(draw.instances, 1), 0, 0);
+	vk.vkCmdDraw(command_buffer, count * 6, 1, 0, 0);
 	vk.vkCmdEndRendering(command_buffer);
 
-	// Pixels inside of the scissor may have changed
+	// Elements inside of the triangle boxes may have changed
 	auto mark = [&](Surface *s) {
 		s->dirty = true;
-		s->dirty_rect.x0 = std::min(s->dirty_rect.x0, scissor.x0);
-		s->dirty_rect.y0 = std::min(s->dirty_rect.y0, scissor.y0);
-		s->dirty_rect.x1 = std::max(s->dirty_rect.x1, scissor.x1);
-		s->dirty_rect.y1 = std::max(s->dirty_rect.y1, scissor.y1);
+		s->dirty_rect.x0 = std::min(s->dirty_rect.x0, box.x0);
+		s->dirty_rect.y0 = std::min(s->dirty_rect.y0, box.y0);
+		s->dirty_rect.x1 = std::max(s->dirty_rect.x1, box.x1);
+		s->dirty_rect.y1 = std::max(s->dirty_rect.y1, box.y1);
 	};
 	for (int i = 0; i < 8; i++) {
-		if (color_surfaces[i]) mark(color_surfaces[i]);
+		if (colors[i]) mark(colors[i]);
 	}
-	if (depth && (state.depth.write || state.depth.clear)) mark(depth);
+	if (depth) mark(depth);
 
 	if (logging) {
 		Logger::info(
-			"GPU Vulkan draw %i: prim 0x%X, %i vertices, %i instances, %i buffers, %i textures, area %ix%i, scissor %i %i %i %i",
-			(int)draw_count - 1, prim, (int)vertices, (int)draw.instances, (int)buffers.size(), (int)textures.size(),
-			(int)width, (int)height, scissor.x0, scissor.y0, scissor.x1, scissor.y1
+			"GPU Vulkan draw %i: %i triangles, %i instances, %i textures, box %i %i %i %i",
+			(int)draw_count - 1, (int)count, (int)draw.instances, (int)cached.size(), box.x0, box.y0, box.x1, box.y1
 		);
 	}
 }

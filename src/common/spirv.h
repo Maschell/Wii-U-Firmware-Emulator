@@ -19,6 +19,7 @@ class SPIRVModule {
 public:
 	enum Op {
 		OpName = 5,
+		OpExtension = 10,
 		OpExtInstImport = 11,
 		OpExtInst = 12,
 		OpMemoryModel = 14,
@@ -60,7 +61,11 @@ public:
 		OpConvertFToS = 110,
 		OpConvertSToF = 111,
 		OpConvertUToF = 112,
+		OpUConvert = 113,
+		OpSConvert = 114,
+		OpFConvert = 115,
 		OpBitcast = 124,
+		OpSNegate = 126,
 		OpFNegate = 127,
 		OpIAdd = 128,
 		OpFAdd = 129,
@@ -69,12 +74,16 @@ public:
 		OpIMul = 132,
 		OpFMul = 133,
 		OpUDiv = 134,
+		OpSDiv = 135,
 		OpFDiv = 136,
 		OpUMod = 137,
+		OpSRem = 138,
 		OpUMulExtended = 151,
 		OpSMulExtended = 152,
 		OpIsNan = 156,
 		OpIsInf = 157,
+		OpLogicalEqual = 164,
+		OpLogicalNotEqual = 165,
 		OpLogicalOr = 166,
 		OpLogicalAnd = 167,
 		OpLogicalNot = 168,
@@ -87,10 +96,13 @@ public:
 		OpSGreaterThanEqual = 175,
 		OpULessThan = 176,
 		OpSLessThan = 177,
+		OpULessThanEqual = 178,
+		OpSLessThanEqual = 179,
 		OpFOrdEqual = 180,
 		OpFOrdNotEqual = 182,
 		OpFUnordNotEqual = 183,
 		OpFOrdLessThan = 184,
+		OpFUnordLessThan = 185,
 		OpFOrdGreaterThan = 186,
 		OpFOrdLessThanEqual = 188,
 		OpFOrdGreaterThanEqual = 190,
@@ -101,7 +113,12 @@ public:
 		OpBitwiseXor = 198,
 		OpBitwiseAnd = 199,
 		OpNot = 200,
+		OpBitFieldInsert = 201,
 		OpBitFieldSExtract = 202,
+		OpBitFieldUExtract = 203,
+		OpAtomicAnd = 240,
+		OpAtomicOr = 241,
+		OpAtomicXor = 242,
 		OpLoopMerge = 246,
 		OpSelectionMerge = 247,
 		OpLabel = 248,
@@ -109,16 +126,20 @@ public:
 		OpBranchConditional = 250,
 		OpSwitch = 251,
 		OpKill = 252,
-		OpReturn = 253
+		OpReturn = 253,
+		OpBeginInvocationInterlockEXT = 5364,
+		OpEndInvocationInterlockEXT = 5365
 	};
 
 	enum GLSLstd450 {
 		GLSL_RoundEven = 2,
 		GLSL_Trunc = 3,
+		GLSL_FAbs = 4,
 		GLSL_Floor = 8,
 		GLSL_Ceil = 9,
 		GLSL_Sin = 13,
 		GLSL_Cos = 14,
+		GLSL_Pow = 26,
 		GLSL_Exp2 = 29,
 		GLSL_Log2 = 30,
 		GLSL_Sqrt = 31,
@@ -126,7 +147,10 @@ public:
 		GLSL_SMin = 39,
 		GLSL_UMax = 41,
 		GLSL_SMax = 42,
+		GLSL_FMin = 37,
 		GLSL_FMax = 40,
+		GLSL_Fma = 50,
+		GLSL_Ldexp = 53,
 		GLSL_UnpackHalf2x16 = 62,
 		GLSL_NMin = 79,
 		GLSL_NMax = 80
@@ -147,11 +171,13 @@ public:
 		DECORATION_BUILTIN = 11,
 		DECORATION_NO_PERSPECTIVE = 13,
 		DECORATION_FLAT = 14,
+		DECORATION_COHERENT = 23,
 		DECORATION_NON_WRITABLE = 24,
 		DECORATION_LOCATION = 30,
 		DECORATION_BINDING = 33,
 		DECORATION_DESCRIPTOR_SET = 34,
-		DECORATION_OFFSET = 35
+		DECORATION_OFFSET = 35,
+		DECORATION_NO_CONTRACTION = 42
 	};
 
 	enum BuiltIn {
@@ -170,7 +196,9 @@ public:
 
 	enum ExecutionMode {
 		MODE_ORIGIN_UPPER_LEFT = 7,
-		MODE_DEPTH_REPLACING = 12
+		MODE_DEPTH_REPLACING = 12,
+		MODE_SIGNED_ZERO_INF_NAN_PRESERVE = 4461,
+		MODE_PIXEL_INTERLOCK_ORDERED = 5366
 	};
 
 	SPIRVModule();
@@ -179,9 +207,10 @@ public:
 
 	// Module level
 	void capability(uint32_t capability);
+	void extension(const char *name);
 	uint32_t glsl(); // id of the GLSL.std.450 instruction set
 	void entry_point(uint32_t model, uint32_t function, const char *name, const std::vector<uint32_t> &interface);
-	void execution_mode(uint32_t function, uint32_t mode);
+	void execution_mode(uint32_t function, uint32_t mode, std::initializer_list<uint32_t> args = {});
 	void name(uint32_t target, const std::string &name);
 	void decorate(uint32_t target, uint32_t decoration, std::initializer_list<uint32_t> args = {});
 	void member_decorate(uint32_t type, uint32_t member, uint32_t decoration, std::initializer_list<uint32_t> args = {});
@@ -192,10 +221,14 @@ public:
 	uint32_t type_uint();
 	uint32_t type_int();
 	uint32_t type_float();
+	uint32_t type_uint64();
+	uint32_t type_int64();
+	uint32_t type_double();
 	uint32_t type_vector(uint32_t component, uint32_t count);
 	uint32_t type_array(uint32_t element, uint32_t length);
 	uint32_t type_runtime_array(uint32_t element);
 	uint32_t type_struct(const std::vector<uint32_t> &members);
+	uint32_t type_struct_new(const std::vector<uint32_t> &members); // a distinct type, for its own decorations
 	uint32_t type_pointer(uint32_t storage, uint32_t type);
 	uint32_t type_function(uint32_t result, const std::vector<uint32_t> &params = {});
 	uint32_t type_image_2d_array(uint32_t sampled_type); // sampled, not multisampled
@@ -205,6 +238,9 @@ public:
 	uint32_t const_uint(uint32_t value);
 	uint32_t const_int(int32_t value);
 	uint32_t const_float(float value);
+	uint32_t const_uint64(uint64_t value);
+	uint32_t const_int64(int64_t value);
+	uint32_t const_double(double value);
 	uint32_t const_bool(bool value);
 	uint32_t const_null(uint32_t type);
 	uint32_t const_composite(uint32_t type, const std::vector<uint32_t> &values);
@@ -217,7 +253,10 @@ public:
 	void end_function();
 	uint32_t local(uint32_t pointer_type);
 
-	// Instructions of the current function
+	// Instructions of the current function. The results of float arithmetic
+	// are decorated NoContraction: the host compiler must not fuse a
+	// multiplication and an addition, which would round differently than the
+	// software renderer.
 	void label(uint32_t label);
 	uint32_t op(uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> operands);
 	uint32_t op(uint32_t opcode, uint32_t type, const std::vector<uint32_t> &operands);
@@ -237,6 +276,7 @@ private:
 	uint32_t glsl_id;
 
 	std::vector<uint32_t> capabilities;
+	std::vector<uint32_t> extensions;
 	std::vector<uint32_t> imports;
 	std::vector<uint32_t> entry_points;
 	std::vector<uint32_t> modes;

@@ -41,6 +41,12 @@ void SPIRVModule::capability(uint32_t capability) {
 	emit(capabilities, OpCapability, {capability});
 }
 
+void SPIRVModule::extension(const char *name) {
+	std::vector<uint32_t> words;
+	emit_string(words, name);
+	emit(extensions, OpExtension, words);
+}
+
 uint32_t SPIRVModule::glsl() {
 	if (!glsl_id) {
 		glsl_id = id();
@@ -58,8 +64,10 @@ void SPIRVModule::entry_point(uint32_t model, uint32_t function, const char *nam
 	emit(entry_points, OpEntryPoint, words);
 }
 
-void SPIRVModule::execution_mode(uint32_t function, uint32_t mode) {
-	emit(modes, OpExecutionMode, {function, mode});
+void SPIRVModule::execution_mode(uint32_t function, uint32_t mode, std::initializer_list<uint32_t> args) {
+	std::vector<uint32_t> words = {function, mode};
+	words.insert(words.end(), args.begin(), args.end());
+	emit(modes, OpExecutionMode, words);
 }
 
 void SPIRVModule::name(uint32_t target, const std::string &name) {
@@ -109,6 +117,9 @@ uint32_t SPIRVModule::type_bool() { return declare(OpTypeBool, {}); }
 uint32_t SPIRVModule::type_uint() { return declare(OpTypeInt, {32, 0}); }
 uint32_t SPIRVModule::type_int() { return declare(OpTypeInt, {32, 1}); }
 uint32_t SPIRVModule::type_float() { return declare(OpTypeFloat, {32}); }
+uint32_t SPIRVModule::type_uint64() { return declare(OpTypeInt, {64, 0}); }
+uint32_t SPIRVModule::type_int64() { return declare(OpTypeInt, {64, 1}); }
+uint32_t SPIRVModule::type_double() { return declare(OpTypeFloat, {64}); }
 
 uint32_t SPIRVModule::type_vector(uint32_t component, uint32_t count) {
 	return declare(OpTypeVector, {component, count});
@@ -124,6 +135,14 @@ uint32_t SPIRVModule::type_runtime_array(uint32_t element) {
 
 uint32_t SPIRVModule::type_struct(const std::vector<uint32_t> &members) {
 	return declare(OpTypeStruct, members);
+}
+
+uint32_t SPIRVModule::type_struct_new(const std::vector<uint32_t> &members) {
+	uint32_t result = id();
+	std::vector<uint32_t> words = {result};
+	words.insert(words.end(), members.begin(), members.end());
+	emit(declarations, OpTypeStruct, words);
+	return result;
 }
 
 uint32_t SPIRVModule::type_pointer(uint32_t storage, uint32_t type) {
@@ -157,6 +176,20 @@ uint32_t SPIRVModule::const_float(float value) {
 	uint32_t bits;
 	memcpy(&bits, &value, 4);
 	return declare(KEY_CONSTANT | OpConstant, {type_float(), bits});
+}
+
+uint32_t SPIRVModule::const_uint64(uint64_t value) {
+	return declare(KEY_CONSTANT | OpConstant, {type_uint64(), (uint32_t)value, (uint32_t)(value >> 32)});
+}
+
+uint32_t SPIRVModule::const_int64(int64_t value) {
+	return declare(KEY_CONSTANT | OpConstant, {type_int64(), (uint32_t)value, (uint32_t)((uint64_t)value >> 32)});
+}
+
+uint32_t SPIRVModule::const_double(double value) {
+	uint64_t bits;
+	memcpy(&bits, &value, 8);
+	return declare(KEY_CONSTANT | OpConstant, {type_double(), (uint32_t)bits, (uint32_t)(bits >> 32)});
 }
 
 uint32_t SPIRVModule::const_bool(bool value) {
@@ -216,6 +249,9 @@ uint32_t SPIRVModule::op(uint32_t opcode, uint32_t type, const std::vector<uint3
 	std::vector<uint32_t> words = {type, result};
 	words.insert(words.end(), operands.begin(), operands.end());
 	emit(function_body, opcode, words);
+	if (opcode == OpFAdd || opcode == OpFSub || opcode == OpFMul || opcode == OpFDiv) {
+		decorate(result, DECORATION_NO_CONTRACTION);
+	}
 	return result;
 }
 
@@ -236,6 +272,7 @@ uint32_t SPIRVModule::ext(uint32_t instruction, uint32_t type, std::initializer_
 std::vector<uint32_t> SPIRVModule::finish() {
 	std::vector<uint32_t> words = {SPIRV_MAGIC, SPIRV_VERSION, SPIRV_GENERATOR, next_id, 0};
 	words.insert(words.end(), capabilities.begin(), capabilities.end());
+	words.insert(words.end(), extensions.begin(), extensions.end());
 	words.insert(words.end(), imports.begin(), imports.end());
 	emit(words, OpMemoryModel, {ADDRESSING_LOGICAL, MEMORY_GLSL450});
 	words.insert(words.end(), entry_points.begin(), entry_points.end());

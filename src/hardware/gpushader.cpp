@@ -824,6 +824,37 @@ uint32_t GPUShader::alu_op2(State &state, const AluInst &inst, const uint32_t *s
 			}
 			return result(sum);
 		}
+		// CUBE: the cube map face of the direction (x, y, z) in the first
+		// sources of the vector slots (src0.zzxy, src1.yxzz). Slot x gets
+		// the face coordinate T, y S, z twice the major axis, w the face
+		// (+x, -x, +y, -y, +z, -z = 0-5); the shader divides S and T by the
+		// major axis and adds 1.5 for the texture fetch. [R] AMD R600/R700
+		// ISA (CUBE), with the face table of OpenGL (cube map selection);
+		// [R] decaf has another sign of S for x major.
+		case OP2_CUBE: {
+			float x = as_float(vec[2][0]), y = as_float(vec[3][0]), z = as_float(vec[0][0]);
+			float sc, tc, ma, face;
+			if (std::fabs(z) >= std::fabs(x) && std::fabs(z) >= std::fabs(y)) {
+				ma = z;
+				sc = z < 0 ? -x : x;
+				tc = -y;
+				face = z < 0 ? 5 : 4;
+			}
+			else if (std::fabs(y) >= std::fabs(x)) {
+				ma = y;
+				sc = x;
+				tc = y < 0 ? -z : z;
+				face = y < 0 ? 3 : 2;
+			}
+			else {
+				ma = x;
+				sc = x < 0 ? z : -z;
+				tc = -y;
+				face = x < 0 ? 1 : 0;
+			}
+			float values[4] = {tc, sc, 2 * ma, face};
+			return as_bits(values[inst.slot & 3]);
+		}
 		case OP2_MAX4: {
 			double m = input(vec[0][0]);
 			for (int i = 1; i < 4; i++) m = std::max(m, input(vec[i][0]));

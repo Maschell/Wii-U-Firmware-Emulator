@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hardware/gpubackend.h"
+#include "hardware/gpuprimitive.h"
 #include "hardware/gpushader.h"
 #include "hardware/gputexture.h"
 
@@ -43,18 +44,9 @@ public:
 
 private:
 	void draw_triangles(const uint32_t *regs, const Draw &draw);
-	struct Vertex {
-		float clip[4]; // position export of the vertex shader (clip space)
-		float x, y, z; // window coordinates
-		float inv_w;
-		GPUVector param[32];
-		uint32_t param_mask;
-	};
-
-	struct Triangle {
-		const Vertex *v[3];
-		bool no_cull; // a RECTLIST rectangle, line or point: never culled
-	};
+	typedef GPUPrimitiveAssembler::Vertex Vertex;
+	typedef GPUPrimitiveAssembler::Triangle Triangle;
+	typedef GPUPrimitiveAssembler::Setup Setup;
 
 	// Pixels are shaded by several threads. Each thread owns every n-th
 	// row and goes through all triangles of the draw in order, so the
@@ -86,19 +78,8 @@ private:
 		bool stop;
 	};
 
-	uint32_t fetch_index(const Draw &draw, uint32_t i);
-	bool shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex);
-	void project(Vertex *vertex);
-	bool clipping() const;
-	void clip(std::vector<const Vertex *> &polygon, bool closed);
-	void draw_polygon(const Vertex *v0, const Vertex *v1, const Vertex *v2);
-	void draw_line(const Vertex *v0, const Vertex *v1);
-	void draw_point(const Vertex *v);
-	const Vertex *corner(const Vertex *v, float dx, float dy);
-	void draw_triangle(const Vertex *v0, const Vertex *v1, const Vertex *v2, bool no_cull);
-	void draw_rect(const Vertex *v0, const Vertex *v1, const Vertex *v2);
 	void rasterize();
-	void rasterize_triangle(const Triangle &triangle, Worker &worker, int row, int rows);
+	void rasterize_triangle(const Setup &setup, Worker &worker, int row, int rows);
 	void shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uint32_t coverage, const float *sample_z, const float *bary,
 		const double *weight, const double *weight_linear, const Vertex *const *v, bool front);
 
@@ -128,10 +109,9 @@ private:
 
 	GPURenderState state; // of the current draw
 
-	std::vector<GPUVector> gprs; // of the vertex shader
-
+	GPUPrimitiveAssembler assembler;
 	std::vector<Triangle> triangles; // of the current instance
-	std::deque<Vertex> extra_vertices; // derived RECTLIST, line and point corners, clipped vertices
+	std::vector<Setup> setups;
 	std::vector<Worker> workers;
 	ThreadPool pool;
 	GPUWarnings warnings;

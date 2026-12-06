@@ -135,7 +135,7 @@ public:
 	static void decode_block(uint32_t format, const uint8_t *data, uint32_t x, uint32_t y, uint32_t *result,
 		bool snorm = false);
 
-private:
+	// A texture resource as fetch_texture uses it
 	struct Texture {
 		uint32_t dim;
 		uint32_t tile_mode;
@@ -156,12 +156,50 @@ private:
 		Element element;
 	};
 
+	// One mip level of the texels that read_texels returns
+	struct TexelLevel {
+		uint32_t width;
+		uint32_t height;
+		uint32_t slices; // array slices or 3D depth
+		uint32_t offset; // index of the first dword in the texel data
+	};
+
+	// The fields of the resource words res[0-6] (SQ_TEX_RESOURCE_WORD0-6);
+	// false if they do not describe a texture of a supported format
+	static bool parse_resource(const uint32_t *res, Texture *texture);
+
+	// Number of components a texture fetch of the format returns before they
+	// are repeated (0 = unknown format)
+	static uint32_t fetch_components(uint32_t format);
+
+	// Whether bilinear filtering works on the integer codes of the texels of
+	// an uncompressed format (see sample_level)
+	static bool filters_codes(const Element &element);
+
+	// The border color of a sampler for a texture of the element format, as
+	// sample_level uses it: the values and the integer codes of the unsigned
+	// normalized components
+	static void sampler_border(const uint32_t *regs, uint32_t sampler, const Element &element, uint32_t *values,
+		uint32_t *codes);
+
+	// For the Vulkan renderer: the texels of every level of the view of a
+	// texture resource, as read_texel_raw returns them (4 dwords per texel
+	// and sample; slices from the first slice of the view), followed by their
+	// integer codes (4 more dwords) if filters_codes. Texel (x, y) of slice s,
+	// sample i is at offset + (((s * height + y) * width + x) * samples + i) *
+	// stride, stride 4 or 8. range (optional): the bytes of memory that were
+	// read, [range[0], range[1]).
+	bool read_texels(const uint32_t *regs, uint32_t resource, std::vector<uint32_t> *data,
+		std::vector<TexelLevel> *levels, uint32_t *range = nullptr);
+
+private:
 	bool read_texture(const uint32_t *regs, uint32_t index, Texture *texture);
 	void select_level(const Texture &texture, uint32_t level, Texture *result);
 	void sample_level(const uint32_t *regs, const TextureFetch &fetch, const Texture &texture, float u, float v,
 		uint32_t slice, bool bilinear, uint32_t *raw);
 	void read_texel(const Texture &texture, int32_t x, int32_t y, uint32_t slice, float *result);
-	void read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result, uint32_t sample = 0);
+	void read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result, uint32_t sample = 0,
+		uint32_t *range = nullptr);
 
 	void warn_once(uint32_t key, const char *message);
 
