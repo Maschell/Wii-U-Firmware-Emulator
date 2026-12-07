@@ -56,6 +56,7 @@ public:
 	void draw(const uint32_t *regs, const Draw &draw);
 	void flush();
 	void log_draws(uint32_t count);
+	uint64_t zpass_count(int rb) { return zpass_total[rb & 1]; }
 
 	struct DeviceBuffer {
 		VkBuffer buffer;
@@ -201,6 +202,8 @@ private:
 	uint32_t draw_count;
 	uint32_t log_budget;
 	uint64_t flush_count;
+	uint64_t zpass_total[2]; // zpass_count()
+	std::vector<const uint32_t *> zpass_pending; // the counters of the draws of the batch (host memory)
 	uint64_t compared; // surfaces
 	uint64_t mismatched; // surfaces with differences
 	uint64_t upload_count; // surfaces

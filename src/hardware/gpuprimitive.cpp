@@ -86,7 +86,7 @@ bool GPUPrimitiveAssembler::begin(const uint32_t *regs, const GPUBackend::Draw &
 	return true;
 }
 
-uint32_t GPUPrimitiveAssembler::fetch_index(uint32_t i) {
+uint32_t GPUPrimitiveAssembler::fetch_index(PhysicalMemory *physmem, const GPUBackend::Draw &draw, uint32_t i) {
 	if (!draw.indexed) return i;
 	if (draw.immediate) {
 		if (draw.index_type == 1) return draw.immediate[i];
@@ -101,7 +101,8 @@ uint32_t GPUPrimitiveAssembler::fetch_index(uint32_t i) {
 	return data[0] | (data[1] << 8);
 }
 
-bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex) {
+// gprs: MAX_GPRS registers
+void GPUPrimitiveAssembler::vertex_inputs(const uint32_t *regs, uint32_t index, uint32_t instance, GPUVector *gprs) {
 	uint32_t num_gprs = std::min<uint32_t>(regs[SQ_PGM_RESOURCES_VS / 4] & 0xFF, MAX_GPRS);
 	for (uint32_t i = 0; i < std::max<uint32_t>(num_gprs, 1); i++) {
 		gprs[i] = GPUVector{{0, 0, 0, 0}};
@@ -116,12 +117,17 @@ bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, Vert
 	gprs[0].v[1] = rate0 ? instance / rate0 : 0;
 	gprs[0].v[2] = rate1 ? instance / rate1 : 0;
 	gprs[0].v[3] = instance;
+}
+
+bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex) {
+	vertex_inputs(regs, index, instance, gprs.data());
 
 	GPUShader::Exports exports;
 	exports.pos_mask = 0;
 	exports.param_mask = 0;
 	exports.pixel_mask = 0;
 	exports.killed = false;
+	exports.stream = nullptr;
 	exports.depth_written = false;
 	shader->run(context, GPUShader::TYPE_VERTEX, vs_program, gprs.data(), &exports);
 
@@ -177,7 +183,7 @@ void GPUPrimitiveAssembler::assemble(uint32_t instance, std::vector<Triangle> &t
 	std::map<uint32_t, const Vertex *> cache;
 	std::vector<const Vertex *> shaded(draw.count);
 	for (uint32_t i = 0; i < draw.count; i++) {
-		uint32_t index = fetch_index(i);
+		uint32_t index = fetch_index(physmem, draw, i);
 		auto it = cache.find(index);
 		if (it == cache.end()) {
 			Vertex vertex;

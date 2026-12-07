@@ -41,6 +41,7 @@ public:
 	void draw(const uint32_t *regs, const Draw &draw);
 	void flush() {} // works on memory directly
 	void log_draws(uint32_t count);
+	uint64_t zpass_count(int rb) { return zpass_total[rb & 1]; }
 
 private:
 	void draw_triangles(const uint32_t *regs, const Draw &draw);
@@ -55,6 +56,7 @@ private:
 		std::vector<GPUVector> gprs;
 		uint32_t pixels;
 		uint32_t writes;
+		uint64_t zpass[2]; // samples that passed the depth and stencil tests, per render backend
 		GPUVector color; // of the first write
 	};
 
@@ -120,6 +122,7 @@ private:
 	uint32_t log_budget; // draws that are still logged
 	bool logging; // of the current draw
 	uint64_t total_pixels; // statistics of all draws
+	uint64_t zpass_total[2]; // zpass_count()
 	double total_time; // seconds
 
 	// Statistics of the current draw, for the draw log

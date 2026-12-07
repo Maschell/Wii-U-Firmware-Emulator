@@ -34,6 +34,14 @@ public:
 		TYPE_FETCH
 	};
 
+	// A dword of a MEM_STREAM export (stream out): buffer 0-3 and the dword
+	// offset in the vertex of that buffer
+	struct StreamWrite {
+		uint32_t buffer;
+		uint32_t dword;
+		uint32_t value;
+	};
+
 	// The output of one invocation
 	struct Exports {
 		GPUVector pos[4];
@@ -45,6 +53,7 @@ public:
 		uint32_t param_mask;
 		uint32_t pixel_mask;
 		bool killed;
+		std::vector<StreamWrite> *stream; // MEM_STREAM exports; nullptr: ignored
 	};
 
 	// Register file and memory of the current draw
@@ -90,6 +99,9 @@ private:
 		CF_EMIT_CUT_VERTEX = 22,
 		CF_CUT_VERTEX = 23,
 		CF_KILL = 24,
+
+		CF_MEM_STREAM0 = 32, // to 35: stream out buffer 0-3
+		CF_MEM_STREAM3 = 35,
 
 		CF_EXPORT = 39,
 		CF_EXPORT_DONE = 40
@@ -287,6 +299,7 @@ private:
 	void exec_vtx_fetch(State &state, uint32_t word0, uint32_t word1, uint32_t word2);
 	void exec_tex_clause(State &state, uint32_t addr, uint32_t count);
 	void exec_export(State &state, uint32_t word0, uint32_t word1);
+	void exec_mem_stream(State &state, uint32_t buffer, uint32_t word0, uint32_t word1);
 
 	uint32_t read_src(State &state, uint32_t sel, uint32_t chan, bool rel, bool neg, bool abs,
 		const uint32_t *literals, const uint32_t *kcache, uint32_t index_mode);

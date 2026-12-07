@@ -3,6 +3,7 @@
 
 #include "hardware/gputiling.h"
 #include "hardware/gpubackend.h"
+#include "hardware/gpustreamout.h"
 
 #include <memory>
 #include <string>
@@ -268,7 +269,14 @@ private:
 	uint32_t load_control;
 	uint32_t shadow_enable;
 	uint32_t shadow_base[CLASS_COUNT];
-	uint32_t strmout_filled[4];
+	GPUStreamOut streamout;
+
+	// SET_PREDICATION: operation (0 = off, 1 = zpass, 2 = primcount), flags
+	// (HINT 12, PREDICATE 8) and the address of the query results
+	uint32_t pred_op;
+	uint32_t pred_flags;
+	uint32_t pred_addr;
+	bool predicated_out(uint32_t header);
 
 	std::unique_ptr<GPUBackend> renderer;
 	uint32_t index_base;

@@ -111,7 +111,8 @@ public:
 		BINDING_COLOR_OFFSETS = 10, // byte offset of each element and sample
 		BINDING_DEPTH_OFFSETS = 18, // byte offsets of depth and stencil (0xFFFFFFFF: none)
 		BINDING_TEXELS = 19, // 16 texture slots: the texels of GPUTextureUnit::read_texels
-		BINDING_COUNT = 35
+		BINDING_COUNTERS = 35, // the occlusion count of the draw (dword 0, Config::zpass)
+		BINDING_COUNT = 36
 	};
 
 	static const uint32_t MAX_BUFFERS = 16;
@@ -167,6 +168,7 @@ public:
 		uint8_t ps_face_gpr;
 		uint8_t ps_face_chan;
 		uint8_t ps_face_all_bits;
+		uint8_t zpass; // count the samples that pass the depth and stencil tests
 		uint8_t ps_input_count;
 		uint32_t ps_input_cntl[32];
 	};
@@ -439,6 +441,7 @@ private:
 	uint32_t v_interpolated; // uint[4]: bit per GPR that holds an unchanged interpolated input
 	uint32_t v_gradients; // uvec4[2]: SET_GRADIENTS_H/V
 	uint32_t v_color[8], v_color_offsets[8], v_depth_data, v_depth_offsets;
+	uint32_t v_counters; // BINDING_COUNTERS (Config::zpass)
 	uint32_t t_readonly_block; // a NonWritable storage buffer of dwords
 	uint32_t v_texels[16]; // created at the first fetch from a slot
 	std::vector<uint32_t> merges; // of begin_if

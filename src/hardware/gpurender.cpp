@@ -144,6 +144,7 @@ void GPURenderer::reset() {
 	logging = false;
 	total_pixels = 0;
 	total_time = 0;
+	zpass_total[0] = zpass_total[1] = 0;
 }
 
 void GPURenderer::warn_once(uint32_t key, const char *message) {
@@ -206,6 +207,9 @@ void GPURenderer::draw_triangles(const uint32_t *regs, const Draw &draw) {
 	// volumes) [V console, gx2t_depthstencil shadow_*]
 	bool any_target = state.depth.enabled && (state.depth.write || state.depth.stencil || state.depth.clear || state.depth.stencil_clear);
 	for (int i = 0; i < 8; i++) any_target |= state.targets[i].enabled;
+	// An occlusion query counts the samples of a draw without colour or depth
+	// output too [V]
+	any_target |= state.zpass_counts;
 	if (!any_target || !draw.count) return;
 
 	assembler.logging = logging;
@@ -242,6 +246,7 @@ void GPURenderer::rasterize() {
 	for (int i = 0; i < rows; i++) {
 		workers[i].pixels = 0;
 		workers[i].writes = 0;
+		workers[i].zpass[0] = workers[i].zpass[1] = 0;
 	}
 	setups.clear();
 	for (const Triangle &t : triangles) {
@@ -260,6 +265,8 @@ void GPURenderer::rasterize() {
 		if (!stat_writes && workers[i].writes) stat_color = workers[i].color;
 		stat_pixels += workers[i].pixels;
 		stat_writes += workers[i].writes;
+		zpass_total[0] += workers[i].zpass[0];
+		zpass_total[1] += workers[i].zpass[1];
 	}
 	triangles.clear();
 }
@@ -429,6 +436,7 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uin
 	exports.param_mask = 0;
 	exports.pixel_mask = 0;
 	exports.killed = false;
+	exports.stream = nullptr;
 	exports.depth_written = false;
 	shader.run(context, GPUShader::TYPE_PIXEL, ps_program, worker.gprs.data(), &exports, state.ps_input_count);
 	if (exports.killed) return;
@@ -447,6 +455,7 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uin
 	for (uint32_t s = 0; s < state.samples; s++) {
 		if (!((coverage >> s) & 1)) continue;
 		if (!depth_test(x, y, s, shader_z ? as_float(exports.depth) : sample_z[s], front)) continue;
+		if (state.zpass_counts) worker.zpass[((x ^ y) >> 3) & 1]++; // render backend (GPUBackend::zpass_count)
 		for (int i = 0; i < 8; i++) {
 			if (state.targets[i].enabled && (exports.pixel_mask >> i) & 1) {
 				if (!worker.writes++) worker.color = exports.pixel[i];

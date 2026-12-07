@@ -270,6 +270,10 @@ bool GPUShader::exec_cf(State &state, uint32_t &pc) {
 		if (state.active) exec_export(state, word0, word1);
 		return !end;
 	}
+	if (opcode >= CF_MEM_STREAM0 && opcode <= CF_MEM_STREAM3) {
+		if (state.active) exec_mem_stream(state, opcode - CF_MEM_STREAM0, word0, word1);
+		return !end;
+	}
 
 	uint32_t addr = word0;
 	uint32_t pop_count = word1 & 7;
@@ -487,6 +491,36 @@ void GPUShader::exec_export(State &state, uint32_t word0, uint32_t word1) {
 		}
 		else {
 			warn_once(0x05000000 | type, StringUtils::format("export type %i not implemented", type).c_str());
+		}
+	}
+}
+
+// MEM_STREAM0-3: stream out of a vertex to buffer 0-3. word0: ARRAY_BASE
+// (12-0), TYPE (14-13, 0 = write), RW_GPR (21-15), RW_REL (22), INDEX_GPR
+// (29-23), ELEM_SIZE (31-30, dwords - 1); word1: ARRAY_SIZE (11-0), COMP_MASK
+// (15-12), BURST_COUNT (20-17) [R] R700 ISA. Component c of burst i goes to
+// dword ARRAY_BASE + i * (ELEM_SIZE + 1) + c of the vertex ([R] Mesa r600
+// emit_streamout: ARRAY_BASE = dword offset - first component, ELEM_SIZE 3).
+// The stream out pass of the draw (GPUStreamOut) collects the dwords; the
+// renderers ignore them.
+void GPUShader::exec_mem_stream(State &state, uint32_t buffer, uint32_t word0, uint32_t word1) {
+	if (!state.exports->stream) return;
+	uint32_t base = word0 & 0x1FFF;
+	uint32_t type = (word0 >> 13) & 3;
+	uint32_t gpr = (word0 >> 15) & 0x7F;
+	uint32_t elem_size = ((word0 >> 30) & 3) + 1;
+	uint32_t mask = (word1 >> 12) & 0xF;
+	uint32_t burst = ((word1 >> 17) & 0xF) + 1;
+	if (type != 0 || ((word0 >> 22) & 1)) {
+		warn_once(0x0E000000 | type, StringUtils::format("MEM_STREAM type %i / relative GPR not implemented", type).c_str());
+		return;
+	}
+	for (uint32_t i = 0; i < burst; i++) {
+		const GPUVector &src = state.gpr[(gpr + i) & 0x7F];
+		for (uint32_t c = 0; c < 4; c++) {
+			if (mask & (1 << c)) {
+				state.exports->stream->push_back({buffer, base + i * elem_size + c, src.v[c]});
+			}
 		}
 	}
 }

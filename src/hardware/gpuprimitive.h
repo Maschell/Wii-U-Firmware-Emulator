@@ -80,8 +80,13 @@ public:
 	std::string vertex_log;
 	bool logging;
 
+	// Index i of a draw (i itself for auto index draws)
+	static uint32_t fetch_index(PhysicalMemory *physmem, const GPUBackend::Draw &draw, uint32_t i);
+
+	// The input registers of the vertex shader: vertex and instance id
+	static void vertex_inputs(const uint32_t *regs, uint32_t index, uint32_t instance, GPUVector *gprs);
+
 private:
-	uint32_t fetch_index(uint32_t i);
 	bool shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex);
 	void project(Vertex *vertex);
 	bool clipping() const;

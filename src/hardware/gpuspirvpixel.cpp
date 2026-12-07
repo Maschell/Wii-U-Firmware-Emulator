@@ -954,6 +954,7 @@ void GPUShaderTranslator::declare_surfaces() {
 		v_depth_data = buffer(true, BINDING_DEPTH);
 		v_depth_offsets = buffer(false, BINDING_DEPTH_OFFSETS);
 	}
+	v_counters = config->zpass ? buffer(true, BINDING_COUNTERS) : 0;
 }
 
 
@@ -1188,6 +1189,14 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 			begin_if(bit(covered, c(s)));
 			uint32_t zs = cfg.shader_z ? select_type(t_float, shader_z, exported_z, sample_z[s]) : sample_z[s];
 			begin_if(depth_test(pixel, c(s), zs));
+			if (cfg.zpass) {
+				// GPURenderer::shade_pixel: one count per sample that passes,
+				// in the counter of the render backend ((x ^ y) >> 3) & 1
+				uint32_t xy = m->op(S::OpBitwiseXor, t_uint, {pixel.x, pixel.y});
+				uint32_t rb = m->op(S::OpBitwiseAnd, t_uint, {m->op(S::OpShiftRightLogical, t_uint, {xy, c(3)}), c(1)});
+				uint32_t counter = m->op(S::OpAccessChain, p_uint_buffer, {v_counters, c(0), rb});
+				m->op(S::OpAtomicIAdd, t_uint, {counter, c(SCOPE_DEVICE), c(0), c(1)});
+			}
 			for (uint32_t i = 0; i < 8; i++) {
 				if (!cfg.targets[i].enabled) continue;
 				begin_if(bit(pixel_mask, c(i)));

@@ -1,5 +1,6 @@
 
 #include "hardware/gpu.h"
+#include "hardware/gpuregs.h"
 #include "hardware/clock.h"
 #include "physicalmemory.h"
 
@@ -198,6 +199,7 @@ void PM4Processor::Parser::reset() {
 
 
 PM4Processor::PM4Processor(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend) :
+	streamout(physmem, tiling),
 	renderer(GPUBackend::create(backend, physmem, tiling))
 {
 	this->physmem = physmem;
@@ -216,9 +218,10 @@ void PM4Processor::reset() {
 	for (int i = 0; i < CLASS_COUNT; i++) {
 		shadow_base[i] = 0;
 	}
-	for (int i = 0; i < 4; i++) {
-		strmout_filled[i] = 0;
-	}
+	streamout.reset();
+	pred_op = 0;
+	pred_flags = 0;
+	pred_addr = 0;
 
 	warned.clear();
 	cur_opcode = 0;
@@ -327,6 +330,11 @@ void PM4Processor::draw(uint32_t count, bool indexed, uint32_t index_addr, const
 	draw.index_type = index_type & 3;
 	draw.index_swap = (index_type >> 2) & 3;
 	draw.immediate = immediate;
+	if (GPUStreamOut::enabled(regs.data())) {
+		// The vertex shader may read what the draws before wrote
+		renderer->flush();
+		streamout.draw(regs.data(), draw);
+	}
 	renderer->draw(regs.data(), draw);
 }
 
@@ -482,6 +490,43 @@ void PM4Processor::load_regs(RegClass cls, const std::vector<uint32_t> &args) {
 	}
 }
 
+// A packet with the PREDICATE bit (0) of its header is skipped while
+// SET_PREDICATION is active and its condition fails. Zpass: the occlusion
+// query is visible if the begin and end counts of the render backends
+// (ZPASS_DONE above) add up to more than 0; slots without both valid bits
+// count nothing. PREDICATE (8) of SET_PREDICATION: 1 = draw if visible, 0 =
+// draw if not visible [R] radeon r600d.h PREDICATION_DRAW_VISIBLE. HINT (12)
+// = NOWAIT_DRAW ([R] radeon): the CP does not wait for the results and
+// draws when they are not there yet. On the console the draws with HINT run
+// whatever the query gave (gx2t_pipeline cond_*_hint_*: the query ends
+// right before), so the counts are not written yet then; the emulator has
+// no such delay and draws [V].
+bool PM4Processor::predicated_out(uint32_t header) {
+	if (!(header & 1) || (header >> 30) != 3 || pred_op == 0) {
+		return false;
+	}
+	if ((pred_flags >> 12) & 1) {
+		return false;
+	}
+	if (pred_op != 1) {
+		warn_once(0x20000000 | pred_op, StringUtils::format("PM4: predication operation %i not implemented", pred_op).c_str());
+		return false;
+	}
+	renderer->flush();
+	uint32_t addr = pred_addr & ~7;
+	uint64_t count = 0;
+	for (int rb = 0; rb < 4; rb++) {
+		uint64_t begin = read64(addr + rb * 16, 0);
+		uint64_t end = read64(addr + rb * 16 + 8, 0);
+		if ((begin >> 63) && (end >> 63)) {
+			count += (end & ~0x8000000000000000ull) - (begin & ~0x8000000000000000ull);
+		}
+	}
+	bool visible = count != 0;
+	bool draw_if_visible = (pred_flags >> 8) & 1;
+	return visible != draw_if_visible;
+}
+
 bool PM4Processor::execute(Parser &parser) {
 	const std::vector<uint32_t> &args = parser.args;
 
@@ -497,15 +542,17 @@ bool PM4Processor::execute(Parser &parser) {
 
 	int opcode = (args[0] >> 8) & 0xFF;
 	cur_opcode = opcode;
+	if (predicated_out(args[0])) {
+		return true;
+	}
 	if (accesses_memory(opcode)) {
 		renderer->flush();
 	}
 	switch (opcode) {
 		// Packets without an effect outside of rendering: draws, cache
-		// flushes / syncs and predication.
+		// flushes / syncs.
 		case PM4_NOP:
 		case PM4_INDIRECT_BUFFER_END:
-		case PM4_SET_PREDICATION:
 		case PM4_START_3D_CMDBUF:
 		case PM4_PFP_SYNC_ME:
 		case PM4_SURFACE_SYNC:
@@ -530,10 +577,37 @@ bool PM4Processor::execute(Parser &parser) {
 			index_base = args.at(1) & ~1;
 			return true;
 
-		// DRAW_INDEX_AUTO: count, initiator
-		case PM4_DRAW_INDEX_AUTO:
-			draw(args.at(1), false, 0, nullptr);
+		// SET_PREDICATION: address lo, PRED_OP (18-16) | HINT (12) | PREDICATE
+		// (8) | address hi. Built by GX2QueryBeginConditionalRender (PRED_OP 1 =
+		// zpass for occlusion queries, 2 = primcount) and
+		// GX2QueryEndConditionalRender (0) [RE gx2.rpl 0x0202bab0, 0x0202bb84].
+		// Packets with the PREDICATE bit (0) of the header, the draws of GX2
+		// among them, are skipped when the condition fails (predicated_out).
+		case PM4_SET_PREDICATION:
+			pred_addr = args.at(1);
+			pred_flags = args.at(2) & 0xFFFF;
+			pred_op = (args.at(2) >> 16) & 7;
 			return true;
+
+		// DRAW_INDEX_AUTO: count, initiator. With USE_OPAQUE (6) of the
+		// initiator the vertex count comes from the stream out registers
+		// (GX2DrawStreamOut: count 0, initiator 0x42, the filled size of the
+		// saved stream out context copied to VGT_STRMOUT_DRAW_OPAQUE_BUFFER_
+		// FILLED_SIZE with COPY_DW, VERTEX_STRIDE = stride >> 2 [RE gx2.rpl
+		// 0x020049e8]): (filled size - DRAW_OPAQUE_OFFSET) / stride, all in
+		// dwords (the filled size of STRMOUT_BUFFER_UPDATE below; the unit of
+		// the offset [V], GX2 leaves it 0).
+		case PM4_DRAW_INDEX_AUTO: {
+			uint32_t count = args.at(1);
+			if ((args.at(2) >> 6) & 1) {
+				uint32_t filled = regs[VGT_STRMOUT_DRAW_OPAQUE_BUFFER_FILLED_SIZE / 4];
+				uint32_t offset = regs[VGT_STRMOUT_DRAW_OPAQUE_OFFSET / 4];
+				uint32_t stride = regs[VGT_STRMOUT_DRAW_OPAQUE_VERTEX_STRIDE / 4];
+				count = stride && filled > offset ? (filled - offset) / stride : 0;
+			}
+			draw(count, false, 0, nullptr);
+			return true;
+		}
 
 		// DRAW_INDEX_IMMD: count, initiator, indices
 		case PM4_DRAW_INDEX_IMMD:
@@ -589,20 +663,25 @@ bool PM4Processor::execute(Parser &parser) {
 		// STRMOUT_BUFFER_UPDATE ([R] decaf): control, dst lo, dst hi,
 		// src lo, src hi. control: STORE_BUFFER_FILLED_SIZE (0),
 		// OFFSET_SOURCE (2-1: packet, VGT filled size, memory, none),
-		// SELECT_BUFFER (9-8). Without stream out rendering the filled size
-		// stays at the last offset that was set.
+		// SELECT_BUFFER (9-8). GX2SetStreamOutContext: offset 0 from the
+		// packet or the saved filled size from memory (source 2);
+		// GX2SaveStreamOutContext: store, source 3 [RE gx2.rpl 0x020312c0,
+		// 0x020311ec]. The filled size is the write position of the buffer in
+		// dwords, stored little endian (console, gx2t_pipeline so_tri: 12
+		// after 3 vertices of 16 bytes); the offset of the packet is in dwords
+		// too ([R] Mesa r600: "buffer offset in DW").
 		case PM4_STRMOUT_BUFFER_UPDATE: {
 			uint32_t control = args.at(1);
 			int buffer = (control >> 8) & 3;
 			if (control & 1) {
 				uint32_t dst = args.at(2);
-				write32(dst & ~3, strmout_filled[buffer], dst & 3);
+				write32(dst & ~3, streamout.offset[buffer] / 4, dst & 3);
 			}
 			int source = (control >> 1) & 3;
-			if (source == 0) strmout_filled[buffer] = args.at(4);
+			if (source == 0) streamout.offset[buffer] = args.at(4) * 4;
 			else if (source == 2) {
 				uint32_t src = args.at(4);
-				strmout_filled[buffer] = read32(src & ~3, src & 3);
+				streamout.offset[buffer] = read32(src & ~3, src & 3) * 4;
 			}
 			return true;
 		}
@@ -690,15 +769,30 @@ bool PM4Processor::execute(Parser &parser) {
 			int event = args.at(1) & 0x3F;
 			if (args.size() >= 4 && event == 0x15) {
 				// ZPASS_DONE (occlusion query, GX2QueryBegin/End): every render
-				// backend writes a 64 bit sample count with bit 63 as valid flag
+				// backend writes its 64 bit sample count with bit 63 as valid flag
 				// to address + rb * 16. GX2QueryGetOcclusionResult reads the
-				// counts as little endian and waits for the valid flags of the
-				// begin (+0) and end (+8) values. The query buffer is 0x40 bytes
-				// (4 slots). Without rendering, all 4 slots report 0 samples.
+				// counts as little endian, waits for the valid flags of the begin
+				// (+0) and end (+8) values and adds end - begin of every backend.
+				// The query buffer is 0x40 bytes (4 slots); Latte has two
+				// backends, slots 2 and 3 stay 0 without valid flags (console,
+				// gx2t_pipeline occ_*). The counters run on from the reset, so
+				// their values (not the differences) depend on what ran before.
 				uint32_t addr = args.at(2);
-				for (int rb = 0; rb < 4; rb++) {
-					write64((addr & ~7) + rb * 16, 0x8000000000000000ull, addr & 3);
+				for (int rb = 0; rb < 2; rb++) {
+					write64((addr & ~7) + rb * 16, renderer->zpass_count(rb) | 0x8000000000000000ull, addr & 3);
 				}
+			}
+			else if (args.size() >= 4 && event == 0x20) {
+				// SAMPLE_STREAMOUTSTATS (GX2 stream out statistics queries,
+				// begin at +0, end at +0x10): two 64 bit counters with bit 63
+				// as valid flag. GX2QueryGetStreamOutStatsResult waits for
+				// the four valid flags and returns end - begin of the second
+				// value, then of the first [RE gx2.rpl 0x0202c324]. Mesa r600
+				// reads primitives written from the second value and storage
+				// needed from the first [R].
+				uint32_t addr = args.at(2);
+				write64((addr & ~7), streamout.storage_needed | 0x8000000000000000ull, addr & 3);
+				write64((addr & ~7) + 8, streamout.primitives_written | 0x8000000000000000ull, addr & 3);
 			}
 			else if (args.size() >= 4) {
 				warn_once(0x46000000 | event, StringUtils::format("PM4: EVENT_WRITE 0x%02X with address not implemented", event).c_str());

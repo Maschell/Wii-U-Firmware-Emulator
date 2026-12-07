@@ -166,6 +166,7 @@ struct GPURenderState {
 	uint32_t ps_face_gpr;
 	uint32_t ps_face_chan;
 	bool ps_face_all_bits;
+	bool zpass_counts; // DB_RENDER_CONTROL.PERFECT_ZPASS_COUNTS: count the samples that pass the depth and stencil tests
 
 private:
 	void read_targets(const uint32_t *regs, GPUWarnings &warnings);
@@ -233,6 +234,14 @@ public:
 	// Logs the state and result of the next draws
 	virtual void log_draws(uint32_t count) = 0;
 
+	// Samples that passed the depth and stencil tests in the draws with
+	// DB_RENDER_CONTROL.PERFECT_ZPASS_COUNTS, since the reset (ZPASS_DONE
+	// events of the occlusion queries), per render backend. Latte has two;
+	// pixel (x, y) belongs to backend ((x >> 3) ^ (y >> 3)) & 1, 8x8 tiles
+	// in a checkerboard [V console, gx2t_pipeline occ_tri, occ_sliver,
+	// occ_scissor: the counts of both backends]. Valid after flush().
+	virtual uint64_t zpass_count(int rb) = 0;
+
 	// Creates the backend selected with --gpu: sw, vk (Vulkan) or compare
 	// (Vulkan, checked against the software renderer)
 	static GPUBackend *create(const std::string &name, PhysicalMemory *physmem, const GPUTiling *tiling);
@@ -250,6 +259,7 @@ public:
 	void draw(const uint32_t *regs, const Draw &draw);
 	void flush();
 	void log_draws(uint32_t count);
+	uint64_t zpass_count(int rb);
 
 private:
 	std::unique_ptr<GPUBackend> reference;

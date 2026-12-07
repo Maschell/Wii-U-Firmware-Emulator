@@ -197,6 +197,8 @@ void GPUVulkanRenderer::reset() {
 	log_budget = DRAW_LOG_LIMIT;
 	flush_count = 0;
 	compared = 0;
+	zpass_total[0] = zpass_total[1] = 0;
+	zpass_pending.clear();
 	mismatched = 0;
 	upload_time = 0;
 	upload_count = 0;
@@ -269,6 +271,12 @@ void GPUVulkanRenderer::submit_and_wait() {
 	submit.pCommandBuffers = &command_buffer;
 	VulkanDevice::check(vk.vkQueueSubmit(vk.queue, 1, &submit, fence), "vkQueueSubmit");
 	VulkanDevice::check(vk.vkWaitForFences(vk.device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+	// The occlusion counts of the draws, before their memory is used again
+	for (const uint32_t *counter : zpass_pending) {
+		zpass_total[0] += counter[0];
+		zpass_total[1] += counter[1];
+	}
+	zpass_pending.clear();
 	vk.vkResetFences(vk.device, 1, &fence);
 	vk.vkResetCommandPool(vk.device, command_pool, 0);
 	vk.vkResetDescriptorPool(vk.device, descriptor_pool, 0);
@@ -711,6 +719,7 @@ void GPUVulkanRenderer::make_config(Translator::Config *config) {
 		config->ps_face_chan = state.ps_face_chan;
 		config->ps_face_all_bits = state.ps_face_all_bits;
 	}
+	config->zpass = state.zpass_counts;
 	config->ps_input_count = state.ps_input_count;
 	for (uint32_t i = 0; i < state.ps_input_count; i++) config->ps_input_cntl[i] = state.ps_input_cntl[i];
 }
@@ -921,6 +930,7 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	// Like GPURenderer::draw_triangles
 	bool any_target = state.depth.enabled && (state.depth.write || state.depth.stencil || state.depth.clear || state.depth.stencil_clear);
 	for (int i = 0; i < 8; i++) any_target |= state.targets[i].enabled;
+	any_target |= state.zpass_counts;
 	if (!any_target || !draw.count) return;
 
 	// The front end on the CPU: the triangle records of all instances, in
@@ -1134,6 +1144,17 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	write_buffer(Translator::BINDING_DEPTH, depth ? depth->data.buffer : dummy.buffer, 0, depth ? depth->data.size : dummy.size);
 	write_buffer(Translator::BINDING_DEPTH_OFFSETS, depth ? depth->offset_buffer.buffer : dummy.buffer, 0,
 		depth ? depth->offset_buffer.size : dummy.size);
+	// The occlusion counts of the draw per render backend: two dwords of host memory, added to
+	// zpass_total when the batch is done
+	if (state.zpass_counts) {
+		Allocation counter = allocate_upload(8);
+		((uint32_t *)counter.data)[0] = ((uint32_t *)counter.data)[1] = 0;
+		zpass_pending.push_back((const uint32_t *)counter.data);
+		write_buffer(Translator::BINDING_COUNTERS, counter.buffer, counter.offset, 8);
+	}
+	else {
+		write_buffer(Translator::BINDING_COUNTERS, dummy.buffer, 0, dummy.size);
+	}
 	vk.vkUpdateDescriptorSets(vk.device, write_count, writes, 0, nullptr);
 
 	// Record the draw: the bounding box of every triangle

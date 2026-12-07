@@ -382,6 +382,11 @@ void GPURenderState::read(const uint32_t *regs, GPUWarnings &warnings) {
 		ps_input_cntl[i] = regs[SPI_PS_INPUT_CNTL_0 / 4 + i];
 	}
 
+	// DB_RENDER_CONTROL.PERFECT_ZPASS_COUNTS (15) [R] radeon r600d.h: set by
+	// GX2QueryBegin of an occlusion query, cleared by GX2QueryEnd [RE gx2.rpl
+	// 0x0202bc34, 0x0202bf7c]. Only then the renderers count.
+	zpass_counts = (regs[DB_RENDER_CONTROL / 4] >> 15) & 1;
+
 	// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (1-0); PA_SC_AA_SAMPLE_LOCS_MCTX: x and
 	// y of samples 0-3 (4 bit signed, 1/16 pixel), _8S_WD1_MCTX samples 4-7;
 	// PA_SC_AA_MASK: one byte per quad pixel (ULC, URC, LLC, LRC) [R] R6xx
@@ -416,8 +421,13 @@ void GPURenderState::read(const uint32_t *regs, GPUWarnings &warnings) {
 		width = std::max(width, (int32_t)depth.pitch);
 		height = std::max(height, (int32_t)depth.height);
 	}
-	scissor.x1 = std::min(scissor.x1, width);
-	scissor.y1 = std::min(scissor.y1, height);
+	// An occlusion query counts the samples inside of the scissors without a
+	// surface written too (console, gx2t_pipeline occ_nomask: 256 samples of
+	// a 16x16 target with all channel masks 0)
+	if (!zpass_counts) {
+		scissor.x1 = std::min(scissor.x1, width);
+		scissor.y1 = std::min(scissor.y1, height);
+	}
 }
 
 // SPI_PS_INPUT_CNTL_n selects the parameter by semantic: SEMANTIC (7-0)
@@ -487,4 +497,9 @@ void GPUCompareBackend::flush() {
 void GPUCompareBackend::log_draws(uint32_t count) {
 	reference->log_draws(count);
 	test->log_draws(count);
+}
+
+// The counts of the software renderer, which stays responsible for memory
+uint64_t GPUCompareBackend::zpass_count(int rb) {
+	return reference->zpass_count(rb);
 }

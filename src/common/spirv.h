@@ -116,6 +116,7 @@ public:
 		OpBitFieldInsert = 201,
 		OpBitFieldSExtract = 202,
 		OpBitFieldUExtract = 203,
+		OpAtomicIAdd = 234,
 		OpAtomicAnd = 240,
 		OpAtomicOr = 241,
 		OpAtomicXor = 242,
