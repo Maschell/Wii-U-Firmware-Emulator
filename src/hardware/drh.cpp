@@ -182,9 +182,52 @@ static const int STICK_RANGE = 0x397;
 // Battery level in byte 5 of a report [V]
 static const uint8_t DRC_BATTERY = 0x60;
 
+// Touch screen calibration in the UIC EEPROM of the DRC
+// [RE: vpadbase FUN_02002b7c, VPADBASEGetCalibrationData 020032bc; vpad
+// debug __VPADInitTP 0200853c, VPADCalcTPCalibrationParam 02008324]: eight little
+// endian halfwords at 0x244 and their CRC16 at 0x254 (a copy at 0x153 is
+// used when the CRC does not match). Two screen points in 854x480 units,
+// which vpad scales by 1.4988 and 1.5 to 1280x720, and the raw touch values
+// at these points. vpad mirrors the raw y (0xFFF - y) before it uses it.
+// The emulated GamePad is calibrated at 10 % and 90 % of the screen [V]:
+// the raw values are then about 3.2 per pixel.
+static const int EEPROM_TP_CALIBRATION = 0x244;
+static const int TP_SCREEN_X1 = 85, TP_SCREEN_Y1 = 48; // 127, 72 in pixels
+static const int TP_SCREEN_X2 = 769, TP_SCREEN_Y2 = 432; // 1152, 648 in pixels
+static const int TP_RAW_X1 = 409, TP_RAW_Y1 = 0xFFF - 409;
+static const int TP_RAW_X2 = 3686, TP_RAW_Y2 = 0xFFF - 3686;
+
+// The UIC EEPROM response (5/6, 0x304 bytes): nsysccr caches it and
+// CCRCFGGetCachedEeprom reads the EEPROM from offset 4 of the response
+// [RE: nsysccr CCRCDCPerGetUicEepromEx 0200273c (request 0x1FA), FUN_02003a10,
+// CCRCFGGetCachedEeprom 0200445c]
+static const int UIC_EEPROM_OFFSET = 4;
+
+// Pressure of a touch [V]: vpad ignores a touch below 0x29
+// [RE: vpad debug __VPADReadTP 02008d94]
+static const int TP_PRESSURE = 0x100;
+
 static void write_be16(std::vector<uint8_t> &bytes, size_t offset, uint16_t value) {
 	bytes[offset] = value >> 8;
 	bytes[offset + 1] = value;
+}
+
+static void write_le16(std::vector<uint8_t> &bytes, size_t offset, uint16_t value) {
+	bytes[offset] = value;
+	bytes[offset + 1] = value >> 8;
+}
+
+// CRC16 of the EEPROM blocks: reflected polynomial 0x8408, start value
+// 0xFFFF [RE: nsysccr CCRCDCCalcCRC16 02002eac]
+static uint16_t eeprom_crc16(const uint8_t *data, size_t size) {
+	uint32_t crc = 0xFFFF;
+	for (size_t i = 0; i < size; i++) {
+		crc ^= data[i];
+		for (int bit = 0; bit < 8; bit++) {
+			crc = crc & 1 ? (crc >> 1) ^ 0x8408 : crc >> 1;
+		}
+	}
+	return crc;
 }
 
 static void write_be32(std::vector<uint8_t> &bytes, size_t offset, uint32_t value) {
@@ -368,7 +411,26 @@ bool DRHDevice::process_cdc_request(int target, int service, int method, Bytes &
 	else if (service == 4 && method == 6) {
 		(*response)[0] = DRH_MODE_NORMAL;
 	}
+	else if (service == 5 && method == 6 && target == CDC_DRC0) {
+		*response = uic_eeprom();
+	}
 	return true;
+}
+
+// Response to 5/6: the UIC EEPROM of the DRC. Only the touch screen
+// calibration is filled in, the rest is zero [V].
+DRHDevice::Bytes DRHDevice::uic_eeprom() {
+	Bytes response(0x304);
+	size_t offset = UIC_EEPROM_OFFSET + EEPROM_TP_CALIBRATION;
+	const int values[8] = {
+		TP_SCREEN_X1, TP_SCREEN_Y1, TP_SCREEN_X2, TP_SCREEN_Y2,
+		TP_RAW_X1, TP_RAW_Y1, TP_RAW_X2, TP_RAW_Y2
+	};
+	for (int i = 0; i < 8; i++) {
+		write_le16(response, offset + i * 2, values[i]);
+	}
+	write_le16(response, offset + 16, eeprom_crc16(&response[offset], 16));
+	return response;
 }
 
 // Response to 0/0: the running and the activated firmware version. IOS-PAD
@@ -439,7 +501,7 @@ void DRHDevice::press(uint32_t buttons) {
 //   5      battery
 //   6..13  sticks: left x, left y, right x, right y, little endian
 //   15..   accelerometer, gyroscope, magnetometer
-//   36..75 touch screen, 10 samples of 4 bytes
+//   36..75 touch screen, 10 samples of 4 bytes (see touch_samples)
 //   80     bits 5-7: VPADStatus.hold bits 16-18
 //
 // Everything that is not listed is zero [V].
@@ -469,5 +531,42 @@ DRHDevice::Bytes DRHDevice::input_report() {
 		report[7 + i * 2] = raw >> 8;
 	}
 	report[80] = ((state.buttons >> 16) & 7) << 5;
+	if (state.touch) {
+		touch_samples(state.touch_x, state.touch_y, &report[36]);
+	}
 	return report;
+}
+
+// Touch samples of a report [RE: vpadbase FUN_0200371c, vpad debug __TPFilter
+// 020080b0, __VPADReadTP 02008d94]: sample n is x bits 0-7, x bits 8-11 in
+// the low nibble of the next byte, then y the same way. Bit 7 of the second
+// and the fourth byte mark the sample as touched; vpad reports a touch when
+// at least 7 of the 10 samples are. Bits 4-6 of these bytes in samples 0
+// and 1 are the 12 bit pressure (bits 0-2, 3-5, 6-8, 9-11). Every sample
+// gets the same position.
+void DRHDevice::touch_samples(float x, float y, uint8_t *samples) {
+	// The inverse of the calibration in uic_eeprom, with the screen points
+	// as vpad scales them
+	float screen_x1 = (int)(TP_SCREEN_X1 * 1.4988f), screen_x2 = (int)(TP_SCREEN_X2 * 1.4988f);
+	float screen_y1 = (int)(TP_SCREEN_Y1 * 1.5f), screen_y2 = (int)(TP_SCREEN_Y2 * 1.5f);
+	float mirrored_y1 = 0xFFF - TP_RAW_Y1, mirrored_y2 = 0xFFF - TP_RAW_Y2;
+
+	float pixel_x = std::max(0.0f, std::min(1.0f, x)) * 1280;
+	float pixel_y = std::max(0.0f, std::min(1.0f, y)) * 720;
+	float raw_x = TP_RAW_X1 + (pixel_x - screen_x1) * (TP_RAW_X2 - TP_RAW_X1) / (screen_x2 - screen_x1);
+	float raw_y = 0xFFF - (mirrored_y1 + (pixel_y - screen_y1) * (mirrored_y2 - mirrored_y1) / (screen_y2 - screen_y1));
+	int value_x = std::max(0, std::min(0xFFF, (int)(raw_x + 0.5f)));
+	int value_y = std::max(0, std::min(0xFFF, (int)(raw_y + 0.5f)));
+
+	for (int i = 0; i < 10; i++) {
+		uint8_t *sample = samples + i * 4;
+		sample[0] = value_x;
+		sample[1] = 0x80 | (value_x >> 8);
+		sample[2] = value_y;
+		sample[3] = 0x80 | (value_y >> 8);
+	}
+	samples[1] |= (TP_PRESSURE & 7) << 4;
+	samples[3] |= ((TP_PRESSURE >> 3) & 7) << 4;
+	samples[5] |= ((TP_PRESSURE >> 6) & 7) << 4;
+	samples[7] |= ((TP_PRESSURE >> 9) & 7) << 4;
 }

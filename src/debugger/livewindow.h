@@ -14,7 +14,8 @@ class DRHDevice;
 // observes, like the scanout dumps: the pictures come from ScanoutCapture,
 // which reads the scanout surfaces of the display controllers. The keyboard
 // drives the emulated GamePad through the DRH (the same input as the
-// debugger's pad command) while the window has the focus.
+// debugger's pad command) while the window has the focus; the left mouse
+// button on the GamePad picture touches its screen.
 //
 // The window runs on its own thread, so it keeps updating while the
 // emulator is paused in the debugger. Closing it does not stop the emulator.

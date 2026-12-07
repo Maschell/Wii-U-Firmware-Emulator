@@ -73,6 +73,25 @@ static void update_input(WindowState *state, uint32_t keys) {
 	state->drh->set_input(input);
 }
 
+// The left mouse button on the GamePad half of the window touches the
+// GamePad screen at that position
+static void update_touch(HWND hwnd, WindowState *state, LPARAM lparam, bool down) {
+	RECT client;
+	GetClientRect(hwnd, &client);
+	int half = client.right / 2;
+	int width = client.right - half;
+
+	DRCInput input = state->drh->input();
+	input.touch = down;
+	if (down && width > 0 && client.bottom > 0) {
+		int x = (short)LOWORD(lparam) - half;
+		int y = (short)HIWORD(lparam);
+		input.touch_x = (x + 0.5f) / width;
+		input.touch_y = (y + 0.5f) / client.bottom;
+	}
+	state->drh->set_input(input);
+}
+
 static void paint(HWND hwnd, WindowState *state) {
 	PAINTSTRUCT ps;
 	HDC dc = BeginPaint(hwnd, &ps);
@@ -136,6 +155,36 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 				update_input(state, keys);
 				return 0;
 			}
+			break;
+
+		case WM_LBUTTONDOWN:
+			if (state) {
+				RECT client;
+				GetClientRect(hwnd, &client);
+				if ((short)LOWORD(lparam) >= client.right / 2) {
+					SetCapture(hwnd);
+					update_touch(hwnd, state, lparam, true);
+				}
+				return 0;
+			}
+			break;
+
+		case WM_MOUSEMOVE:
+			if (state && GetCapture() == hwnd) {
+				update_touch(hwnd, state, lparam, true);
+				return 0;
+			}
+			break;
+
+		case WM_LBUTTONUP:
+			if (state && GetCapture() == hwnd) {
+				ReleaseCapture();
+				return 0;
+			}
+			break;
+
+		case WM_CAPTURECHANGED:
+			if (state) update_touch(hwnd, state, lparam, false);
 			break;
 
 		case WM_KILLFOCUS:
@@ -256,6 +305,9 @@ void LiveWindow::run() {
 	}
 
 	update_input(&state, 0);
+	DRCInput input = drh->input();
+	input.touch = false;
+	drh->set_input(input);
 	handle = nullptr;
 	running = false;
 #endif

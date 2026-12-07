@@ -22,6 +22,11 @@ struct DRCInput {
 
 	// Left x, left y, right x, right y, from -1 to 1 (up and right positive)
 	float sticks[4];
+
+	// Touch screen: touched, and the position from 0 to 1 (left to right, top
+	// to bottom of the GamePad screen)
+	bool touch;
+	float touch_x, touch_y;
 };
 
 
@@ -73,8 +78,10 @@ private:
 	Bytes firmware_version(int target);
 	Bytes system_info(int target);
 	Bytes station_list();
+	Bytes uic_eeprom();
 
 	Bytes input_report();
+	static void touch_samples(float x, float y, uint8_t *samples);
 
 	std::deque<Bytes> cdc_messages;
 

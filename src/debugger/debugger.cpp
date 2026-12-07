@@ -101,6 +101,7 @@ const char *HELP_TEXT =
 	"                                       // plus minus home lstick rstick tv\n"
 	"                                       // press: 0.1 s, release all: everything\n"
 	"    pad stick l/r <x> <y>              // -1 to 1, up and right positive\n"
+	"    pad touch [<x> <y>]                // 0 to 1 from the top left; no position: release\n"
 	"    button power/eject                 // short press of a console button\n"
 	"\n"
 	"IOSU:\n"
@@ -1307,6 +1308,8 @@ void Debugger::pad(ArgParser *args) {
 		Sys::out->write("buttons:%s\n", held.empty() ? std::string(" none") : held);
 		Sys::out->write("left stick: %f %f\n", input.sticks[0], input.sticks[1]);
 		Sys::out->write("right stick: %f %f\n", input.sticks[2], input.sticks[3]);
+		if (input.touch) Sys::out->write("touch: %f %f\n", input.touch_x, input.touch_y);
+		else Sys::out->write("touch: none\n");
 		return;
 	}
 
@@ -1335,6 +1338,18 @@ void Debugger::pad(ArgParser *args) {
 		int index = stick == "l" ? 0 : 2;
 		input.sticks[index] = x;
 		input.sticks[index + 1] = y;
+	}
+	else if (action == "touch") {
+		if (args->eof()) input.touch = false;
+		else {
+			float x, y;
+			if (!parse_float(args, &x)) return;
+			if (!parse_float(args, &y)) return;
+			if (!args->finish()) return;
+			input.touch = true;
+			input.touch_x = x;
+			input.touch_y = y;
+		}
 	}
 	else {
 		Sys::out->write("Unknown pad command: %s\n", action);
