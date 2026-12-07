@@ -37,35 +37,87 @@ public:
 		// system, meaning not checked
 		D1GRPH_SWAP_CNTL = 0x10C,
 		D1GRPH_PRIMARY_SURFACE_ADDRESS = 0x110,
-		// rv770d.h: D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH 0x6914, D2 0x6114 [R].
-		// OSScreen writes 0 here before each flip [RE: osscreen.md]
+		// rv770d.h: D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH 0x6914, D2 0x6114 [R]:
+		// offset 0x114 in the range of the other DC (GPUController::
+		// dc_register). OSScreen writes 0 here before each flip
+		// [RE: osscreen.md]
 		D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH = 0x114,
 		D1GRPH_SECONDARY_SURFACE_ADDRESS = 0x118,
+		// 0x691C / 0x611C, other DC like the primary [R], dc_set_buffer
+		// 0x1A47 [RE]
+		D1GRPH_SECONDARY_SURFACE_ADDRESS_HIGH = 0x11C,
 		// [R] WiiUPluginLoaderBackend source/utils/dc.h (0x1848, 0x184D, 0x184E)
 		D1GRPH_PITCH = 0x120,
 		D1GRPH_X_END = 0x134,
 		D1GRPH_Y_END = 0x138,
+		// radeon D1GRPH_UPDATE [R]: dc.rpl dc_grph_wait_update polls bit 0
+		// (update pending) until it is clear [RE]
+		D1GRPH_UPDATE = 0x144,
 		D1GRPH_DFQ_CONTROL = 0x150,
 		D1GRPH_DFQ_STATUS = 0x154,
 
-		// Overlay
+		// Overlay. Layout of the writes in dc.rpl dc_cfg_overlay (020039c4,
+		// index 0x1860 + n) [RE], names after radeon
+		// r600 D1OVL_* [R]
 		D1OVL_ENABLE = 0x180,
-		D1OVL_CONTROL1 = 0x184,
+		D1OVL_CONTROL1 = 0x184, // same fields as D1GRPH_CONTROL [RE]
+		D1OVL_CONTROL2 = 0x188,
 		D1OVL_SURFACE_ADDRESS = 0x190,
+		// 0x6994 / 0x6194, in the range of the other DC like
+		// D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH [R], dc_set_buffer 0x1A65 [RE]
+		D1OVL_SURFACE_ADDRESS_HIGH = 0x194,
 		D1OVL_PITCH = 0x198, // [R] dc.h 0x1866
+		D1OVL_SURFACE_OFFSET_X = 0x19C,
+		D1OVL_SURFACE_OFFSET_Y = 0x1A0,
+		D1OVL_START = 0x1A4,
+		D1OVL_END = 0x1A8, // width << 16 | height [RE]
+		// Bit 16 lock, bit 0 pending: dc_ovl_wait_update polls bit 0 [RE]
+		D1OVL_UPDATE = 0x1AC,
+		// dc_cfg_overlay writes the control twice and waits for status bit 8,
+		// then writes the status: same handshake as D1GRPH_DFQ_* [RE]
+		D1OVL_DFQ_CONTROL = 0x1B4,
+		D1OVL_DFQ_STATUS = 0x1B8,
+
+		// Blending of the two planes. dc_gfx_set_alpha writes the graphics
+		// alpha A to 0x304 and 255 - A to 0x308, dc_cfg_overlay writes 2 to
+		// 0x30C [RE]. The names are ours [V]: radeon only has D1OVL_ALPHA and
+		// D1OVL_ALPHA_CONTROL, at other offsets.
+		D1GRPH_ALPHA = 0x304,
+		D1OVL_ALPHA = 0x308,
+		D1OVL_ALPHA_CONTROL = 0x30C,
+
+		// radeon D1MODE_VIEWPORT_START / _SIZE 0x6580 / 0x6584 [R]:
+		// x << 16 | y and width << 16 | height of the part of the planes
+		// that is scanned out (dc_setup_viewport, dc_scale_apply_scaling
+		// [RE]). With TV decimation GX2 renders 640x360 into the 1280x720
+		// planes and the scaler enlarges it (gx2 SetTVBuffer [RE])
+		D1MODE_VIEWPORT_START = 0x580,
+		D1MODE_VIEWPORT_SIZE = 0x584,
 
 		DC_LUT_PWL_DATA = 0x490,
 		DC_LUT_AUTOFILL = 0x4A0
 	};
 
-	// Primary graphics surface that is scanned out
+	// Primary graphics surface that is scanned out: the part at x, y with
+	// width x height (the viewport)
 	struct Surface {
 		uint32_t address;
+		uint32_t x;
+		uint32_t y;
 		uint32_t pitch; // in pixels
 		uint32_t width;
 		uint32_t height;
-		uint32_t control; // D1GRPH_CONTROL
+		uint32_t control; // D1GRPH_CONTROL / D1OVL_CONTROL1
 		bool enabled;
+	};
+
+	// Both planes of a display and how they are blended
+	struct View {
+		Surface graphics;
+		Surface overlay;
+		uint32_t graphics_alpha; // D1GRPH_ALPHA
+		uint32_t overlay_alpha; // D1OVL_ALPHA
+		uint32_t alpha_control; // D1OVL_ALPHA_CONTROL
 	};
 	
 	DCController(const char *name);
@@ -76,6 +128,8 @@ public:
 	void write(uint32_t addr, uint32_t value);
 
 	Surface surface();
+	Surface overlay();
+	View view();
 
 	uint32_t crtc_interrupt_control;
 
@@ -88,15 +142,31 @@ private:
 	uint32_t grph_primary_surface_addr;
 	uint32_t grph_primary_surface_addr_high;
 	uint32_t grph_secondary_surface_addr;
+	uint32_t grph_secondary_surface_addr_high;
 	uint32_t grph_dfq_status;
 	uint32_t grph_pitch;
 	uint32_t grph_x_end;
 	uint32_t grph_y_end;
+	uint32_t grph_update;
+	uint32_t grph_alpha;
 
 	uint32_t ovl_enable;
 	uint32_t ovl_control1;
+	uint32_t ovl_control2;
 	uint32_t ovl_surface_addr;
+	uint32_t ovl_surface_addr_high;
 	uint32_t ovl_pitch;
+	uint32_t ovl_offset_x;
+	uint32_t ovl_offset_y;
+	uint32_t ovl_start;
+	uint32_t ovl_end;
+	uint32_t ovl_update;
+	uint32_t ovl_dfq_status;
+	uint32_t ovl_alpha;
+	uint32_t ovl_alpha_control;
+
+	uint32_t viewport_start;
+	uint32_t viewport_size;
 
 	uint32_t lut_autofill;
 };
@@ -647,8 +717,8 @@ public:
 	
 	bool check_interrupts();
 
-	// Scanout surface of screen 0 (TV, DC0) or 1 (DRC, DC1)
-	DCController::Surface scanout_surface(int screen);
+	// Scanout planes of screen 0 (TV, DC0) or 1 (DRC, DC1)
+	DCController::View scanout_view(int screen);
 
 	// Surface addressing as set by GB_TILING_CONFIG
 	GPUTiling tiling_info();
@@ -659,6 +729,7 @@ public:
 private:
 	void trigger_irq(uint32_t type, uint32_t data1, uint32_t data2, uint32_t data3);
 	void publish_view();
+	void dc_register(uint32_t addr, DCController **dc, uint32_t *offset);
 	void check_config_reg(uint32_t addr, const char *access);
 	bool uses_pm4(uint32_t addr, bool write);
 
@@ -688,7 +759,7 @@ private:
 	// on every GPU register access and kept the main thread (status line,
 	// scanout poll) waiting for seconds.
 	std::mutex view_lock;
-	DCController::Surface view_surfaces[2] = {};
+	DCController::View views[2] = {};
 	GPUTiling view_tiling;
 
 	uint32_t ih_rb_cntl;

@@ -34,6 +34,7 @@ Options::Options() {
 	timeCoupling = true;
 	coldbootTitleId = 0;
 	idleSkip = false;
+	nsslIgnoreClientPki = false;
 }
 
 bool Options::parse(int argc, const char *argv[]) {
@@ -84,8 +85,12 @@ bool Options::parse(int argc, const char *argv[]) {
 			else return false;
 		}
 		else if (strcmp(arg, "--idle-skip") == 0) idleSkip = true;
+		else if (strcmp(arg, "--nssl-ignore-client-pki") == 0) nsslIgnoreClientPki = true;
 		else if (strcmp(arg, "--otp") == 0 && hasValue) {
 			otpFile = argv[++i];
+		}
+		else if (strcmp(arg, "--hdmi-edid") == 0 && hasValue) {
+			hdmiEdidFile = argv[++i];
 		}
 		else if (strcmp(arg, "--replace-rpx") == 0 && hasValue) {
 			std::string value = argv[++i];
@@ -111,6 +116,9 @@ bool Options::parse(int argc, const char *argv[]) {
 
 	if (otpFile.empty()) {
 		otpFile = consoleFile("otp.bin");
+	}
+	if (hdmiEdidFile.empty() && FileUtils::exists(consoleFile("hdmi_edid.bin"))) {
+		hdmiEdidFile = consoleFile("hdmi_edid.bin");
 	}
 	if (logDir.empty()) {
 		logDir = "logs";
@@ -180,6 +188,9 @@ void Options::printUsage(const char *program) {
 		"    --rtc-power-loss       the RTC lost its battery power before this power\n"
 		"                           on (boot0 then loads boot1 from the SD card)\n"
 		"    --otp <file>           the console's OTP (default <console>/otp.bin)\n"
+		"    --hdmi-edid <file>     connect a TV to HDMI that has this EDID (128\n"
+		"                           bytes per block; default <console>/hdmi_edid.bin\n"
+		"                           if it exists, otherwise no TV is connected)\n"
 		"    --timing <mode>        accurate (default): the PPC runs 20 instructions\n"
 		"                           per time base tick as measured on the console;\n"
 		"                           fast: 10, faster runs, the PPC looks slower to\n"
@@ -196,7 +207,11 @@ void Options::printUsage(const char *program) {
 		"                           debug aid (HLE): IOS-MCP boots this title instead\n"
 		"                           of default_title_id of system.xml; menu and hs\n"
 		"                           keep the region of system.xml, a title id has 16\n"
-		"                           hex digits (0005001010040200 or 00050010-10040200)\n",
+		"                           hex digits (0005001010040200 or 00050010-10040200)\n"
+		"    --nssl-ignore-client-pki\n"
+		"                           debug aid (HLE): IOS-NSEC reports success when NSSL\n"
+		"                           SetClientPKI fails (console set up without dumps,\n"
+		"                           wrong SSL key in the OTP)\n",
 		std::string(program)
 	);
 }

@@ -4,6 +4,7 @@
 #include "common/buffer.h"
 
 #include <atomic>
+#include <string>
 #include <vector>
 
 #include <cstdint>
@@ -47,19 +48,35 @@ private:
 };
 
 
+// The HDMI transmitter (Panasonic MN864718 [R: WiiUBrew Motherboard]) on
+// the PPC I2C bus. Slave 0x38: status and interrupts, 0x3D: commands
+// (DDC), 0x3E: the buffer that a DDC read fills. edid_path: the EDID of the
+// connected TV (empty = no TV).
 class HDMIController : public I2CDevice {
 public:
+	HDMIController(const std::string &edid_path);
+
 	void reset();
-	
+
 	void write(int slave, Buffer data);
 	void read(int slave, uint8_t *data, size_t size);
-	
+
 	bool check_interrupts();
-	
+
 private:
+	void read_value(int slave, uint8_t *data, size_t size);
+	void write_command(uint8_t reg, const uint8_t *values, size_t size);
+	void ddc_read();
+	uint8_t interrupt_summary();
+
+	Buffer edid;
+
 	uint8_t data;
-	
 	uint8_t interrupt_info[7];
+
+	uint8_t command[0x10]; // 0x3D:0x80-0x8F
+	uint8_t ddc_buffer[0x100];
+	uint8_t ddc_offset;
 };
 
 

@@ -248,7 +248,11 @@ GPIOLatte::GPIOLatte(HDMIController *hdmi) {
 void GPIOLatte::reset() {}
 
 uint32_t GPIOLatte::read() {
-	return hdmi->check_interrupts() << 4;
+	// The HDMI interrupt line (pin 4) is active low [V]: IOSU leaves
+	// INTLVL bit 4 at 0 (interrupt while the pin is low) and its handler
+	// then reads the interrupt summary 0x38:0x90. With an active high
+	// line the handler only ran while nothing was pending.
+	return hdmi->check_interrupts() ? 0 : 1 << 4;
 }
 
 void GPIOLatte::write(int pin, bool state) {

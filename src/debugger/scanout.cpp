@@ -45,8 +45,10 @@ bool ScanoutCapture::capture(const DCController::Surface &surface, std::vector<u
 		*error = "D1GRPH_X_END/Y_END are not set";
 		return false;
 	}
-	if (!surface.pitch || surface.width > surface.pitch || surface.width > 0x2000 || surface.height > 0x2000) {
-		*error = StringUtils::format("invalid size %ix%i, pitch %i", surface.width, surface.height, surface.pitch);
+	if (!surface.pitch || surface.x + surface.width > surface.pitch || surface.width > 0x2000 || surface.y + surface.height > 0x2000) {
+		*error = StringUtils::format(
+			"invalid size %ix%i at %i, %i, pitch %i", surface.width, surface.height, surface.x, surface.y, surface.pitch
+		);
 		return false;
 	}
 
@@ -58,8 +60,8 @@ bool ScanoutCapture::capture(const DCController::Surface &surface, std::vector<u
 		uint32_t rowBytes = surface.pitch * 4;
 		std::vector<uint8_t> row(rowBytes);
 		for (uint32_t y = 0; y < surface.height; y++) {
-			physmem->read(surface.address + y * rowBytes, row.data(), rowBytes);
-			for (uint32_t x = 0; x < surface.width; x++) {
+			physmem->read(surface.address + (surface.y + y) * rowBytes, row.data(), rowBytes);
+			for (uint32_t x = surface.x; x < surface.x + surface.width; x++) {
 				*out++ = row[x * 4];
 				*out++ = row[x * 4 + 1];
 				*out++ = row[x * 4 + 2];
@@ -74,7 +76,7 @@ bool ScanoutCapture::capture(const DCController::Surface &surface, std::vector<u
 	GPUTiling::Surface tiled;
 	tiled.base = surface.address;
 	tiled.pitch = surface.pitch;
-	tiled.height = (surface.height + 63) & ~63;
+	tiled.height = (surface.y + surface.height + 63) & ~63;
 	tiled.bpp = 32;
 	tiled.tile_mode = mode;
 	tiled.tile_type = GPUTiling::TILE_DISPLAYABLE;
@@ -85,7 +87,7 @@ bool ScanoutCapture::capture(const DCController::Surface &surface, std::vector<u
 	physmem->read(start, image.data(), size);
 	for (uint32_t y = 0; y < surface.height; y++) {
 		for (uint32_t x = 0; x < surface.width; x++) {
-			uint32_t offset = tiling.address(tiled, x, y) - start;
+			uint32_t offset = tiling.address(tiled, surface.x + x, surface.y + y) - start;
 			if (offset + 4 > size) {
 				*error = StringUtils::format("tiled address outside of the surface at %i, %i", x, y);
 				return false;
@@ -98,31 +100,90 @@ bool ScanoutCapture::capture(const DCController::Surface &surface, std::vector<u
 	return true;
 }
 
-bool ScanoutCapture::capture_screen(int screen, std::vector<uint8_t> *rgb, uint32_t *width, uint32_t *height, std::string *error) {
-	DCController::Surface surface = gpu->scanout_surface(screen);
-	if (!capture(surface, rgb, error)) return false;
-	*width = surface.width;
-	*height = surface.height;
+// Graphics and overlay plane of one display. A plane counts if it is
+// enabled (D1GRPH_ENABLE / D1OVL_ENABLE bit 0) and can be read. With both,
+// the picture is the blend of D1OVL_ALPHA_CONTROL mode 2, the only one
+// dc.rpl sets: dc_gfx_set_alpha gives the graphics alpha A and the overlay
+// 255 - A, we take out = (graphics * A + overlay * (255 - A)) / 255 [V].
+bool ScanoutCapture::capture_view(const DCController::View &view, std::vector<uint8_t> *rgb, uint32_t *width, uint32_t *height, std::string *error) {
+	std::vector<uint8_t> graphics, overlay;
+	std::string graphicsError = "disabled", overlayError = "disabled";
+	bool hasGraphics = view.graphics.enabled && capture(view.graphics, &graphics, &graphicsError);
+	bool hasOverlay = view.overlay.enabled && capture(view.overlay, &overlay, &overlayError);
+
+	if (!hasGraphics && !hasOverlay) {
+		*error = "graphics: " + graphicsError + ", overlay: " + overlayError;
+		return false;
+	}
+	if (!hasOverlay) {
+		*rgb = std::move(graphics);
+		*width = view.graphics.width;
+		*height = view.graphics.height;
+		return true;
+	}
+	if (!hasGraphics) {
+		*rgb = std::move(overlay);
+		*width = view.overlay.width;
+		*height = view.overlay.height;
+		return true;
+	}
+
+	if (view.graphics.width != view.overlay.width || view.graphics.height != view.overlay.height) {
+		*error = StringUtils::format(
+			"graphics %ix%i and overlay %ix%i differ in size",
+			view.graphics.width, view.graphics.height, view.overlay.width, view.overlay.height
+		);
+		return false;
+	}
+	if ((view.alpha_control & 3) != 2) {
+		*error = StringUtils::format("unknown D1OVL_ALPHA_CONTROL 0x%08X", view.alpha_control);
+		return false;
+	}
+	uint32_t ga = view.graphics_alpha & 0xFF;
+	uint32_t oa = view.overlay_alpha & 0xFF;
+	rgb->resize(graphics.size());
+	for (size_t i = 0; i < graphics.size(); i++) {
+		uint32_t value = (graphics[i] * ga + overlay[i] * oa) / 255;
+		(*rgb)[i] = value > 255 ? 255 : value;
+	}
+	*width = view.graphics.width;
+	*height = view.graphics.height;
 	return true;
 }
 
-bool ScanoutCapture::screenshot(int screen, const std::string &path, std::string *message) {
-	DCController::Surface surface = gpu->scanout_surface(screen);
+bool ScanoutCapture::capture_screen(int screen, std::vector<uint8_t> *rgb, uint32_t *width, uint32_t *height, std::string *error) {
+	return capture_view(gpu->scanout_view(screen), rgb, width, height, error);
+}
 
-	std::string info = StringUtils::format(
-		"%s: %ix%i, pitch %i, address 0x%08X%s, control 0x%08X (array mode %i%s)",
-		std::string(SCREEN_NAMES[screen]), surface.width, surface.height, surface.pitch, surface.address,
+static std::string plane_info(const char *name, const DCController::Surface &surface) {
+	return StringUtils::format(
+		"%s %ix%i at %i, %i, pitch %i, address 0x%08X%s, control 0x%08X (array mode %i%s)",
+		std::string(name), surface.width, surface.height, surface.x, surface.y, surface.pitch, surface.address,
 		std::string(surface.enabled ? "" : " (disabled)"), surface.control, array_mode(surface.control),
 		std::string(array_mode(surface.control) > 1 ? ", tiled" : "")
 	);
+}
+
+bool ScanoutCapture::screenshot(int screen, const std::string &path, std::string *message) {
+	DCController::View view = gpu->scanout_view(screen);
+
+	std::string info = std::string(SCREEN_NAMES[screen]) + ": " + plane_info("graphics", view.graphics);
+	if (view.overlay.enabled) {
+		info += "; " + plane_info("overlay", view.overlay);
+		info += StringUtils::format(
+			"; alpha 0x%X / 0x%X, control 0x%X",
+			view.graphics_alpha, view.overlay_alpha, view.alpha_control
+		);
+	}
 
 	std::vector<uint8_t> rgb;
+	uint32_t width, height;
 	std::string error;
-	if (!capture(surface, &rgb, &error)) {
+	if (!capture_view(view, &rgb, &width, &height, &error)) {
 		*message = info + ": " + error;
 		return false;
 	}
-	if (!PNG::write(path, surface.width, surface.height, rgb)) {
+	if (!PNG::write(path, width, height, rgb)) {
 		*message = info + ": failed to write " + path;
 		return false;
 	}
@@ -143,12 +204,13 @@ void ScanoutCapture::poll() {
 }
 
 void ScanoutCapture::dump(int screen) {
-	DCController::Surface surface = gpu->scanout_surface(screen);
-	if (!surface.address) return;
+	DCController::View view = gpu->scanout_view(screen);
+	if (!view.graphics.address && !view.overlay.address) return;
 
 	std::vector<uint8_t> rgb;
+	uint32_t width, height;
 	std::string error;
-	if (!capture(surface, &rgb, &error)) {
+	if (!capture_view(view, &rgb, &width, &height, &error)) {
 		if (error != lastError[screen]) {
 			Logger::warning("Scanout %s: %s", std::string(SCREEN_NAMES[screen]), error);
 			lastError[screen] = error;
@@ -169,11 +231,11 @@ void ScanoutCapture::dump(int screen) {
 	std::string path = StringUtils::format(
 		"%s/%s_%03i.png", dir, std::string(SCREEN_NAMES[screen]), dumpCount[screen]
 	);
-	if (PNG::write(path, surface.width, surface.height, rgb)) {
+	if (PNG::write(path, width, height, rgb)) {
 		Logger::info(
-			"Scanout %s: %ix%i, pitch %i, address 0x%08X, control 0x%08X -> %s",
-			std::string(SCREEN_NAMES[screen]), surface.width, surface.height,
-			surface.pitch, surface.address, surface.control, path
+			"Scanout %s: %s%s -> %s", std::string(SCREEN_NAMES[screen]),
+			plane_info("graphics", view.graphics),
+			view.overlay.enabled ? "; " + plane_info("overlay", view.overlay) : std::string(), path
 		);
 		dumpCount[screen]++;
 	}

@@ -27,6 +27,7 @@ public:
 private:
 	void replaceLoadFile();
 	void overrideColdbootTitle();
+	void ignoreClientPkiError();
 
 	// Helpers: write into the virtual memory of the current ARM process.
 	// The typed version writes big endian (like the guest), the buffer
@@ -39,6 +40,7 @@ private:
 
 	bool replaceRpx;
 	bool coldboot;
+	bool nsslClientPki;
 	bool active;
 
 	// --replace-rpx: the file, read again whenever the loader starts at pos 0

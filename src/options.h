@@ -90,6 +90,10 @@ public:
 	// otp.bin in consoleDir.
 	std::string otpFile;
 
+	// EDID of the TV on the HDMI port (empty = no TV connected). Default:
+	// hdmi_edid.bin in consoleDir if it exists.
+	std::string hdmiEdidFile;
+
 	// Folder for the guest logs (iosu.txt, syslog.txt, coslog.txt, ...) and
 	// the scanout dumps. Default: logs, or <consoleDir>/logs if --console
 	// was given, so that several consoles can run at the same time.
@@ -110,4 +114,8 @@ public:
 	// --idle-skip: debug aid (HLE), an idle PPC core skips most of its calls
 	// of KeProcYieldCore in the retail 5.5.x kernel (PPCHacks, src/hacks)
 	bool idleSkip;
+
+	// --nssl-ignore-client-pki: debug aid (HLE), IOS-NSEC reports success when
+	// NSSL SetClientPKI fails (ARMHacks::ignoreClientPkiError, src/hacks)
+	bool nsslIgnoreClientPki;
 };

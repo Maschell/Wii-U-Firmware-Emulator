@@ -21,13 +21,25 @@ static const uint32_t MCP_READ_DEFAULT_TITLE_2 = 0x0502D3A0;
 static const uint32_t MCP_DEFAULT_TITLE_ID = 0x050B817C;
 
 
+// IOS_ResourceReply syscall stub (0x49) of IOS-NSEC, ARM code, and the
+// instruction there (udf for syscall 0x49), see ignoreClientPkiError
+static const uint32_t NSEC_RESOURCE_REPLY = 0xE108EC4C;
+static const uint32_t NSEC_RESOURCE_REPLY_INSTR = 0xE7F049F0;
+
+// Error of the /dev/nsec/nssl ioctl 3 (SetClientPKI) when the client
+// certificate cannot be set up ([RE] debugger, IOSU 5.5.x)
+static const uint32_t NSSL_SET_CLIENT_PKI = 3;
+static const uint32_t NSSL_CLIENT_PKI_ERROR = 0xFFD7FFD9;
+
+
 ARMHacks::ARMHacks(Emulator *emulator, ARMProcessor *cpu) :
 	emulator(emulator),
 	cpu(cpu)
 {
 	replaceRpx = !emulator->options.replaceRpxFile.empty();
 	coldboot = !emulator->options.coldbootTitle.empty();
-	active = replaceRpx || coldboot;
+	nsslClientPki = emulator->options.nsslIgnoreClientPki;
+	active = replaceRpx || coldboot || nsslClientPki;
 }
 
 bool ARMHacks::writeVirtual(uint32_t vaddr, const void *data, size_t size) {
@@ -72,7 +84,12 @@ template bool ARMHacks::writeVirtual<uint64_t>(uint32_t, uint64_t);
 void ARMHacks::check() {
 	ARMCore &core = cpu->core;
 	uint32_t pc = core.regs[ARMCore::PC];
-	if (!core.isThumb()) return;
+	if (!core.isThumb()) {
+		if (pc == NSEC_RESOURCE_REPLY && nsslClientPki) {
+			ignoreClientPkiError();
+		}
+		return;
+	}
 
 	if (pc == MCP_LOAD_FILE && replaceRpx) {
 		replaceLoadFile();
@@ -140,6 +157,38 @@ void ARMHacks::replaceLoadFile() {
 	core.regs[ARMCore::R0] = size;
 	core.setThumb(lr & 1);
 	core.regs[ARMCore::PC] = lr & ~1;
+}
+
+// [HACK] Debug aid (HLE), only active with
+// --nssl-ignore-client-pki: a console set up without dumps has no working
+// NSSL client certificate (wrong SSL key in the OTP), so the /dev/nsec/nssl
+// ioctl 3 (SetClientPKI) fails with 0xFFD7FFD9, NIM's EC library does not
+// initialize and the Wii U Menu hangs before its first title switch.
+// This turns exactly that reply into
+// success; the context then has no client certificate. [RE] (debugger,
+// IOSU 5.5.x): IOS-NSEC replies through its IOS_ResourceReply stub at
+// 0xE108EC4C (ARM) with the request message in R0 and the result in R1. The
+// message has the command at 0x00 (6 = ioctl), the ioctl number at 0x24 and
+// the input length at 0x2C (8: context handle, certificate id).
+void ARMHacks::ignoreClientPkiError() {
+	ARMCore &core = cpu->core;
+	PhysicalMemory *physmem = &emulator->physmem;
+
+	if (core.regs[ARMCore::R1] != NSSL_CLIENT_PKI_ERROR) return;
+
+	uint32_t code = NSEC_RESOURCE_REPLY;
+	if (!cpu->mmu.translate(&code, MemoryAccess::DataRead, true)) return;
+	if (physmem->read<uint32_t>(code) != NSEC_RESOURCE_REPLY_INSTR) return;
+
+	uint32_t msg = core.regs[ARMCore::R0];
+	if (!cpu->mmu.translate(&msg, MemoryAccess::DataRead, true)) return;
+	uint32_t command = physmem->read<uint32_t>(msg);
+	uint32_t request = physmem->read<uint32_t>(msg + 0x24);
+	uint32_t length = physmem->read<uint32_t>(msg + 0x2C);
+	if (command != 6 || request != NSSL_SET_CLIENT_PKI || length != 8) return;
+
+	core.regs[ARMCore::R1] = 0;
+	Logger::info("--nssl-ignore-client-pki: NSSL SetClientPKI error 0x%08X replaced by success", NSSL_CLIENT_PKI_ERROR);
 }
 
 // [HACK] Debug aid (HLE), only active with

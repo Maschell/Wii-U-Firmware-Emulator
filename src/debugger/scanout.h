@@ -12,9 +12,9 @@
 class PhysicalMemory;
 
 
-// Captures the scanout surfaces of the display controllers (TV = DC0,
-// DRC = DC1) as PNG files. It only observes: the surface comes from the DC
-// registers and is read from physical memory.
+// Captures the scanout of the display controllers (TV = DC0, DRC = DC1),
+// graphics and overlay plane blended, as PNG files. It only observes: the
+// planes come from the DC registers and are read from physical memory.
 //
 // Only 32 bpp surfaces are supported. OSScreen writes each pixel as one
 // big-endian 32-bit word 0xRRGGBBXX, so the bytes in memory are R, G, B, X
@@ -41,6 +41,7 @@ public:
 
 private:
 	bool capture(const DCController::Surface &surface, std::vector<uint8_t> *rgb, std::string *error);
+	bool capture_view(const DCController::View &view, std::vector<uint8_t> *rgb, uint32_t *width, uint32_t *height, std::string *error);
 	void dump(int screen);
 
 	PhysicalMemory *physmem;

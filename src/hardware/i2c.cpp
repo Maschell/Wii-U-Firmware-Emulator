@@ -1,5 +1,7 @@
 
 #include "hardware/i2c.h"
+#include "common/exceptions.h"
+#include "common/fileutils.h"
 #include "common/logger.h"
 #include <cstring>
 
@@ -77,14 +79,41 @@ void SMCController::write(int slave, Buffer data) {
 }
 
 
+HDMIController::HDMIController(const std::string &edid_path) {
+	if (!edid_path.empty()) {
+		edid = FileUtils::load(edid_path);
+		if (edid.size() == 0 || edid.size() % 0x80 != 0) {
+			runtime_error("%s must be a multiple of 128 bytes", edid_path);
+		}
+		Logger::info("HDMI: TV connected, EDID %s (%i blocks)", edid_path, edid.size() / 0x80);
+	}
+}
+
 void HDMIController::reset() {
 	memset(interrupt_info, 0, sizeof(interrupt_info));
-	
+	memset(command, 0, sizeof(command));
+	memset(ddc_buffer, 0, sizeof(ddc_buffer));
+	ddc_offset = 0;
+
 	data = 0;
 }
 
 void HDMIController::read(int slave, uint8_t *data, size_t size) {
-	if (size == 1) {
+	memset(data, 0, size);
+	read_value(slave, data, size);
+	Logger::trace("HDMI read 0x%02X: %s", slave, Buffer(data, size, Buffer::CreateCopy).hexstring());
+}
+
+void HDMIController::read_value(int slave, uint8_t *data, size_t size) {
+	if (slave == 0x3E) {
+		// [RE] tve.rpl FUN_02002398 reads the EDID block from here after the
+		// DDC read finished, in 64-byte parts with a 1-byte register select
+		// before each. [V] the register address counts up and wraps at 0x100.
+		for (size_t i = 0; i < size; i++) {
+			data[i] = ddc_buffer[ddc_offset++];
+		}
+	}
+	else if (size == 1) {
 		if (slave == 0x38) {
 			data[0] = this->data;
 		}
@@ -98,15 +127,34 @@ void HDMIController::read(int slave, uint8_t *data, size_t size) {
 }
 
 void HDMIController::write(int slave, Buffer data) {
-	if (data.size() == 1) {
-		uint8_t cmd = data.get()[0];
-		if (slave == 0x38 && cmd >= 0x90 && cmd < 0x97) this->data = interrupt_info[cmd - 0x90];
+	Logger::trace("HDMI write 0x%02X: %s", slave, data.hexstring());
+	if (data.size() == 0) {
+		Logger::warning("Empty hdmi write");
+		return;
+	}
+
+	uint8_t cmd = data.get()[0];
+	if (slave == 0x3D && cmd >= 0x80 && cmd + data.size() - 1 <= 0x90) {
+		write_command(cmd, data.get() + 1, data.size() - 1);
+	}
+	else if (slave == 0x3E && data.size() == 1) {
+		ddc_offset = cmd;
+	}
+	else if (data.size() == 1) {
+		if (slave == 0x38 && cmd == 0x90) this->data = interrupt_summary();
+		else if (slave == 0x38 && cmd > 0x90 && cmd < 0x97) this->data = interrupt_info[cmd - 0x90];
+		else if (slave == 0x38 && cmd == 0x08) {
+			// [RE] tve.rpl: bit 3 is the hotplug state (FUN_02009310,
+			// FUN_0200ba20), bit 4 is tested before the EDID is read
+			// (FUN_020095b4, FUN_0200d15c). [V] bit 4 = receiver sense; both
+			// follow the TV.
+			this->data = edid.size() ? 0x18 : 0;
+		}
 		else {
 			Logger::warning("Unknown hdmi write: %s", data.hexstring());
 		}
 	}
 	else if (data.size() == 2) {
-		uint8_t cmd = data.get()[0];
 		uint8_t value = data.get()[1];
 		if (slave == 0x38 && cmd == 0x07) reset();
 		else if (slave == 0x38 && cmd == 0x98) {} // Interrupt control
@@ -119,13 +167,11 @@ void HDMIController::write(int slave, Buffer data) {
 			// completion is immediate (no timing known).
 			interrupt_info[6] |= value & 0x14;
 		}
-		else if (slave == 0x38 && cmd == 0x96) {
-			// [RE] FUN_02017148 writes the value it read back after the poll.
+		else if (slave == 0x38 && cmd > 0x90 && cmd < 0x97) {
+			// [RE] FUN_02017148 (0x96) and the interrupt handler FUN_020054ac
+			// (0x91-0x96) write the value they read back.
 			// [V] write 1 to clear, as for an interrupt status register.
-			interrupt_info[6] &= ~value;
-		}
-		else if (slave == 0x3D && cmd == 0x89) {
-			interrupt_info[0] |= 0x10;
+			interrupt_info[cmd - 0x90] &= ~value;
 		}
 		else {
 			Logger::warning("Unknown hdmi write: %s", data.hexstring());
@@ -136,8 +182,59 @@ void HDMIController::write(int slave, Buffer data) {
 	}
 }
 
+// Command registers 0x3D:0x80-0x8F. [RE] tve.rpl writes a command to 0x83
+// (FUN_02002244 as the last byte of a block write to 0x80-0x83, the states of
+// FUN_02001fdc as a single write) or to 0x89, then waits for the interrupt
+// with 0x94 bits 6-7 and takes 0x95 as the result (FUN_020054ac,
+// FUN_020051d4: 0 = success). [V] every command finishes at once and
+// successfully; only the DDC read (0x82) is modeled.
+void HDMIController::write_command(uint8_t reg, const uint8_t *values, size_t size) {
+	for (size_t i = 0; i < size; i++) {
+		uint8_t addr = reg + i;
+		command[addr - 0x80] = values[i];
+		if (addr == 0x83 || addr == 0x89) {
+			if (addr == 0x83 && values[i] == 0x82) ddc_read();
+			interrupt_info[4] |= 0xC0;
+			interrupt_info[5] = 0;
+		}
+	}
+}
+
+// DDC read of the TV's EDID into the buffer on slave 0x3E. [RE] tve.rpl
+// FUN_02003468 builds the command: 0x80 = EDID block / 2 (E-DDC segment),
+// 0x81 bit 7 = the odd block (offset 0x80 in the segment), 0x82 = length - 1
+// (0x7F); FUN_02002244 writes it. 0x81 bit 3 is set in some cases, its
+// meaning is unknown. [V] the data lands at the same offset in the buffer
+// (tve reads 0x00-0xFF after reading both blocks of segment 0); bytes
+// beyond the EDID read as 0xFF (no device answers).
+void HDMIController::ddc_read() {
+	uint32_t segment = command[0];
+	uint32_t offset = command[1] & 0x80;
+	uint32_t length = command[2] + 1;
+	for (uint32_t i = 0; i < length; i++) {
+		uint32_t pos = segment * 0x100 + offset + i;
+		uint8_t value = 0xFF;
+		if (pos < edid.size()) value = edid.get()[pos];
+		ddc_buffer[(offset + i) & 0xFF] = value;
+	}
+	if (!edid.size()) {
+		Logger::warning("HDMI: DDC read without a TV");
+	}
+}
+
+// [RE] tve.rpl FUN_020054ac: bit n of 0x90 says that register 0x90 + n
+// (n = 1-6) has pending bits. 0x96 is left out [V]: FUN_02017148 polls it
+// with the interrupt off, and nothing showed that it raises one.
+uint8_t HDMIController::interrupt_summary() {
+	uint8_t summary = 0;
+	for (int n = 1; n < 6; n++) {
+		if (interrupt_info[n]) summary |= 1 << n;
+	}
+	return summary;
+}
+
 bool HDMIController::check_interrupts() {
-	return interrupt_info[0];
+	return interrupt_summary() != 0;
 }
 
 

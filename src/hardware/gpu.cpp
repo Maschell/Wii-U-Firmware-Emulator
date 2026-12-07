@@ -32,21 +32,39 @@ void DCController::reset() {
 	grph_primary_surface_addr = 0;
 	grph_primary_surface_addr_high = 0;
 	grph_secondary_surface_addr = 0;
+	grph_secondary_surface_addr_high = 0;
 	grph_dfq_status = 0;
 	grph_pitch = 0;
 	grph_x_end = 0;
 	grph_y_end = 0;
+	grph_update = 0;
+	grph_alpha = 0;
 
 	ovl_enable = 0;
 	ovl_control1 = 0;
+	ovl_control2 = 0;
 	ovl_surface_addr = 0;
+	ovl_surface_addr_high = 0;
 	ovl_pitch = 0;
+	ovl_offset_x = 0;
+	ovl_offset_y = 0;
+	ovl_start = 0;
+	ovl_end = 0;
+	ovl_update = 0;
+	ovl_dfq_status = 0;
+	ovl_alpha = 0;
+	ovl_alpha_control = 0;
+
+	viewport_start = 0;
+	viewport_size = 0;
 
 	lut_autofill = 0;
 }
 
 DCController::Surface DCController::surface() {
 	Surface s;
+	s.x = 0;
+	s.y = 0;
 	s.address = grph_primary_surface_addr & ~0xFF;
 	s.enabled = grph_primary_surface_addr & 1;
 	s.pitch = grph_pitch & 0x3FFF;
@@ -54,6 +72,46 @@ DCController::Surface DCController::surface() {
 	s.width = grph_x_end & 0x3FFF;
 	s.height = grph_y_end & 0x3FFF;
 	return s;
+}
+
+DCController::Surface DCController::overlay() {
+	// dc_cfg_overlay writes START = 0 and END = width << 16 | height; we
+	// take the size as END - START [V]
+	Surface s;
+	s.x = 0;
+	s.y = 0;
+	s.address = ovl_surface_addr & ~0xFF;
+	s.enabled = ovl_enable & 1;
+	s.pitch = ovl_pitch & 0x3FFF;
+	s.control = ovl_control1;
+	s.width = ((ovl_end >> 16) & 0x3FFF) - ((ovl_start >> 16) & 0x3FFF);
+	s.height = (ovl_end & 0x3FFF) - (ovl_start & 0x3FFF);
+	if (s.width > 0x3FFF) s.width = 0;
+	if (s.height > 0x3FFF) s.height = 0;
+	return s;
+}
+
+DCController::View DCController::view() {
+	View v;
+	v.graphics = surface();
+	v.graphics.enabled = grph_enable & 1;
+	v.overlay = overlay();
+	v.graphics_alpha = grph_alpha;
+	v.overlay_alpha = ovl_alpha;
+	v.alpha_control = ovl_alpha_control;
+
+	// The viewport selects the scanned part of both planes [V: the overlay
+	// too, both are 1280x720 under a 640x360 TV viewport]
+	if (viewport_size) {
+		Surface *planes[] = {&v.graphics, &v.overlay};
+		for (Surface *s : planes) {
+			s->x = (viewport_start >> 16) & 0x3FFF;
+			s->y = viewport_start & 0x3FFF;
+			s->width = (viewport_size >> 16) & 0x3FFF;
+			s->height = viewport_size & 0x3FFF;
+		}
+	}
+	return v;
 }
 
 uint32_t DCController::read(uint32_t addr) {
@@ -68,27 +126,48 @@ uint32_t DCController::read(uint32_t addr) {
 		case D1GRPH_PRIMARY_SURFACE_ADDRESS: return grph_primary_surface_addr;
 		case D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH: return grph_primary_surface_addr_high;
 		case D1GRPH_SECONDARY_SURFACE_ADDRESS: return grph_secondary_surface_addr;
+		case D1GRPH_SECONDARY_SURFACE_ADDRESS_HIGH: return grph_secondary_surface_addr_high;
 		case D1GRPH_PITCH: return grph_pitch;
 		case D1GRPH_X_END: return grph_x_end;
 		case D1GRPH_Y_END: return grph_y_end;
+		// The update is taken at once, never pending [V]
+		case D1GRPH_UPDATE: return grph_update & ~1;
 		case D1GRPH_DFQ_STATUS: return grph_dfq_status;
 
 		case D1OVL_ENABLE: return ovl_enable;
 		case D1OVL_CONTROL1: return ovl_control1;
+		case D1OVL_CONTROL2: return ovl_control2;
 		case D1OVL_SURFACE_ADDRESS: return ovl_surface_addr;
+		case D1OVL_SURFACE_ADDRESS_HIGH: return ovl_surface_addr_high;
 		case D1OVL_PITCH: return ovl_pitch;
+		case D1OVL_SURFACE_OFFSET_X: return ovl_offset_x;
+		case D1OVL_SURFACE_OFFSET_Y: return ovl_offset_y;
+		case D1OVL_START: return ovl_start;
+		case D1OVL_END: return ovl_end;
+		case D1OVL_UPDATE: return ovl_update & ~1;
+		case D1OVL_DFQ_STATUS: return ovl_dfq_status;
+
+		case D1GRPH_ALPHA: return grph_alpha;
+		case D1OVL_ALPHA: return ovl_alpha;
+		case D1OVL_ALPHA_CONTROL: return ovl_alpha_control;
+
+		case D1MODE_VIEWPORT_START: return viewport_start;
+		case D1MODE_VIEWPORT_SIZE: return viewport_size;
 		
 		case DC_LUT_AUTOFILL: return lut_autofill;
 	}
 	
-	Logger::warning("Unknown dc read: 0x%X", addr);
+	Logger::warning("Unknown dc read (%s): 0x%X", name, addr);
 	return 0;
 }
 
 void DCController::write(uint32_t addr, uint32_t value) {
 	if (addr == D1CRTC_INTERRUPT_CONTROL) crtc_interrupt_control = value;
 	
-	else if (addr == D1GRPH_ENABLE) grph_enable = value;
+	else if (addr == D1GRPH_ENABLE) {
+		if (value != grph_enable) Logger::debug("DC %s: D1GRPH_ENABLE = 0x%08X", name, value);
+		grph_enable = value;
+	}
 	else if (addr == D1GRPH_CONTROL) {
 		if (value != grph_control) {
 			// Bit fields after radeon r600 [R]: depth 0-1, format 8-10, array mode 20-23
@@ -105,12 +184,29 @@ void DCController::write(uint32_t addr, uint32_t value) {
 		}
 		grph_swap_cntl = value;
 	}
-	else if (addr == D1GRPH_PRIMARY_SURFACE_ADDRESS) grph_primary_surface_addr = value;
-	else if (addr == D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH) grph_primary_surface_addr_high = value;
+	else if (addr == D1GRPH_PRIMARY_SURFACE_ADDRESS) {
+		if ((value ^ grph_primary_surface_addr) & 1) Logger::debug("DC %s: D1GRPH_PRIMARY_SURFACE_ADDRESS = 0x%08X", name, value);
+		grph_primary_surface_addr = value;
+	}
+	else if (addr == D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH) {
+		if (value != grph_primary_surface_addr_high) Logger::debug("DC %s: D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH = 0x%08X", name, value);
+		grph_primary_surface_addr_high = value;
+	}
 	else if (addr == D1GRPH_SECONDARY_SURFACE_ADDRESS) grph_secondary_surface_addr = value;
-	else if (addr == D1GRPH_PITCH) grph_pitch = value;
-	else if (addr == D1GRPH_X_END) grph_x_end = value;
-	else if (addr == D1GRPH_Y_END) grph_y_end = value;
+	else if (addr == D1GRPH_SECONDARY_SURFACE_ADDRESS_HIGH) grph_secondary_surface_addr_high = value;
+	else if (addr == D1GRPH_PITCH) {
+		if (value != grph_pitch) Logger::debug("DC %s: D1GRPH_PITCH = 0x%08X", name, value);
+		grph_pitch = value;
+	}
+	else if (addr == D1GRPH_X_END) {
+		if (value != grph_x_end) Logger::debug("DC %s: D1GRPH_X_END = 0x%08X", name, value);
+		grph_x_end = value;
+	}
+	else if (addr == D1GRPH_Y_END) {
+		if (value != grph_y_end) Logger::debug("DC %s: D1GRPH_Y_END = 0x%08X", name, value);
+		grph_y_end = value;
+	}
+	else if (addr == D1GRPH_UPDATE) grph_update = value;
 	else if (addr == D1GRPH_DFQ_CONTROL) {
 		if (value & 1) {
 			grph_dfq_status |= 0x100;
@@ -122,10 +218,75 @@ void DCController::write(uint32_t addr, uint32_t value) {
 		}
 	}
 	
-	else if (addr == D1OVL_ENABLE) ovl_enable = value;
-	else if (addr == D1OVL_CONTROL1) ovl_control1 = value;
-	else if (addr == D1OVL_SURFACE_ADDRESS) ovl_surface_addr = value;
-	else if (addr == D1OVL_PITCH) ovl_pitch = value;
+	else if (addr == D1OVL_ENABLE) {
+		if (value != ovl_enable) Logger::debug("DC %s: D1OVL_ENABLE = 0x%08X", name, value);
+		ovl_enable = value;
+	}
+	else if (addr == D1OVL_CONTROL1) {
+		if (value != ovl_control1) {
+			Logger::debug(
+				"DC %s: D1OVL_CONTROL1 = 0x%08X (depth %i, format %i, array mode %i)",
+				name, value, value & 3, (value >> 8) & 7, (value >> 20) & 0xF
+			);
+		}
+		ovl_control1 = value;
+	}
+	else if (addr == D1OVL_CONTROL2) ovl_control2 = value;
+	else if (addr == D1OVL_SURFACE_ADDRESS) {
+		if (value != ovl_surface_addr) Logger::debug("DC %s: D1OVL_SURFACE_ADDRESS = 0x%08X", name, value);
+		ovl_surface_addr = value;
+	}
+	else if (addr == D1OVL_SURFACE_ADDRESS_HIGH) {
+		if (value != ovl_surface_addr_high) Logger::debug("DC %s: D1OVL_SURFACE_ADDRESS_HIGH = 0x%08X", name, value);
+		ovl_surface_addr_high = value;
+	}
+	else if (addr == D1OVL_PITCH) {
+		if (value != ovl_pitch) Logger::debug("DC %s: D1OVL_PITCH = 0x%08X", name, value);
+		ovl_pitch = value;
+	}
+	else if (addr == D1OVL_SURFACE_OFFSET_X) ovl_offset_x = value;
+	else if (addr == D1OVL_SURFACE_OFFSET_Y) ovl_offset_y = value;
+	else if (addr == D1OVL_START) {
+		if (value != ovl_start) Logger::debug("DC %s: D1OVL_START = 0x%08X", name, value);
+		ovl_start = value;
+	}
+	else if (addr == D1OVL_END) {
+		if (value != ovl_end) Logger::debug("DC %s: D1OVL_END = 0x%08X", name, value);
+		ovl_end = value;
+	}
+	else if (addr == D1OVL_UPDATE) ovl_update = value;
+	else if (addr == D1OVL_DFQ_CONTROL) {
+		if (value & 1) {
+			ovl_dfq_status |= 0x100;
+		}
+	}
+	else if (addr == D1OVL_DFQ_STATUS) {
+		if (value & 0x200) {
+			ovl_dfq_status &= ~0x100;
+		}
+	}
+
+	else if (addr == D1GRPH_ALPHA) {
+		if (value != grph_alpha) Logger::debug("DC %s: D1GRPH_ALPHA = 0x%08X", name, value);
+		grph_alpha = value;
+	}
+	else if (addr == D1OVL_ALPHA) {
+		if (value != ovl_alpha) Logger::debug("DC %s: D1OVL_ALPHA = 0x%08X", name, value);
+		ovl_alpha = value;
+	}
+	else if (addr == D1OVL_ALPHA_CONTROL) {
+		if (value != ovl_alpha_control) Logger::debug("DC %s: D1OVL_ALPHA_CONTROL = 0x%08X", name, value);
+		ovl_alpha_control = value;
+	}
+
+	else if (addr == D1MODE_VIEWPORT_START) {
+		if (value != viewport_start) Logger::debug("DC %s: D1MODE_VIEWPORT_START = 0x%08X", name, value);
+		viewport_start = value;
+	}
+	else if (addr == D1MODE_VIEWPORT_SIZE) {
+		if (value != viewport_size) Logger::debug("DC %s: D1MODE_VIEWPORT_SIZE = 0x%08X", name, value);
+		viewport_size = value;
+	}
 	
 	else if (addr == DC_LUT_PWL_DATA) {}
 	else if (addr == DC_LUT_AUTOFILL) {
@@ -135,7 +296,7 @@ void DCController::write(uint32_t addr, uint32_t value) {
 	}
 	
 	else {
-		Logger::warning("Unknown dc write: 0x%X (0x%08X)", addr, value);
+		Logger::warning("Unknown dc write (%s): 0x%X (0x%08X)", name, addr, value);
 	}
 }
 
@@ -1522,8 +1683,8 @@ void GPUController::reset() {
 // Called with lock held
 void GPUController::publish_view() {
 	std::lock_guard<std::mutex> guard(view_lock);
-	view_surfaces[0] = dc0.surface();
-	view_surfaces[1] = dc1.surface();
+	views[0] = dc0.view();
+	views[1] = dc1.view();
 	view_tiling = tiling;
 }
 
@@ -1678,8 +1839,12 @@ uint32_t GPUController::read(uint32_t addr) {
 		return scratch[index];
 	}
 	
-	if (GPU_DC0_START <= addr && addr < GPU_DC0_END) return dc0.read(addr - GPU_DC0_START);
-	if (GPU_DC1_START <= addr && addr < GPU_DC1_END) return dc1.read(addr - GPU_DC1_START);
+	if (GPU_DC0_START <= addr && addr < GPU_DC1_END) {
+		DCController *dc;
+		uint32_t offset;
+		dc_register(addr, &dc, &offset);
+		return dc->read(offset);
+	}
 	if (GPU_CP_START <= addr && addr < GPU_CP_END) return cp.read(addr);
 	if (GPU_DMA_START <= addr && addr < GPU_DMA_END) return dma.read(addr);
 	if (GPU_HDP_START <= addr && addr < GPU_HDP_END) return hdp.read(addr);
@@ -1760,12 +1925,11 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 		}
 	}
 	
-	else if (GPU_DC0_START <= addr && addr < GPU_DC0_END) {
-		dc0.write(addr - GPU_DC0_START, value);
-		publish_view();
-	}
-	else if (GPU_DC1_START <= addr && addr < GPU_DC1_END) {
-		dc1.write(addr - GPU_DC1_START, value);
+	else if (GPU_DC0_START <= addr && addr < GPU_DC1_END) {
+		DCController *dc;
+		uint32_t offset;
+		dc_register(addr, &dc, &offset);
+		dc->write(offset, value);
 		publish_view();
 	}
 	else if (GPU_CP_START <= addr && addr < GPU_CP_END) cp.write(addr, value);
@@ -1785,9 +1949,27 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 }
 
 
-DCController::Surface GPUController::scanout_surface(int screen) {
+// The address high registers sit in the other DC's range: rv770d.h has
+// D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH at 0x6914, D2 at 0x6114 [R], and
+// dc.rpl dc_set_buffer writes index ^ (dc << 9) for them (0x1A45 / 0x1A65)
+// [RE: dc.rpl]. Offsets 0x114, 0x11C and 0x194 of a range
+// therefore belong to the other display.
+void GPUController::dc_register(uint32_t addr, DCController **dc, uint32_t *offset) {
+	bool second = addr >= GPU_DC1_START;
+	*offset = addr - (second ? GPU_DC1_START : GPU_DC0_START);
+	if (
+		*offset == DCController::D1GRPH_PRIMARY_SURFACE_ADDRESS_HIGH ||
+		*offset == DCController::D1GRPH_SECONDARY_SURFACE_ADDRESS_HIGH ||
+		*offset == DCController::D1OVL_SURFACE_ADDRESS_HIGH
+	) {
+		second = !second;
+	}
+	*dc = second ? &dc1 : &dc0;
+}
+
+DCController::View GPUController::scanout_view(int screen) {
 	std::lock_guard<std::mutex> guard(view_lock);
-	return view_surfaces[screen == 0 ? 0 : 1];
+	return views[screen == 0 ? 0 : 1];
 }
 
 void GPUController::log_draws(uint32_t count) {

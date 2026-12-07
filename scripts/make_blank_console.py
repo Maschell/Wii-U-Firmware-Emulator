@@ -17,10 +17,10 @@ OTP (layout from minute_minute source/crypto.h [R]):
     unsigned minute boot1 boots.
   - copied from the donor (common to all retail consoles [R]): Wii boot1
     hash, Wii common key, Starbuck ancast key, vWii common key, Wii U common
-    key, boot1 key.
+    key, boot1 key, SSL master key ([V] common, needed by NSSL).
   - random (console-unique): Wii NG id/private key, Wii NAND HMAC/key, Wii
     RNG key, SEEPROM key, RNG key, SLC (NAND) key and HMAC key, MLC (eMMC)
-    key, DRH key, vWii NG private key, RNG seed, SSL/external master keys,
+    key, DRH key, vWii NG private key, RNG seed, external master key,
     dev master key, external seed.
   - everything else is 0 [V].
 
@@ -62,6 +62,10 @@ OTP_COMMON = {
     "vwii_common_key": (0x0D0, 16),
     "common_key": (0x0E0, 16),
     "boot1_key": (0x3A0, 16),
+    # IOS-NSEC needs it for the NSSL client certificates: with a random key
+    # NSSLSetClientPKI fails (0xFFD7FFD9), NIM cannot initialize and the Wii U
+    # Menu hangs before its first title switch [RE]. Same on every retail console [V].
+    "ssl_master_key": (0x120, 16),
 }
 OTP_RANDOM = {
     "wii_ng_id": (0x024, 4),
@@ -70,7 +74,6 @@ OTP_RANDOM = {
     "wii_nand_key": (0x058, 16),
     "wii_rng_key": (0x068, 16),
     "seeprom_key": (0x0A0, 16),
-    "ssl_master_key": (0x120, 16),
     "external_master_key": (0x130, 16),
     "rng_key": (0x160, 16),
     "nand_key": (0x170, 16),
