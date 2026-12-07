@@ -20,6 +20,7 @@
 #include "hardware/pi.h"
 #include "hardware/sdio.h"
 #include "hardware/sha.h"
+#include "hardware/si.h"
 
 #include "common/logger.h"
 
@@ -65,6 +66,7 @@ public:
 	ODDDevice odd;
 	AHCIController ahci;
 	DIController di;
+	SIController si;
 	
 	DRHDevice drh;
 	

@@ -73,6 +73,7 @@ void Hardware::reset() {
 	
 	ahci.reset();
 	di.reset();
+	si.reset();
 	
 	ehci0.reset();
 	ehci1.reset();
@@ -97,6 +98,7 @@ uint32_t Hardware::read(uint32_t addr) {
 	if (0xC200000 <= masked && masked < 0xC280000) return gpu.read(masked);
 	if (0xD000000 <= masked && masked < 0xD001000) return latte.read(masked);
 	if (0xD006000 <= masked && masked < 0xD006040) return di.read(masked);
+	if (0xD006400 <= masked && masked < 0xD006500) return si.read(masked);
 	if (0xD006800 <= masked && masked < 0xD006C00) return exi.read(masked - 0xD006800);
 	if (0xD006C00 <= masked && masked < 0xD006E00) return ai.read(masked);
 	if (0xD010000 <= masked && masked < 0xD020000) return nand.read(masked);
@@ -130,6 +132,7 @@ void Hardware::write(uint32_t addr, uint32_t value) {
 	else if (0xC200000 <= masked && masked < 0xC280000) gpu.write(masked, value);
 	else if (0xD000000 <= masked && masked < 0xD001000) latte.write(masked, value);
 	else if (0xD006000 <= masked && masked < 0xD006040) di.write(masked, value);
+	else if (0xD006400 <= masked && masked < 0xD006500) si.write(masked, value);
 	else if (0xD006800 <= masked && masked < 0xD006C00) exi.write(masked - 0xD006800, value);
 	else if (0xD006C00 <= masked && masked < 0xD006E00) ai.write(masked, value);
 	else if (0xD010000 <= masked && masked < 0xD020000) nand.write(masked, value);

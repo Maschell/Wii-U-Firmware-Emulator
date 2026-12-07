@@ -935,8 +935,14 @@ void CPController::thread_func() {
 	}
 }
 
+// A retire timestamp (EVENT_WRITE_EOP with INT_SEL) puts an IH entry into
+// the ring only while CP_INT_CNTL enables source 0xB5 [R: Linux r600_irq_set
+// enables TIME_STAMP_INT_ENABLE for the fence interrupt]. A timestamp that
+// retires while the bit is clear is dropped [V]: TCLWaitTimestamp reads the
+// retire timestamp from memory after it set the bit and waits with a timeout,
+// so it does not rely on an interrupt from before.
 bool CPController::check_interrupts() {
-	return pm4.check_interrupts();
+	return pm4.check_interrupts() && (int_cntl & TIME_STAMP_INT_ENABLE);
 }
 
 void CPController::reset() {
@@ -956,6 +962,7 @@ void CPController::reset() {
 	rb_wptr_delay = 0;
 	rb_rptr_wr = 0;
 	me_cntl = 0; // [V] running, the kernel halts it before it loads the microcode
+	int_cntl = 0;
 	waiting = false;
 
 	// Drop the kicks of the old command stream (thread_func)
@@ -996,7 +1003,8 @@ uint32_t CPController::read(uint32_t addr) {
 		case CP_RB_WPTR: return rb_wptr;
 		case CP_RB_WPTR_DELAY: return rb_wptr_delay;
 		case CP_ME_CNTL: return me_cntl;
-		
+		case CP_INT_CNTL: return int_cntl;
+
 		case CP_PFP_UCODE_DATA: {
 			uint32_t result = pfp_ucode_data[pfp_ucode_addr++];
 			pfp_ucode_addr %= 0x350;
@@ -1027,6 +1035,7 @@ void CPController::write(uint32_t addr, uint32_t value) {
 	}
 	else if (addr == CP_RB_WPTR_DELAY) rb_wptr_delay = value;
 	else if (addr == CP_RB_RPTR_WR) rb_rptr_wr = value;
+	else if (addr == CP_INT_CNTL) int_cntl = value;
 	else if (addr == CP_ME_CNTL) {
 		me_cntl = value;
 		if (rb_rptr != rb_wptr) kick();

@@ -303,6 +303,12 @@ public:
 	// the prefetch parser, bit 26) while it loads the microcode
 	static const uint32_t ME_CNTL_ME_HALT = 1 << 28;
 
+	// CP_INT_CNTL: bit (0xCF - source id) enables the IH source ids 0xB0-0xBC
+	// [RE: tcl TCLIHEnableInterrupt, debug 0200cd38]; TCLWaitTimestamp sets
+	// bit 26 only while it waits for a retire timestamp and clears it again
+	// [RE: tcl debug 0200e0ac]. Bit names [R: Linux r600d.h].
+	static const uint32_t TIME_STAMP_INT_ENABLE = 1 << 26; // IH source 0xB5 (EOP)
+
 	enum Register  {
 		// In the config register space
 		CP_ME_CNTL = 0xC2086D8,
@@ -315,6 +321,7 @@ public:
 		CP_RB_WPTR = 0xC20C114,
 		CP_RB_WPTR_DELAY = 0xC20C118,
 		CP_RB_RPTR_WR = 0xC20C11C,
+		CP_INT_CNTL = 0xC20C124,
 		
 		// Prefetch parser
 		CP_PFP_UCODE_ADDR = 0xC20C150,
@@ -388,6 +395,7 @@ private:
 	uint32_t rb_rptr_wr;
 
 	std::atomic<uint32_t> me_cntl;
+	std::atomic<uint32_t> int_cntl;
 	
 	uint32_t pfp_ucode_addr;
 	uint32_t pfp_ucode_data[0x350];
