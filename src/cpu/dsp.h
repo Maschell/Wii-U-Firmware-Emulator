@@ -77,7 +77,10 @@ public:
 		O = 1 << 1,
 		Z = 1 << 2,
 		S = 1 << 3,
+		AS = 1 << 4,
+		TB = 1 << 5,
 		LZ = 1 << 6,
+		OS = 1 << 7,
 		AM = 1 << 13,
 		SXM = 1 << 14,
 		SU = 1 << 15
@@ -87,24 +90,26 @@ public:
 	enum Memory {
 		DMA_ADDR_MAIN_H = 0xFFBA,
 		
-		DRC_AI_BUFF_M = 0xFFBE,
-		DRC_AI_BUFF_L = 0xFFBF,
+		AI_DRC_CONTROL = 0xFFBD,
+		AI_DRC_START_H = 0xFFBE,
+		AI_DRC_START_L = 0xFFBF,
+		AI_TV_CONTROL = 0xFFC8,
 		
 		DSCR = 0xFFC9,
 		
-		DRC_AI_BUFF_H = 0xFFCA,
+		AI_DRC_START_HIGH = 0xFFCA,
 		
 		DSBL = 0xFFCB,
 		DSPA = 0xFFCD,
 		DSMAH = 0xFFCE,
 		DSMAL = 0xFFCF,
 		
-		TV_AI_BUFF_L = 0xFFD0,
+		AI_TV_START_L = 0xFFD0,
 		
 		FFD2 = 0xFFD2,
 		
-		TV_AI_BUFF_H = 0xFFEE,
-		TV_AI_BUFF_M = 0xFFFA,
+		AI_TV_START_HIGH = 0xFFEE,
+		AI_TV_START_H = 0xFFFA,
 		
 		DIRQ = 0xFFFB,
 		DMBH = 0xFFFC,
@@ -166,7 +171,8 @@ public:
 
 	bool irq;
 	
-	int timer;
+	// Set by DSPController when the TV audio DMA starts a buffer
+	bool ai_interrupt;
 
 	DSPMailbox mailbox_in;
 	DSPMailbox mailbox_out;
@@ -186,6 +192,15 @@ public:
 	
 	Acc40 ac[2];
 	Acc32 ax[2];
+
+	// Product register: the value is (s8)h << 32 + (m + m2) << 16 + l
+	// [R: Dolphin DSP interpreter]
+	struct {
+		uint16_t l;
+		uint16_t m;
+		uint16_t h;
+		uint16_t m2;
+	} prod;
 	
 	uint16_t config;
 	
@@ -227,9 +242,25 @@ private:
 	uint64_t add_with_flags(uint64_t a, uint64_t b);
 	
 	void trigger_exception(int type);
-	void update_timer();
+	void check_ai_interrupt();
 	
 	void doext(uint16_t instr);
+	uint16_t nextaddr(int reg, int16_t step);
+	uint16_t snapreg(int reg);
+	uint16_t acm_saturated(const Acc40 &acc);
+
+	int64_t getacc(int r);
+	void setacc(int r, int64_t value);
+	int64_t getax(int r);
+	int64_t getprod();
+	void setprod(int64_t value);
+	int64_t roundprod();
+	int64_t multiply(uint16_t a, uint16_t b, int sign);
+	int64_t multiplyx(int s, int t);
+	void flags64(int64_t value, bool carry, bool overflow);
+	void flags16(int16_t value);
+	void addacc(int d, int64_t value);
+	void subacc(int d, int64_t value);
 	
 	void add(uint16_t instr);
 	void addax(uint16_t instr);
@@ -245,6 +276,20 @@ private:
 	void callr(uint16_t instr);
 	void clr(uint16_t instr);
 	void cmp(uint16_t instr);
+	void cmpaxh(uint16_t instr);
+	void dar(uint16_t instr);
+	void subarn(uint16_t instr);
+	void addarn(uint16_t instr);
+	void addi(uint16_t instr);
+	void xori(uint16_t instr);
+	void cmpi(uint16_t instr);
+	void cmpis(uint16_t instr);
+	void ilrrd(uint16_t instr);
+	void ilrrn(uint16_t instr);
+	void lrrd(uint16_t instr);
+	void srrd(uint16_t instr);
+	void asl(uint16_t instr);
+	void asr(uint16_t instr);
 	void iar(uint16_t instr);
 	void ilrr(uint16_t instr);
 	void ilrri(uint16_t instr);
@@ -253,6 +298,7 @@ private:
 	void jcc(uint16_t instr);
 	void jmpr(uint16_t instr);
 	void loop(uint16_t instr);
+	void loopi(uint16_t instr);
 	void lr(uint16_t instr);
 	void lri(uint16_t instr);
 	void lris(uint16_t instr);
@@ -285,4 +331,53 @@ private:
 	void tst(uint16_t instr);
 	void xorc(uint16_t instr);
 	void xorr(uint16_t instr);
+	void abs(uint16_t instr);
+	void addaxl(uint16_t instr);
+	void addp(uint16_t instr);
+	void addpaxz(uint16_t instr);
+	void andc(uint16_t instr);
+	void asr16(uint16_t instr);
+	void clrl(uint16_t instr);
+	void clrp(uint16_t instr);
+	void dec(uint16_t instr);
+	void decm(uint16_t instr);
+	void lsl16(uint16_t instr);
+	void lsr16(uint16_t instr);
+	void maddc(uint16_t instr);
+	void madd(uint16_t instr);
+	void maddx(uint16_t instr);
+	void mov(uint16_t instr);
+	void movax(uint16_t instr);
+	void movnp(uint16_t instr);
+	void movp(uint16_t instr);
+	void movpz(uint16_t instr);
+	void movr(uint16_t instr);
+	void msubc(uint16_t instr);
+	void msub(uint16_t instr);
+	void msubx(uint16_t instr);
+	void mul(uint16_t instr);
+	void mulac(uint16_t instr);
+	void mulaxh(uint16_t instr);
+	void mulc(uint16_t instr);
+	void mulcac(uint16_t instr);
+	void mulcmv(uint16_t instr);
+	void mulcmvz(uint16_t instr);
+	void mulmv(uint16_t instr);
+	void mulmvz(uint16_t instr);
+	void mulx(uint16_t instr);
+	void mulxac(uint16_t instr);
+	void mulxmv(uint16_t instr);
+	void mulxmvz(uint16_t instr);
+	void neg(uint16_t instr);
+	void not_(uint16_t instr);
+	void nx(uint16_t instr);
+	void subax(uint16_t instr);
+	void subp(uint16_t instr);
+	void tstaxh(uint16_t instr);
+	void tstprod(uint16_t instr);
+
+	// Registers at the start of the current instruction, for the
+	// extended opcode [R: Dolphin DSP interpreter]
+	Acc40 ext_ac[2];
+	Acc32 ext_ax[2];
 };

@@ -120,9 +120,11 @@ DSPInterpreter::DSPInterpreter(Emulator *emulator) :
 void DSPInterpreter::reset() {
 	memset(iram, 0, sizeof(iram));
 	memset(dram, 0, sizeof(dram));
-	memset(ar, 0, sizeof(ix));
+	memset(ar, 0, sizeof(ar));
 	memset(ix, 0, sizeof(ix));
-	memset(wr, 0, sizeof(ix));
+	for (int i = 0; i < 4; i++) {
+		wr[i] = 0xFFFF; // no wrapping [R: Dolphin]
+	}
 	
 	for (int i = 0; i < 4; i++) {
 		st[i].clear();
@@ -132,6 +134,7 @@ void DSPInterpreter::reset() {
 		ac[i].value = 0;
 		ax[i].value = 0;
 	}
+	setprod(0);
 	
 	config = 0;
 	status = 0;
@@ -140,7 +143,7 @@ void DSPInterpreter::reset() {
 	
 	irq = false;
 	
-	timer = 10000;
+	ai_interrupt = false;
 	
 	mailbox_in.reset();
 	mailbox_out.reset();
@@ -205,12 +208,12 @@ void DSPInterpreter::write(uint16_t addr, uint16_t value) {
 	if (addr < 0x3000) dram[addr] = Endian::swap16(value);
 	
 	else if (addr == DMA_ADDR_MAIN_H) {}
-	else if (addr == DRC_AI_BUFF_L) {}
-	else if (addr == DRC_AI_BUFF_M) {}
-	else if (addr == DRC_AI_BUFF_H) {}
-	else if (addr == TV_AI_BUFF_L) {}
-	else if (addr == TV_AI_BUFF_M) {}
-	else if (addr == TV_AI_BUFF_H) {}
+	else if (addr == AI_DRC_START_H || addr == AI_DRC_START_L ||
+		addr == AI_DRC_START_HIGH || addr == AI_DRC_CONTROL ||
+		addr == AI_TV_START_H || addr == AI_TV_START_L ||
+		addr == AI_TV_START_HIGH || addr == AI_TV_CONTROL) {
+		emulator->hardware.dsp.dsp_write(addr, value);
+	}
 	
 	else if (addr == DSCR) dma_control = value;
 	else if (addr == DSBL) {
@@ -309,13 +312,18 @@ uint16_t DSPInterpreter::readreg(int reg) {
 	
 	if (reg == AC0L) return ac[0].l;
 	if (reg == AC1L) return ac[1].l;
-	if (reg == AC0M) return ac[0].m;
-	if (reg == AC1M) return ac[1].m;
+	if (reg == AC0M) return acm_saturated(ac[0]);
+	if (reg == AC1M) return acm_saturated(ac[1]);
 	if (reg == AC0H) return ac[0].h;
 	if (reg == AC1H) return ac[1].h;
 	
 	if (reg == CONFIG) return config;
 	if (reg == SR) return status;
+	
+	if (reg == PRODL) return prod.l;
+	if (reg == PRODM1) return prod.m;
+	if (reg == PRODH) return prod.h;
+	if (reg == PRODM2) return prod.m2;
 	
 	return 0;
 }
@@ -323,6 +331,12 @@ uint16_t DSPInterpreter::readreg(int reg) {
 void DSPInterpreter::writereg(int reg, uint16_t value) {
 	if (AR0 <= reg && reg <= AR3) ar[reg - AR0] = value;
 	else if (IX0 <= reg && reg <= IX3) ix[reg - IX0] = value;
+	else if (WR0 <= reg && reg <= WR3) wr[reg - WR0] = value;
+	
+	else if (reg == PRODL) prod.l = value;
+	else if (reg == PRODM1) prod.m = value;
+	else if (reg == PRODH) prod.h = value & 0xFF;
+	else if (reg == PRODM2) prod.m2 = value;
 	else if (ST0 <= reg && reg <= ST3) st[reg - ST0].push(value);
 	
 	else if (reg == CONFIG) config = value;
@@ -350,22 +364,16 @@ void DSPInterpreter::writereg(int reg, uint16_t value) {
 	}
 }
 
-// When the dsp_os_switch task receives the 'stop' message
-// it waits until bit 1 << 2 is set in @dspState. This bit
-// is only set by the exception handler at address 0xC, but
-// this exception isn't documented or implemented by dolphin-emu.
-// 
-// The PPC doesn't seem to do anything that might trigger
-// the exception. For now I'm assuming that the exception
-// is triggered periodically by the DSP itself. This at
-// least prevents the DSP from getting stuck while waiting
-// for the bit in @dspState.
-void DSPInterpreter::update_timer() {
-	if (!(status.get(1 << 10))) { // No idea if this is correct
-		if (timer-- == 0) {
-			trigger_exception(6);
-			timer = 10000; // This is arbitrary
-		}
+// Exception 6 (vector 0xC) is raised when the TV audio DMA starts a buffer
+// [RE: the dsp_os_switch microcode writes the next buffer address of both
+// channels in its handler; its 'stop' message waits until the handler
+// has set bit 2 in @dspState]. [V] Which of the two channels raises it:
+// the TV channel; both run with the same length in that microcode. [V] SR
+// bit 10 blocks it while an exception is handled.
+void DSPInterpreter::check_ai_interrupt() {
+	if (ai_interrupt && !status.get(1 << 10)) {
+		ai_interrupt = false;
+		trigger_exception(6);
 	}
 }
 
@@ -377,65 +385,130 @@ void DSPInterpreter::trigger_exception(int type) {
 }
 
 void DSPInterpreter::step() {
-	update_timer();
+	check_ai_interrupt();
 	
 	uint16_t prev = this->pc;
 	
 	uint16_t instr = fetch();
+	
+	ext_ac[0] = ac[0];
+	ext_ac[1] = ac[1];
+	ext_ax[0] = ax[0];
+	ext_ax[1] = ax[1];
+	
 	if (instr == 0) nop(instr);
+	else if ((instr & 0xFFFC) == 0x0004) dar(instr);
 	else if ((instr & 0xFFFC) == 0x0008) iar(instr);
+	else if ((instr & 0xFFFC) == 0x000C) subarn(instr);
+	else if ((instr & 0xFFF0) == 0x0010) addarn(instr);
 	else if ((instr & 0xFFE0) == 0x0040) loop(instr);
 	else if ((instr & 0xFFE0) == 0x0060) bloop(instr);
 	else if ((instr & 0xFFE0) == 0x0080) lri(instr);
 	else if ((instr & 0xFFE0) == 0x00C0) lr(instr);
 	else if ((instr & 0xFFE0) == 0x00E0) sr(instr);
+	else if ((instr & 0xFEFF) == 0x0200) addi(instr);
 	else if ((instr & 0xFEFC) == 0x0210) ilrr(instr);
+	else if ((instr & 0xFEFC) == 0x0214) ilrrd(instr);
 	else if ((instr & 0xFEFC) == 0x0218) ilrri(instr);
+	else if ((instr & 0xFEFC) == 0x021C) ilrrn(instr);
+	else if ((instr & 0xFEFF) == 0x0220) xori(instr);
+	else if ((instr & 0xFEFF) == 0x0280) cmpi(instr);
 	else if ((instr & 0xFEFF) == 0x0240) andi(instr);
 	else if ((instr & 0xFEFF) == 0x0260) ori(instr);
 	else if ((instr & 0xFFF0) == 0x0290) jcc(instr);
 	else if ((instr & 0xFEFF) == 0x02A0) andf(instr);
-	else if ((instr & 0xFFFF) == 0x02BF) call(instr);
+	else if ((instr & 0xFFF0) == 0x02B0) call(instr);
 	else if ((instr & 0xFEFF) == 0x02C0) andcf(instr);
-	else if ((instr & 0xFFFF) == 0x02DF) ret(instr);
-	else if ((instr & 0xFFFF) == 0x02FF) rti(instr);
+	else if ((instr & 0xFFF0) == 0x02D0) ret(instr);
+	else if ((instr & 0xFFF0) == 0x02F0) rti(instr);
 	else if ((instr & 0xFE00) == 0x0400) addis(instr);
+	else if ((instr & 0xFE00) == 0x0600) cmpis(instr);
 	else if ((instr & 0xF800) == 0x0800) lris(instr);
+	else if ((instr & 0xFF00) == 0x1000) loopi(instr);
 	else if ((instr & 0xFF00) == 0x1100) bloopi(instr);
 	else if ((instr & 0xFFF8) == 0x1200) sbset(instr);
 	else if ((instr & 0xFFF8) == 0x1300) sbclr(instr);
 	else if ((instr & 0xFEC0) == 0x1400) lsl(instr);
 	else if ((instr & 0xFEC0) == 0x1440) lsr(instr);
+	else if ((instr & 0xFEC0) == 0x1480) asl(instr);
+	else if ((instr & 0xFEC0) == 0x14C0) asr(instr);
 	else if ((instr & 0xFF00) == 0x1600) si(instr);
-	else if ((instr & 0xFF1F) == 0x170F) jmpr(instr);
-	else if ((instr & 0xFF1F) == 0x171F) callr(instr);
+	else if ((instr & 0xFF10) == 0x1700) jmpr(instr);
+	else if ((instr & 0xFF10) == 0x1710) callr(instr);
 	else if ((instr & 0xFF80) == 0x1800) lrr(instr);
+	else if ((instr & 0xFF80) == 0x1880) lrrd(instr);
 	else if ((instr & 0xFF80) == 0x1900) lrri(instr);
 	else if ((instr & 0xFF80) == 0x1980) lrrn(instr);
 	else if ((instr & 0xFF80) == 0x1A00) srr(instr);
+	else if ((instr & 0xFF80) == 0x1A80) srrd(instr);
 	else if ((instr & 0xFF80) == 0x1B00) srri(instr);
 	else if ((instr & 0xFF80) == 0x1B80) srrn(instr);
 	else if ((instr & 0xFC00) == 0x1C00) mrr(instr);
 	else if ((instr & 0xF800) == 0x2000) lrs(instr);
 	else if ((instr & 0xF800) == 0x2800) srs(instr);
 	else if ((instr & 0xFC80) == 0x3000) xorr(instr);
-	else if ((instr & 0xFC80) == 0x3080) xorc(instr);
+	else if ((instr & 0xFE80) == 0x3080) xorc(instr);
+	else if ((instr & 0xFE80) == 0x3280) not_(instr);
 	else if ((instr & 0xFC80) == 0x3400) andr(instr);
 	else if ((instr & 0xFC80) == 0x3800) orr(instr);
+	else if ((instr & 0xFE80) == 0x3C00) andc(instr);
 	else if ((instr & 0xFE80) == 0x3E00) orc(instr);
 	else if ((instr & 0xF800) == 0x4000) addr(instr);
 	else if ((instr & 0xFC00) == 0x4800) addax(instr);
 	else if ((instr & 0xFE00) == 0x4C00) add(instr);
+	else if ((instr & 0xFE00) == 0x4E00) addp(instr);
 	else if ((instr & 0xF800) == 0x5000) subr(instr);
+	else if ((instr & 0xFC00) == 0x5800) subax(instr);
 	else if ((instr & 0xFE00) == 0x5C00) sub(instr);
+	else if ((instr & 0xFE00) == 0x5E00) subp(instr);
+	else if ((instr & 0xF800) == 0x6000) movr(instr);
+	else if ((instr & 0xFC00) == 0x6800) movax(instr);
+	else if ((instr & 0xFE00) == 0x6C00) mov(instr);
+	else if ((instr & 0xFE00) == 0x6E00) movp(instr);
+	else if ((instr & 0xFC00) == 0x7000) addaxl(instr);
 	else if ((instr & 0xFE00) == 0x7400) incm(instr);
 	else if ((instr & 0xFE00) == 0x7600) inc(instr);
+	else if ((instr & 0xFE00) == 0x7800) decm(instr);
+	else if ((instr & 0xFE00) == 0x7A00) dec(instr);
+	else if ((instr & 0xFE00) == 0x7C00) neg(instr);
+	else if ((instr & 0xFE00) == 0x7E00) movnp(instr);
+	else if ((instr & 0xF700) == 0x8000) nx(instr);
 	else if ((instr & 0xF700) == 0x8100) clr(instr);
 	else if ((instr & 0xFF00) == 0x8200) cmp(instr);
+	else if ((instr & 0xFF00) == 0x8300) mulaxh(instr);
+	else if ((instr & 0xFF00) == 0x8400) clrp(instr);
+	else if ((instr & 0xFF00) == 0x8500) tstprod(instr);
+	else if ((instr & 0xFE00) == 0x8600) tstaxh(instr);
 	else if ((instr & 0xFE00) == 0x8A00) setam(instr);
 	else if ((instr & 0xFE00) == 0x8C00) setsu(instr);
 	else if ((instr & 0xFE00) == 0x8E00) sxm(instr);
+	else if ((instr & 0xF700) == 0x9000) mul(instr);
+	else if ((instr & 0xF700) == 0x9100) asr16(instr);
+	else if ((instr & 0xF600) == 0x9200) mulmvz(instr);
+	else if ((instr & 0xF600) == 0x9400) mulac(instr);
+	else if ((instr & 0xF600) == 0x9600) mulmv(instr);
+	else if ((instr & 0xE700) == 0xA000) mulx(instr);
+	else if ((instr & 0xF700) == 0xA100) abs(instr);
 	else if ((instr & 0xF700) == 0xB100) tst(instr);
+	else if ((instr & 0xE600) == 0xA200) mulxmvz(instr);
+	else if ((instr & 0xE600) == 0xA400) mulxac(instr);
+	else if ((instr & 0xE600) == 0xA600) mulxmv(instr);
+	else if ((instr & 0xE700) == 0xC000) mulc(instr);
+	else if ((instr & 0xE700) == 0xC100) cmpaxh(instr);
+	else if ((instr & 0xE600) == 0xC200) mulcmvz(instr);
+	else if ((instr & 0xE600) == 0xC400) mulcac(instr);
+	else if ((instr & 0xE600) == 0xC600) mulcmv(instr);
+	else if ((instr & 0xFC00) == 0xE000) maddx(instr);
+	else if ((instr & 0xFC00) == 0xE400) msubx(instr);
+	else if ((instr & 0xFC00) == 0xE800) maddc(instr);
+	else if ((instr & 0xFC00) == 0xEC00) msubc(instr);
+	else if ((instr & 0xFE00) == 0xF000) lsl16(instr);
+	else if ((instr & 0xFE00) == 0xF200) madd(instr);
+	else if ((instr & 0xFE00) == 0xF400) lsr16(instr);
+	else if ((instr & 0xFE00) == 0xF600) msub(instr);
+	else if ((instr & 0xFC00) == 0xF800) addpaxz(instr);
+	else if ((instr & 0xFE00) == 0xFC00) clrl(instr);
+	else if ((instr & 0xFE00) == 0xFE00) movpz(instr);
 	else {
 		runtime_error("Unknown DSP instruction at 0x%X: 0x%04X", pc - 1, instr);
 	}
@@ -471,7 +544,10 @@ void DSPInterpreter::skip() {
 	else if ((instr & 0xFEFF) == 0x0260) pc++; // ori
 	else if ((instr & 0xFFF0) == 0x0290) pc++; // jcc
 	else if ((instr & 0xFEFF) == 0x02A0) pc++; // andf
-	else if ((instr & 0xFFFF) == 0x02BF) pc++; // call
+	else if ((instr & 0xFEFF) == 0x0200) pc++; // addi
+	else if ((instr & 0xFEFF) == 0x0220) pc++; // xori
+	else if ((instr & 0xFEFF) == 0x0280) pc++; // cmpi
+	else if ((instr & 0xFFF0) == 0x02B0) pc++; // call
 	else if ((instr & 0xFEFF) == 0x02C0) pc++; // andcf
 	else if ((instr & 0xFF00) == 0x1100) pc++; // bloopi
 	else if ((instr & 0xFF00) == 0x1600) pc++; // si
@@ -481,8 +557,16 @@ bool DSPInterpreter::checkcond(int cond) {
 	if (cond == 0) return status.get(O) == status.get(S);
 	if (cond == 1) return status.get(O) != status.get(S);
 	if (cond == 2) return status.get(O) == status.get(S) && !status.get(Z);
+	if (cond == 3) return status.get(O) != status.get(S) || status.get(Z);
 	if (cond == 4) return !status.get(Z);
 	if (cond == 5) return status.get(Z);
+	if (cond == 6) return !status.get(C);
+	if (cond == 7) return status.get(C);
+	if (cond == 8) return !status.get(AS);
+	if (cond == 9) return status.get(AS);
+	if (cond == 10) return (status.get(AS) || !status.get(TB)) && !status.get(Z);
+	if (cond == 11) return (!status.get(AS) && status.get(TB)) || status.get(Z);
+	if (cond == 14) return status.get(O);
 	if (cond == 12) return !status.get(LZ);
 	if (cond == 13) return status.get(LZ);
 	if (cond == 15) return true;
@@ -491,9 +575,15 @@ bool DSPInterpreter::checkcond(int cond) {
 	return false;
 }
 
+// Z, S, AS (does not fit into 32 bits) and TB (top two bits of the 32 bit
+// value equal) of a 40 bit result [R: Dolphin DSP interpreter]
 void DSPInterpreter::updateflags(uint64_t value) {
-	status.set(Z, value == 0);
-	status.set(S, value >> 39);
+	int64_t v = (int64_t)(value << 24) >> 24;
+	status.set(Z, v == 0);
+	status.set(S, v < 0);
+	status.set(AS, v != (int32_t)v);
+	uint32_t top = ((uint32_t)v) >> 30;
+	status.set(TB, top == 0 || top == 3);
 }
 
 uint64_t DSPInterpreter::add_with_flags(uint64_t v1, uint64_t v2) {
@@ -513,11 +603,207 @@ uint64_t DSPInterpreter::add_with_flags(uint64_t v1, uint64_t v2) {
 	return result;
 }
 
+// Address register step with the wrap register (circular buffers)
+// [R: Dolphin DSP interpreter, dsp_increase_addr_reg]
+uint16_t DSPInterpreter::nextaddr(int reg, int16_t step) {
+	uint32_t a = ar[reg];
+	uint32_t w = wr[reg];
+	uint32_t s = (uint32_t)(int32_t)step;
+	uint32_t mask = (w | 1) << 1;
+	uint32_t result = a + s;
+	uint32_t carries = (result ^ a ^ s) & mask;
+	if (step >= 0) {
+		if (carries > w) {
+			result -= w + 1;
+		}
+	}
+	else {
+		if ((((result + w + 1) ^ result) & carries) <= w) {
+			result += w + 1;
+		}
+	}
+	return result;
+}
+
+// $acX.m as instructions read it: with SXM (40 bit mode) set, an
+// accumulator that does not fit into 32 bits reads as 0x7FFF or 0x8000
+// [R: Dolphin DSP interpreter]
+uint16_t DSPInterpreter::acm_saturated(const Acc40 &acc) {
+	if (status.get(SXM)) {
+		int64_t value = (int64_t)(acc.value << 24) >> 24;
+		if (value != (int32_t)value) {
+			return value > 0 ? 0x7FFF : 0x8000;
+		}
+	}
+	return acc.m;
+}
+
+// Registers 0x18-0x1F as they were when the current instruction started
+uint16_t DSPInterpreter::snapreg(int reg) {
+	if (reg == AX0L) return ext_ax[0].l;
+	if (reg == AX1L) return ext_ax[1].l;
+	if (reg == AX0H) return ext_ax[0].h;
+	if (reg == AX1H) return ext_ax[1].h;
+	if (reg == AC0L) return ext_ac[0].l;
+	if (reg == AC1L) return ext_ac[1].l;
+	if (reg == AC0M) return acm_saturated(ext_ac[0]);
+	return acm_saturated(ext_ac[1]);
+}
+
+// Extended opcode in the low 8 (7 for 0x3xxx) bits of an instruction. It
+// runs in parallel to the main instruction: it reads the registers as they
+// were before the main instruction, and its register writes come after the
+// ones of the main instruction [R: Dolphin DSP interpreter, GameCube DSP
+// manual]. That is why it runs after the main instruction here, with
+// stores taken from the registers saved in step().
 void DSPInterpreter::doext(uint16_t instr) {
 	uint8_t ext = instr & 0xFF;
-	if (ext) {
-		runtime_error("Unknown extended opcode at 0x%X: 0x%02X", pc, ext);
+	if ((ext & 0xFC) == 0x00) {} // nop
+	else if ((ext & 0xFC) == 0x04) { // dr
+		ar[ext & 3] = nextaddr(ext & 3, -1);
 	}
+	else if ((ext & 0xFC) == 0x08) { // ir
+		ar[ext & 3] = nextaddr(ext & 3, 1);
+	}
+	else if ((ext & 0xFC) == 0x0C) { // nr
+		ar[ext & 3] = nextaddr(ext & 3, ix[ext & 3]);
+	}
+	else if ((ext & 0xF0) == 0x10) { // mv
+		writereg(AX0L + ((ext >> 2) & 3), snapreg(AC0L + (ext & 3)));
+	}
+	else if ((ext & 0xE0) == 0x20) { // s, sn
+		int d = ext & 3;
+		write(ar[d], snapreg(AC0L + ((ext >> 3) & 3)));
+		ar[d] = nextaddr(d, ext & 4 ? ix[d] : 1);
+	}
+	else if ((ext & 0xC0) == 0x40) { // l, ln
+		int s = ext & 3;
+		writereg(AX0L + ((ext >> 3) & 7), read(ar[s]));
+		ar[s] = nextaddr(s, ext & 4 ? ix[s] : 1);
+	}
+	else if ((ext & 0xC0) == 0x80) { // ls, sl and their n/m variants
+		int d = (ext >> 4) & 3;
+		int s = ext & 1;
+		int kind = (ext >> 1) & 7;
+		bool n = kind == 2 || kind == 3 || kind == 4 || kind == 5;
+		bool m = kind >= 4;
+		if (ext & 2) { // sl
+			write(ar[0], snapreg(AC0M + s));
+			writereg(AX0L + d, read(ar[3]));
+		}
+		else { // ls
+			writereg(AX0L + d, read(ar[0]));
+			write(ar[3], snapreg(AC0M + s));
+		}
+		ar[0] = nextaddr(0, n ? ix[0] : 1);
+		ar[3] = nextaddr(3, m ? ix[3] : 1);
+	}
+	else { // ld, ldax and their n/m variants
+		int d = (ext >> 5) & 1;
+		int r = (ext >> 4) & 1;
+		int s = ext & 3;
+		bool n = ext & 4;
+		bool m = ext & 8;
+		// [R: Dolphin] if both addresses are in the same 1 KB area, the
+		// second load returns the word of the first address
+		int src = s == 3 ? d : s;
+		uint16_t addr1 = ar[src];
+		uint16_t addr2 = (addr1 >> 10) == (ar[3] >> 10) ? addr1 : ar[3];
+		uint16_t value1 = read(addr1);
+		uint16_t value2 = read(addr2);
+		if (s == 3) { // ldax
+			writereg(AX0H + r, value1);
+			writereg(AX0L + r, value2);
+		}
+		else { // ld
+			writereg(AX0L + d * 2, value1);
+			writereg(AX1L + r * 2, value2);
+		}
+		ar[src] = nextaddr(src, n ? ix[src] : 1);
+		ar[3] = nextaddr(3, m ? ix[3] : 1);
+	}
+}
+
+// Accumulators, AX registers and the product as signed values
+// [R: Dolphin DSP interpreter]
+int64_t DSPInterpreter::getacc(int r) {
+	return (int64_t)(ac[r].value << 24) >> 24;
+}
+
+void DSPInterpreter::setacc(int r, int64_t value) {
+	ac[r].value = (uint64_t)value & 0xFFFFFFFFFF;
+}
+
+int64_t DSPInterpreter::getax(int r) {
+	return (int32_t)ax[r].value;
+}
+
+int64_t DSPInterpreter::getprod() {
+	int64_t value = (int8_t)prod.h;
+	value <<= 32;
+	int64_t low = (int64_t)prod.m + prod.m2;
+	value += (low << 16) | prod.l;
+	return (int64_t)((uint64_t)value << 24) >> 24;
+}
+
+void DSPInterpreter::setprod(int64_t value) {
+	prod.l = value;
+	prod.m = value >> 16;
+	prod.h = (value >> 32) & 0xFF;
+	prod.m2 = 0;
+}
+
+int64_t DSPInterpreter::roundprod() {
+	int64_t value = getprod();
+	if (value & 0x10000) value = (value + 0x8000) & ~0xFFFF;
+	else value = (value + 0x7FFF) & ~0xFFFF;
+	return value;
+}
+
+// sign: 0 signed, 1 unsigned with SU, 2 unsigned a * signed b with SU;
+// the product is doubled unless AM is set [R: Dolphin DSP interpreter]
+int64_t DSPInterpreter::multiply(uint16_t a, uint16_t b, int sign) {
+	int64_t result;
+	if (sign == 1 && status.get(SU)) result = (int64_t)a * b;
+	else if (sign == 2 && status.get(SU)) result = (int64_t)a * (int16_t)b;
+	else result = (int64_t)(int16_t)a * (int16_t)b;
+	if (!status.get(AM)) result <<= 1;
+	return result;
+}
+
+// mulx and its variants: $ax0.l/h (s) times $ax1.l/h (t)
+int64_t DSPInterpreter::multiplyx(int s, int t) {
+	uint16_t v1 = s ? ax[0].h : ax[0].l;
+	uint16_t v2 = t ? ax[1].h : ax[1].l;
+	if (!s && !t) return multiply(v1, v2, 1);
+	if (!s && t) return multiply(v1, v2, 2);
+	if (s && !t) return multiply(v2, v1, 2);
+	return multiply(v1, v2, 0);
+}
+
+void DSPInterpreter::flags64(int64_t value, bool carry, bool overflow) {
+	status.set(C, carry);
+	status.set(O, overflow);
+	if (overflow) status.set(OS, true);
+	updateflags((uint64_t)value);
+}
+
+void DSPInterpreter::flags16(int16_t value) {
+	status.set(C, false);
+	status.set(O, false);
+	status.set(Z, value == 0);
+	status.set(S, value < 0);
+	status.set(AS, false);
+	uint16_t top = (uint16_t)value >> 14;
+	status.set(TB, top == 0 || top == 3);
+}
+
+void DSPInterpreter::addacc(int d, int64_t value) {
+	ac[d].value = add_with_flags(ac[d].value, (uint64_t)value);
+}
+
+void DSPInterpreter::subacc(int d, int64_t value) {
+	ac[d].value = add_with_flags(ac[d].value, (uint64_t)-value);
 }
 
 void DSPInterpreter::add(uint16_t instr) {
@@ -529,7 +815,7 @@ void DSPInterpreter::add(uint16_t instr) {
 void DSPInterpreter::addax(uint16_t instr) {
 	int d = (instr >> 8) & 1;
 	int s = (instr >> 9) & 1;
-	ac[d].value = add_with_flags(ac[d].value, ax[s].value);
+	ac[d].value = add_with_flags(ac[d].value, (uint64_t)getax(s));
 	doext(instr & 0xFF);
 }
 
@@ -600,13 +886,19 @@ void DSPInterpreter::bloopi(uint16_t instr) {
 }
 
 void DSPInterpreter::call(uint16_t instr) {
-	writereg(ST0, pc + 1);
-	pc = fetch();
+	uint16_t target = fetch();
+	if (checkcond(instr & 0xF)) {
+		writereg(ST0, pc);
+		pc = target;
+	}
 }
 
 void DSPInterpreter::callr(uint16_t instr) {
-	writereg(ST0, pc);
-	pc = readreg((instr >> 5) & 7);
+	if (checkcond(instr & 0xF)) {
+		uint16_t target = readreg((instr >> 5) & 7);
+		writereg(ST0, pc);
+		pc = target;
+	}
 }
 
 void DSPInterpreter::clr(uint16_t instr) {
@@ -621,7 +913,7 @@ void DSPInterpreter::cmp(uint16_t instr) {
 }
 
 void DSPInterpreter::iar(uint16_t instr) {
-	ar[instr & 3]++;
+	ar[instr & 3] = nextaddr(instr & 3, 1);
 }
 
 void DSPInterpreter::ilrr(uint16_t instr) {
@@ -629,7 +921,9 @@ void DSPInterpreter::ilrr(uint16_t instr) {
 }
 
 void DSPInterpreter::ilrri(uint16_t instr) {
-	ac[(instr >> 8) & 1].m = read_code(ar[instr & 3]++);
+	int s = instr & 3;
+	ac[(instr >> 8) & 1].m = read_code(ar[s]);
+	ar[s] = nextaddr(s, 1);
 }
 
 void DSPInterpreter::inc(uint16_t instr) {
@@ -652,11 +946,25 @@ void DSPInterpreter::jcc(uint16_t instr) {
 }
 
 void DSPInterpreter::jmpr(uint16_t instr) {
-	pc = readreg((instr >> 5) & 7);
+	if (checkcond(instr & 0xF)) {
+		pc = readreg((instr >> 5) & 7);
+	}
 }
 
 void DSPInterpreter::loop(uint16_t instr) {
 	uint16_t count = readreg(instr & 0x1F);
+	if (count) {
+		writereg(ST0, pc);
+		writereg(ST2, pc);
+		writereg(ST3, count);
+	}
+	else {
+		skip();
+	}
+}
+
+void DSPInterpreter::loopi(uint16_t instr) {
+	uint16_t count = instr & 0xFF;
 	if (count) {
 		writereg(ST0, pc);
 		writereg(ST2, pc);
@@ -684,13 +992,15 @@ void DSPInterpreter::lrr(uint16_t instr) {
 }
 
 void DSPInterpreter::lrri(uint16_t instr) {
-	writereg(instr & 0x1F, read(ar[(instr >> 5) & 3]++));
+	int s = (instr >> 5) & 3;
+	writereg(instr & 0x1F, read(ar[s]));
+	ar[s] = nextaddr(s, 1);
 }
 
 void DSPInterpreter::lrrn(uint16_t instr) {
 	int s = (instr >> 5) & 3;
 	writereg(instr & 0x1F, read(ar[s]));
-	ar[s] += ix[s];
+	ar[s] = nextaddr(s, ix[s]);
 }
 
 void DSPInterpreter::lrs(uint16_t instr) {
@@ -738,12 +1048,16 @@ void DSPInterpreter::orr(uint16_t instr) {
 }
 
 void DSPInterpreter::ret(uint16_t instr) {
-	pc = readreg(ST0);
+	if (checkcond(instr & 0xF)) {
+		pc = readreg(ST0);
+	}
 }
 
 void DSPInterpreter::rti(uint16_t instr) {
-	status = readreg(ST1);
-	pc = readreg(ST0);
+	if (checkcond(instr & 0xF)) {
+		status = readreg(ST1);
+		pc = readreg(ST0);
+	}
 }
 
 void DSPInterpreter::sbclr(uint16_t instr) {
@@ -779,13 +1093,14 @@ void DSPInterpreter::srr(uint16_t instr) {
 
 void DSPInterpreter::srri(uint16_t instr) {
 	int d = (instr >> 5) & 3;
-	write(ar[d]++, readreg(instr & 0x1F));
+	write(ar[d], readreg(instr & 0x1F));
+	ar[d] = nextaddr(d, 1);
 }
 
 void DSPInterpreter::srrn(uint16_t instr) {
 	int d = (instr >> 5) & 3;
 	write(ar[d], readreg(instr & 0x1F));
-	ar[d] += ix[d];
+	ar[d] = nextaddr(d, ix[d]);
 }
 
 void DSPInterpreter::srs(uint16_t instr) {
@@ -828,4 +1143,418 @@ void DSPInterpreter::xorr(uint16_t instr) {
 	ac[d].m ^= ax[s].h;
 	updateflags(ac[d].value);
 	doext(instr & 0x7F);
+}
+
+void DSPInterpreter::abs(uint16_t instr) {
+	int d = (instr >> 11) & 1;
+	int64_t value = getacc(d);
+	if (value < 0) value = -value;
+	setacc(d, value);
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::addaxl(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	int s = (instr >> 9) & 1;
+	addacc(d, ax[s].l);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::addp(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	addacc(d, getprod());
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::addpaxz(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	int s = (instr >> 9) & 1;
+	ac[d].value = add_with_flags((uint64_t)roundprod(), (uint64_t)(getax(s) & ~0xFFFF));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::andc(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	ac[d].m &= ac[1 - d].m;
+	flags16(ac[d].m);
+	doext(instr & 0x7F);
+}
+
+void DSPInterpreter::asr16(uint16_t instr) {
+	int d = (instr >> 11) & 1;
+	setacc(d, getacc(d) >> 16);
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::clrl(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	int64_t value = getacc(d);
+	if (value & 0x10000) value = (value + 0x8000) & ~0xFFFF;
+	else value = (value + 0x7FFF) & ~0xFFFF;
+	setacc(d, value);
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::clrp(uint16_t instr) {
+	prod.l = 0;
+	prod.m = 0xFFF0;
+	prod.h = 0xFF;
+	prod.m2 = 0x10;
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::dec(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	subacc(d, 1);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::decm(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	subacc(d, 0x10000);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::lsl16(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	setacc(d, getacc(d) << 16);
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::lsr16(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	ac[d].value = (ac[d].value & 0xFFFFFFFFFF) >> 16;
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::maddc(uint16_t instr) {
+	int s = (instr >> 9) & 1;
+	int t = (instr >> 8) & 1;
+	setprod(getprod() + multiply(acm_saturated(ac[s]), ax[t].h, 0));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::madd(uint16_t instr) {
+	int s = (instr >> 8) & 1;
+	setprod(getprod() + multiply(ax[s].l, ax[s].h, 0));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::maddx(uint16_t instr) {
+	int s = (instr >> 9) & 1;
+	int t = (instr >> 8) & 1;
+	setprod(getprod() + multiplyx(s, t));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mov(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	setacc(d, getacc(1 - d));
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::movax(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	int s = (instr >> 9) & 1;
+	setacc(d, getax(s));
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::movnp(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	setacc(d, -getprod());
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::movp(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	setacc(d, getprod());
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::movpz(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	setacc(d, roundprod());
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::movr(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	int s = (instr >> 9) & 3;
+	setacc(d, (int64_t)(int16_t)readreg(AX0L + s) << 16);
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::msubc(uint16_t instr) {
+	int s = (instr >> 9) & 1;
+	int t = (instr >> 8) & 1;
+	setprod(getprod() - multiply(acm_saturated(ac[s]), ax[t].h, 0));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::msub(uint16_t instr) {
+	int s = (instr >> 8) & 1;
+	setprod(getprod() - multiply(ax[s].l, ax[s].h, 0));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::msubx(uint16_t instr) {
+	int s = (instr >> 9) & 1;
+	int t = (instr >> 8) & 1;
+	setprod(getprod() - multiplyx(s, t));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mul(uint16_t instr) {
+	int s = (instr >> 11) & 1;
+	setprod(multiply(ax[s].l, ax[s].h, 0));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulac(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 11) & 1;
+	int64_t acc = getacc(r) + getprod();
+	setprod(multiply(ax[s].l, ax[s].h, 0));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulaxh(uint16_t instr) {
+	setprod(multiply(ax[0].h, ax[0].h, 0));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulc(uint16_t instr) {
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	setprod(multiply(acm_saturated(ac[s]), ax[t].h, 0));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulcac(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	int64_t acc = getacc(r) + getprod();
+	setprod(multiply(acm_saturated(ac[s]), ax[t].h, 0));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulcmv(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	int64_t acc = getprod();
+	setprod(multiply(acm_saturated(ac[s]), ax[t].h, 0));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulcmvz(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	int64_t acc = roundprod();
+	setprod(multiply(acm_saturated(ac[s]), ax[t].h, 0));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulmv(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 11) & 1;
+	int64_t acc = getprod();
+	setprod(multiply(ax[s].l, ax[s].h, 0));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulmvz(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 11) & 1;
+	int64_t acc = roundprod();
+	setprod(multiply(ax[s].l, ax[s].h, 0));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulx(uint16_t instr) {
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	setprod(multiplyx(s, t));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulxac(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	int64_t acc = getacc(r) + getprod();
+	setprod(multiplyx(s, t));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulxmv(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	int64_t acc = getprod();
+	setprod(multiplyx(s, t));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::mulxmvz(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int s = (instr >> 12) & 1;
+	int t = (instr >> 11) & 1;
+	int64_t acc = roundprod();
+	setprod(multiplyx(s, t));
+	setacc(r, acc);
+	flags64(getacc(r), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::neg(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	setacc(d, -getacc(d));
+	flags64(getacc(d), false, false);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::not_(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	ac[d].m = ~ac[d].m;
+	flags16(ac[d].m);
+	doext(instr & 0x7F);
+}
+
+void DSPInterpreter::nx(uint16_t instr) {
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::subax(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	int s = (instr >> 9) & 1;
+	subacc(d, getax(s));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::subp(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	subacc(d, getprod());
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::tstaxh(uint16_t instr) {
+	flags16(ax[(instr >> 8) & 1].h);
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::tstprod(uint16_t instr) {
+	flags64(getprod(), false, false);
+	doext(instr & 0xFF);
+}
+
+// Compare $acS with $axR.h << 16 [R: Dolphin DSP interpreter]
+void DSPInterpreter::cmpaxh(uint16_t instr) {
+	int s = (instr >> 11) & 1;
+	int r = (instr >> 12) & 1;
+	add_with_flags(ac[s].value, (uint64_t)-((int64_t)(int16_t)ax[r].h << 16));
+	doext(instr & 0xFF);
+}
+
+void DSPInterpreter::dar(uint16_t instr) {
+	ar[instr & 3] = nextaddr(instr & 3, -1);
+}
+
+void DSPInterpreter::subarn(uint16_t instr) {
+	int d = instr & 3;
+	ar[d] = nextaddr(d, -(int16_t)ix[d]);
+}
+
+void DSPInterpreter::addarn(uint16_t instr) {
+	int d = instr & 3;
+	ar[d] = nextaddr(d, ix[(instr >> 2) & 3]);
+}
+
+void DSPInterpreter::addi(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	addacc(d, (int64_t)(int16_t)fetch() << 16);
+}
+
+void DSPInterpreter::xori(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	ac[d].m ^= fetch();
+	flags16(ac[d].m);
+	status.set(AS, getacc(d) != (int32_t)getacc(d));
+}
+
+void DSPInterpreter::cmpi(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	add_with_flags(ac[d].value, (uint64_t)-((int64_t)(int16_t)fetch() << 16));
+}
+
+void DSPInterpreter::cmpis(uint16_t instr) {
+	int d = (instr >> 8) & 1;
+	add_with_flags(ac[d].value, (uint64_t)-((int64_t)sign8(instr & 0xFF) << 16));
+}
+
+void DSPInterpreter::ilrrd(uint16_t instr) {
+	int s = instr & 3;
+	ac[(instr >> 8) & 1].m = read_code(ar[s]);
+	ar[s] = nextaddr(s, -1);
+}
+
+void DSPInterpreter::ilrrn(uint16_t instr) {
+	int s = instr & 3;
+	ac[(instr >> 8) & 1].m = read_code(ar[s]);
+	ar[s] = nextaddr(s, ix[s]);
+}
+
+void DSPInterpreter::lrrd(uint16_t instr) {
+	int s = (instr >> 5) & 3;
+	writereg(instr & 0x1F, read(ar[s]));
+	ar[s] = nextaddr(s, -1);
+}
+
+void DSPInterpreter::srrd(uint16_t instr) {
+	int d = (instr >> 5) & 3;
+	write(ar[d], readreg(instr & 0x1F));
+	ar[d] = nextaddr(d, -1);
+}
+
+void DSPInterpreter::asl(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	setacc(r, getacc(r) << (instr & 0x3F));
+	flags64(getacc(r), false, false);
+}
+
+void DSPInterpreter::asr(uint16_t instr) {
+	int r = (instr >> 8) & 1;
+	int shift = (0x40 - (instr & 0x3F)) & 0x3F;
+	setacc(r, getacc(r) >> shift);
+	flags64(getacc(r), false, false);
 }
