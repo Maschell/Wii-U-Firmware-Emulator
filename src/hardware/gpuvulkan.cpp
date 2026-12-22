@@ -11,6 +11,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 
 #include <cmath>
@@ -19,6 +20,17 @@
 
 typedef GPUShaderTranslator Translator;
 
+// Threads that run the vertex shader, including the GPU thread
+static const int VERTEX_THREADS = 8;
+// Commands go to the host GPU after this many draws or pixels (of their
+// bounding boxes), so that it has work while the CPU prepares the next draws
+static const uint32_t SUBMIT_DRAWS = 8;
+static const uint64_t SUBMIT_PIXELS = 256 * 1024;
+// A flush compares the results with memory in blocks of this size, on several
+// threads
+static const uint32_t READBACK_BLOCK = 256 * 1024;
+// Largest memory range that is copied before a texture is decoded
+static const uint64_t SNAPSHOT_LIMIT = 64 * 1024 * 1024;
 static const VkDeviceSize HOST_BUFFER_SIZE = 64 << 20;
 static const VkDeviceSize ALIGNMENT = 256; // >= minStorageBufferOffsetAlignment of every device
 static const uint32_t MAX_SETS = 1024; // descriptor sets per batch
@@ -63,6 +75,13 @@ static uint32_t texture_size(const GPUTextureUnit::Texture &t) {
 	return pitch * ((rows + 127) / 128 * 128) * GPUTextureUnit::format_bits(t.element.format) / 8 * slices * t.samples;
 }
 
+static bool touches_device(uint64_t start, uint64_t end) {
+	for (uint64_t addr = start & ~(uint64_t)0xFFFFF; addr < end; addr += 0x100000) {
+		if (addr > 0xFFFFFFFF || isHardware((uint32_t)addr)) return true;
+	}
+	return false;
+}
+
 static double seconds_since(std::chrono::steady_clock::time_point start) {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
@@ -80,7 +99,8 @@ GPUVulkanRenderer::GPUVulkanRenderer(PhysicalMemory *physmem, const GPUTiling *t
 	warnings("GPU Vulkan renderer"),
 	textures(physmem, tiling),
 	shader(physmem, &textures),
-	assembler(physmem, &shader, &warnings),
+	pool(ThreadPool::renderer_threads(VERTEX_THREADS)),
+	assembler(physmem, &shader, &warnings, &pool),
 	translator(physmem, &warnings)
 {
 	this->physmem = physmem;
@@ -96,6 +116,10 @@ GPUVulkanRenderer::GPUVulkanRenderer(PhysicalMemory *physmem, const GPUTiling *t
 	dummy = DeviceBuffer{VK_NULL_HANDLE, VK_NULL_HANDLE, 0};
 	descriptor_sets = 0;
 	recording = false;
+	submitted = 0;
+	unsubmitted_draws = 0;
+	unsubmitted_pixels = 0;
+	query_pool = VK_NULL_HANDLE;
 	init();
 	reset();
 }
@@ -112,13 +136,6 @@ void GPUVulkanRenderer::init() {
 	pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	pool_info.queueFamilyIndex = vk.queue_family;
 	VulkanDevice::check(vk.vkCreateCommandPool(device, &pool_info, nullptr, &command_pool), "vkCreateCommandPool");
-
-	VkCommandBufferAllocateInfo buffer_info = {};
-	buffer_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	buffer_info.commandPool = command_pool;
-	buffer_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	buffer_info.commandBufferCount = 1;
-	VulkanDevice::check(vk.vkAllocateCommandBuffers(device, &buffer_info, &command_buffer), "vkAllocateCommandBuffers");
 
 	VkFenceCreateInfo fence_info = {};
 	fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -167,7 +184,17 @@ void GPUVulkanRenderer::init() {
 	VulkanDevice::check(vk.vkCreateShaderModule(device, &module_info, nullptr, &raster_vs), "vkCreateShaderModule");
 
 	create_buffer(&dummy, 256);
+
+#if GPU_VULKAN_PROFILE
+	VkQueryPoolCreateInfo query_info = {};
+	query_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+	query_info.queryCount = MAX_SETS * 2;
+	VulkanDevice::check(vk.vkCreateQueryPool(device, &query_info, nullptr, &query_pool), "vkCreateQueryPool");
+#endif
 	init_srgb_tables();
+	translator.host_fma = test_fma();
+	if (!translator.host_fma) Logger::warning("GPU Vulkan renderer: the host GPU does not fuse Fma(), using slower code");
 }
 
 void GPUVulkanRenderer::destroy() {
@@ -197,6 +224,7 @@ void GPUVulkanRenderer::destroy() {
 		vk.vkFreeMemory(device, buffer.memory, nullptr);
 	}
 	destroy_buffer(&dummy);
+	if (query_pool) vk.vkDestroyQueryPool(device, query_pool, nullptr);
 	vk.vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
 	vk.vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
 	vk.vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
@@ -228,6 +256,15 @@ void GPUVulkanRenderer::reset() {
 	upload_time = 0;
 	upload_count = 0;
 	download_time = 0;
+	profile_entries.clear();
+	profile_totals.clear();
+	profile_wait = profile_front = profile_texture = profile_draw = profile_compile = 0;
+	profile_shade = 0;
+	profile_vertices = profile_triangles = 0;
+	profile_programs = 0;
+	profile_bytes = 0;
+	flush_cause = "command processor";
+	profile_start = std::chrono::steady_clock::now();
 }
 
 void GPUVulkanRenderer::warn_once(uint32_t key, const std::string &message) {
@@ -278,24 +315,151 @@ void GPUVulkanRenderer::init_srgb_tables() {
 
 // Command buffer and memory
 
+// GPUShaderTranslator::host_fma: with x from a buffer, so that nothing is
+// computed at compile time, (1 + x)^2 - (1 + 2x) is x^2 if the operation
+// rounds once, else 0
+bool GPUVulkanRenderer::test_fma() {
+	typedef SPIRVModule S;
+	const float x[2] = {std::ldexp(1.0f, -12), std::ldexp(1.0f, -30)}; // for float and double
+
+	SPIRVModule m;
+	m.capability(1); // Shader
+	m.capability(10); // Float64
+	uint32_t t_void = m.type_void(), t_float = m.type_float(), t_double = m.type_double();
+	uint32_t t_words = m.type_runtime_array(t_float);
+	m.decorate(t_words, S::DECORATION_ARRAY_STRIDE, {4});
+	uint32_t t_block = m.type_struct({t_words});
+	m.decorate(t_block, S::DECORATION_BLOCK);
+	m.member_decorate(t_block, 0, S::DECORATION_OFFSET, {0});
+	uint32_t buffer = m.variable(m.type_pointer(S::STORAGE_BUFFER, t_block), S::STORAGE_BUFFER);
+	m.decorate(buffer, S::DECORATION_DESCRIPTOR_SET, {0});
+	m.decorate(buffer, S::DECORATION_BINDING, {0});
+	uint32_t main = m.begin_function(t_void, m.type_function(t_void));
+	for (uint32_t i = 0; i < 2; i++) {
+		uint32_t type = i ? t_double : t_float;
+		uint32_t one = i ? m.const_double(1) : m.const_float(1);
+		uint32_t pointer = m.op(S::OpAccessChain, m.type_pointer(S::STORAGE_BUFFER, t_float),
+			{buffer, m.const_uint(0), m.const_uint(i)});
+		uint32_t value = m.op(S::OpLoad, t_float, {pointer});
+		if (i) value = m.op(S::OpFConvert, type, {value});
+		uint32_t a = m.op(S::OpFAdd, type, {one, value});
+		uint32_t c = m.op(S::OpFNegate, type, {m.op(S::OpFAdd, type, {a, value})});
+		uint32_t result = m.ext(S::GLSL_Fma, type, {a, a, c});
+		if (i) result = m.op(S::OpFConvert, t_float, {result});
+		m.op_void(S::OpStore, {pointer, result});
+	}
+	m.op_void(S::OpReturn, {});
+	m.end_function();
+	m.entry_point(S::MODEL_GLCOMPUTE, main, "main", {});
+	m.execution_mode(main, S::MODE_LOCAL_SIZE, {1, 1, 1});
+	std::vector<uint32_t> code = m.finish();
+
+	VkShaderModuleCreateInfo info = {};
+	info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	info.codeSize = code.size() * 4;
+	info.pCode = code.data();
+	VkShaderModule module;
+	VulkanDevice::check(vk.vkCreateShaderModule(vk.device, &info, nullptr, &module), "vkCreateShaderModule");
+	VkComputePipelineCreateInfo pipeline_info = {};
+	pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeline_info.stage.module = module;
+	pipeline_info.stage.pName = "main";
+	pipeline_info.layout = pipeline_layout;
+	VkPipeline pipeline;
+	VulkanDevice::check(vk.vkCreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline),
+		"vkCreateComputePipelines");
+
+	begin_batch();
+	Allocation memory = allocate_upload(sizeof(x));
+	memcpy(memory.data, x, sizeof(x));
+	VkDescriptorSet set = allocate_set();
+	VkDescriptorBufferInfo buffer_info = {memory.buffer, memory.offset, sizeof(x)};
+	VkWriteDescriptorSet write = {};
+	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	write.dstSet = set;
+	write.descriptorCount = 1;
+	write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	write.pBufferInfo = &buffer_info;
+	vk.vkUpdateDescriptorSets(vk.device, 1, &write, 0, nullptr);
+	vk.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+	vk.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
+	vk.vkCmdDispatch(command_buffer, 1, 1, 1);
+	submit_and_wait();
+	float result[2];
+	memcpy(result, memory.data, sizeof(result));
+	vk.vkDestroyPipeline(vk.device, pipeline, nullptr);
+	vk.vkDestroyShaderModule(vk.device, module, nullptr);
+	return result[0] == x[0] * x[0] && result[1] == x[1] * x[1];
+}
+
 void GPUVulkanRenderer::begin_batch() {
 	if (recording) return;
+	begin_commands();
+	recording = true;
+#if GPU_VULKAN_PROFILE
+	vk.vkCmdResetQueryPool(command_buffer, query_pool, 0, MAX_SETS * 2);
+#endif
+}
+
+void GPUVulkanRenderer::begin_commands() {
+	if (submitted == command_buffers.size()) {
+		VkCommandBufferAllocateInfo info = {};
+		info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		info.commandPool = command_pool;
+		info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		info.commandBufferCount = 1;
+		VkCommandBuffer buffer;
+		VulkanDevice::check(vk.vkAllocateCommandBuffers(vk.device, &info, &buffer), "vkAllocateCommandBuffers");
+		command_buffers.push_back(buffer);
+	}
+	command_buffer = command_buffers[submitted];
 	VkCommandBufferBeginInfo info = {};
 	info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	VulkanDevice::check(vk.vkBeginCommandBuffer(command_buffer, &info), "vkBeginCommandBuffer");
-	recording = true;
+	unsubmitted_draws = 0;
+	unsubmitted_pixels = 0;
+}
+
+void GPUVulkanRenderer::submit(VkFence signal) {
+	VulkanDevice::check(vk.vkEndCommandBuffer(command_buffer), "vkEndCommandBuffer");
+	VkSubmitInfo info = {};
+	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	info.commandBufferCount = 1;
+	info.pCommandBuffers = &command_buffer;
+	VulkanDevice::check(vk.vkQueueSubmit(vk.queue, 1, &info, signal), "vkQueueSubmit");
+	submitted++;
+}
+
+// The host GPU starts with the draws of the batch while the front end works
+// on the next ones. The barriers before every command also order the command
+// buffers, and the memory of the batch stays in use until submit_and_wait().
+void GPUVulkanRenderer::submit_early(uint64_t pixels) {
+	unsubmitted_draws++;
+	unsubmitted_pixels += pixels;
+	if (unsubmitted_draws < SUBMIT_DRAWS && unsubmitted_pixels < SUBMIT_PIXELS) return;
+	submit(VK_NULL_HANDLE);
+	begin_commands();
 }
 
 void GPUVulkanRenderer::submit_and_wait() {
 	if (!recording) return;
-	VulkanDevice::check(vk.vkEndCommandBuffer(command_buffer), "vkEndCommandBuffer");
-	VkSubmitInfo submit = {};
-	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	submit.commandBufferCount = 1;
-	submit.pCommandBuffers = &command_buffer;
-	VulkanDevice::check(vk.vkQueueSubmit(vk.queue, 1, &submit, fence), "vkQueueSubmit");
+	auto submit_start = std::chrono::steady_clock::now();
+	// The fence alone does not make the results visible to the CPU
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vk.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+		0, 1, &barrier, 0, nullptr, 0, nullptr);
+	submit(fence);
 	VulkanDevice::check(vk.vkWaitForFences(vk.device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+	profile_wait += seconds_since(submit_start);
+#if GPU_VULKAN_PROFILE
+	profile_collect();
+#endif
 	// The occlusion counts of the draws, before their memory is used again
 	for (const uint32_t *counter : zpass_pending) {
 		zpass_total[0] += counter[0];
@@ -305,12 +469,72 @@ void GPUVulkanRenderer::submit_and_wait() {
 	vk.vkResetFences(vk.device, 1, &fence);
 	vk.vkResetCommandPool(vk.device, command_pool, 0);
 	vk.vkResetDescriptorPool(vk.device, descriptor_pool, 0);
+	submitted = 0;
 	descriptor_sets = 0;
 	for (HostBuffer &buffer : uploads) buffer.used = 0;
 	for (HostBuffer &buffer : readbacks) buffer.used = 0;
 	for (DeviceBuffer &buffer : retired) destroy_buffer(&buffer);
 	retired.clear();
 	recording = false;
+}
+
+// GPU_VULKAN_PROFILE: the commands between begin and end count for a shader
+void GPUVulkanRenderer::profile_begin(uint32_t shader, uint64_t pixels) {
+	if (!query_pool) return;
+	vk.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, query_pool, profile_entries.size() * 2);
+	profile_entries.push_back(ProfileEntry{shader, pixels});
+}
+
+void GPUVulkanRenderer::profile_end() {
+	if (!query_pool) return;
+	vk.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, query_pool, profile_entries.size() * 2 - 1);
+}
+
+void GPUVulkanRenderer::profile_collect() {
+	if (profile_entries.empty()) return;
+	std::vector<uint64_t> times(profile_entries.size() * 2);
+	VulkanDevice::check(vk.vkGetQueryPoolResults(vk.device, query_pool, 0, times.size(), times.size() * 8, times.data(), 8,
+		VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+	for (size_t i = 0; i < profile_entries.size(); i++) {
+		ProfileTotal &total = profile_totals[profile_entries[i].shader];
+		total.time += (times[i * 2 + 1] - times[i * 2]) * (double)vk.properties.limits.timestampPeriod * 1e-9;
+		total.pixels += profile_entries[i].pixels;
+		total.draws++;
+	}
+	profile_entries.clear();
+}
+
+// The times since the last call, the most expensive shaders first
+void GPUVulkanRenderer::profile_log() {
+	std::vector<std::pair<uint32_t, ProfileTotal>> sorted(profile_totals.begin(), profile_totals.end());
+	std::sort(sorted.begin(), sorted.end(), [](const std::pair<uint32_t, ProfileTotal> &a, const std::pair<uint32_t, ProfileTotal> &b) {
+		return a.second.time > b.second.time;
+	});
+	double gpu = 0;
+	for (auto &it : sorted) gpu += it.second.time;
+	Logger::info("GPU profile: %i ms since the last, host GPU %i ms, CPU: wait %i ms, front end %i ms, textures %i ms, draws %i ms",
+		(int)(seconds_since(profile_start) * 1000), (int)(gpu * 1000), (int)(profile_wait * 1000),
+		(int)(profile_front * 1000), (int)(profile_texture * 1000), (int)(profile_draw * 1000));
+	Logger::info("GPU profile: %i ms vertex shader, %i vertices, %i triangles", (int)(profile_shade * 1000),
+		(int)profile_vertices, (int)profile_triangles);
+	profile_shade = 0;
+	profile_vertices = profile_triangles = 0;
+	Logger::info("GPU profile: %i programs compiled in %i ms, %i MB read back", (int)profile_programs,
+		(int)(profile_compile * 1000), (int)(profile_bytes >> 20));
+	for (auto &it : profile_causes) Logger::info("GPU profile:   %i flushes: %s", (int)it.second, it.first.c_str());
+	profile_causes.clear();
+	profile_programs = 0;
+	profile_bytes = 0;
+	profile_compile = 0;
+	for (size_t i = 0; i < sorted.size() && i < 12; i++) {
+		const ProfileTotal &total = sorted[i].second;
+		Logger::info("GPU profile:   ps 0x%08X: %i ms, %i draws, %i kpixels, %i ns per pixel", sorted[i].first,
+			(int)(total.time * 1000), (int)total.draws, (int)(total.pixels / 1000),
+			(int)(total.time * 1e9 / std::max<uint64_t>(total.pixels, 1)));
+	}
+	profile_totals.clear();
+	profile_wait = profile_front = profile_texture = profile_draw = 0;
+	profile_start = std::chrono::steady_clock::now();
 }
 
 // Every command waits for all earlier ones (correct, not fast)
@@ -568,7 +792,7 @@ GPUVulkanRenderer::Region *GPUVulkanRenderer::find_region(uint32_t start, uint32
 	auto touches = [&](const std::unique_ptr<Region> &other) {
 		return region->start < other->end && other->start < region->end;
 	};
-	if (std::any_of(regions.begin(), regions.end(), touches)) flush(); // memory has their data, no batch uses them
+	if (std::any_of(regions.begin(), regions.end(), touches)) flush_for("new region"); // memory has their data, no batch uses them
 	for (size_t i = 0; i < regions.size();) {
 		if (!touches(regions[i])) {
 			i++;
@@ -611,7 +835,7 @@ void GPUVulkanRenderer::check_region(Region *region) {
 			for (auto &surface : surfaces) {
 				if (surface->region == region) surface->last_flush = flush_count; // keeps the region
 			}
-			flush();
+			flush_for("region changed by the CPU");
 		}
 		std::vector<uint8_t> memory(size);
 		physmem->read(region->start, memory.data(), memory.size());
@@ -698,7 +922,7 @@ void GPUVulkanRenderer::flush_overlapping(uint32_t start, uint32_t end) {
 	for (auto &region : regions) {
 		for (const auto &range : region->dirty) {
 			if (start < range.second && range.first < end) {
-				flush();
+				flush_for("input overlaps");
 				return;
 			}
 		}
@@ -739,11 +963,19 @@ void GPUVulkanRenderer::sync() {
 
 // Writes back the bytes that the draws changed: the bytes that differ from
 // the snapshot the buffer was loaded from
+void GPUVulkanRenderer::flush_for(const char *cause) {
+	flush_cause = cause;
+	flush();
+}
+
 void GPUVulkanRenderer::flush() {
+	const char *cause = flush_cause;
+	flush_cause = "command processor";
 	// Memory may change before the next batch
 	for (auto &region : regions) region->checked = false;
 	if (!recording) return;
 	auto start = std::chrono::steady_clock::now();
+	profile_causes[cause]++;
 
 	std::vector<Readback> pending;
 	for (auto &region : regions) {
@@ -757,34 +989,49 @@ void GPUVulkanRenderer::flush() {
 			VkBufferCopy copy = {range.first - region->start, readback.memory.offset, range.second - range.first};
 			vk.vkCmdCopyBuffer(command_buffer, region->data.buffer, readback.memory.buffer, 1, &copy);
 			pending.push_back(readback);
+			profile_bytes += range.second - range.first;
 		}
 		region->dirty.clear();
 	}
 	submit_and_wait();
 
-	for (Readback &readback : pending) {
-		uint8_t *snapshot = &readback.region->snapshot[readback.start - readback.region->start];
-		const uint8_t *result = readback.memory.data;
-		size_t size = readback.end - readback.start;
-		if (!compare_mode) {
-			// Only the bytes that changed, found in blocks of 64
-			for (size_t i = 0; i < size;) {
-				size_t block = std::min<size_t>(64, size - i);
-				if (memcmp(&result[i], &snapshot[i], block) == 0) {
-					i += block;
+	// Only the bytes that changed go to memory, found in lines of 64 bytes. In
+	// compare mode memory differs where the renderers differ: it is not
+	// written, and the region is loaded again at its next use.
+	auto write_back = [&](uint32_t addr, uint8_t *snapshot, const uint8_t *result, size_t size) {
+		for (size_t line = 0; line < size; line += 64) {
+			size_t end = std::min<size_t>(line + 64, size);
+			if (memcmp(&result[line], &snapshot[line], end - line) == 0) continue;
+			for (size_t i = line; i < end && !compare_mode;) {
+				if (result[i] == snapshot[i]) {
+					i++;
 					continue;
 				}
-				while (result[i] == snapshot[i]) i++;
-				size_t end = i;
-				while (end < size && result[end] != snapshot[end]) end++;
-				physmem->write(readback.start + i, &result[i], end - i);
-				i = end;
+				size_t start = i;
+				while (i < end && result[i] != snapshot[i]) i++;
+				physmem->write(addr + start, &result[start], i - start);
 			}
+			memcpy(&snapshot[line], &result[line], end - line);
 		}
-		// In compare mode memory differs where the renderers differ: the
-		// region is loaded again at its next use
-		memcpy(snapshot, result, size);
+	};
+	std::vector<std::pair<const Readback *, uint32_t>> blocks; // offset
+	for (const Readback &readback : pending) {
+		for (uint32_t offset = 0; offset < readback.end - readback.start; offset += READBACK_BLOCK) {
+			blocks.emplace_back(&readback, offset);
+		}
 	}
+	std::atomic<size_t> next(0);
+	auto task = [&](int) {
+		for (size_t i = next++; i < blocks.size(); i = next++) {
+			const Readback &readback = *blocks[i].first;
+			uint32_t offset = blocks[i].second, addr = readback.start + offset;
+			write_back(addr, &readback.region->snapshot[addr - readback.region->start], readback.memory.data + offset,
+				std::min(READBACK_BLOCK, readback.end - addr));
+		}
+	};
+	if (blocks.size() < 2) task(0);
+	else pool.run_shared(task);
+
 	for (auto &surface : surfaces) {
 		Surface *s = surface.get();
 		if (!s->dirty) continue;
@@ -894,6 +1141,7 @@ GPUVulkanRenderer::Program *GPUVulkanRenderer::program(const uint32_t *regs, con
 		}
 	}
 
+	auto compile_start = std::chrono::steady_clock::now();
 	std::unique_ptr<Program> program(new Program());
 	program->config = config;
 	translator.translate(regs, config, &program->code);
@@ -966,6 +1214,8 @@ GPUVulkanRenderer::Program *GPUVulkanRenderer::program(const uint32_t *regs, con
 	VulkanDevice::check(vk.vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &program->pipeline),
 		"vkCreateGraphicsPipelines");
 
+	profile_compile += seconds_since(compile_start);
+	profile_programs++;
 	Program *result = program.get();
 	programs.emplace(key, std::move(program));
 	return result;
@@ -1030,6 +1280,9 @@ const GPUVulkanRenderer::CachedTexture *GPUVulkanRenderer::texels(const uint32_t
 	auto it = texture_cache.find(key);
 	if (it != texture_cache.end()) {
 		CachedTexture &entry = it->second;
+		// A draw keeps what its first slot of a texture found, also if another
+		// thread writes the texture now
+		if (entry.last_use == draw_count) return &entry;
 		uint32_t size = entry.range[1] - entry.range[0];
 		if (!entry.device && (!size || memcmp(physmem->hostPointer(entry.range[0]), entry.snapshot.data(), size) == 0)) {
 			entry.last_use = draw_count;
@@ -1042,18 +1295,43 @@ const GPUVulkanRenderer::CachedTexture *GPUVulkanRenderer::texels(const uint32_t
 	}
 	texture_misses++;
 
+	// Other threads (PPC, UVD) may write the texture while it is decoded. The
+	// snapshot is from before that: then the next use sees that the memory
+	// has changed.
+	std::vector<uint8_t> before;
+	uint64_t before_start = 0;
+	GPUTextureUnit::Texture texture;
+	if (GPUTextureUnit::parse_resource(res, &texture)) {
+		uint64_t size = texture_size(texture), end = texture.base + size;
+		before_start = texture.base;
+		if (texture.last_level > texture.base_level) {
+			before_start = std::min<uint64_t>(before_start, texture.mip_base);
+			end = std::max<uint64_t>(end, texture.mip_base + size);
+		}
+		if (end - before_start <= SNAPSHOT_LIMIT && !touches_device(before_start, end)) {
+			before.resize(end - before_start);
+			if (!before.empty()) memcpy(before.data(), physmem->hostPointer(before_start), before.size());
+		}
+	}
+
 	CachedTexture entry;
 	if (!textures.read_texels(regs, resource, &entry.texels, &entry.levels, entry.range)) return nullptr;
 	if (entry.range[1] <= entry.range[0]) entry.range[0] = entry.range[1] = 0;
 	// Only plain memory can be compared: a texture in device memory is read
 	// again at its next use
-	entry.device = false;
-	for (uint64_t addr = entry.range[0] & ~0xFFFFF; addr < entry.range[1]; addr += 0x100000) {
-		entry.device |= isHardware((uint32_t)addr);
-	}
+	entry.device = touches_device(entry.range[0], entry.range[1]);
 	uint32_t size = entry.device ? 0 : entry.range[1] - entry.range[0];
 	entry.snapshot.resize(size);
-	if (size) memcpy(entry.snapshot.data(), physmem->hostPointer(entry.range[0]), size);
+	if (size) {
+		if (entry.range[0] >= before_start && entry.range[1] <= before_start + before.size()) {
+			memcpy(entry.snapshot.data(), &before[entry.range[0] - before_start], size);
+		}
+		else {
+			// The range was not known before: decode again after the copy
+			memcpy(entry.snapshot.data(), physmem->hostPointer(entry.range[0]), size);
+			textures.read_texels(regs, resource, &entry.texels, &entry.levels);
+		}
+	}
 	entry.last_use = draw_count;
 
 	create_buffer(&entry.buffer, entry.texels.size() * 4);
@@ -1151,7 +1429,9 @@ const GPUVulkanRenderer::RegionTexture *GPUVulkanRenderer::region_texels(const u
 	vk.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, dec.pipeline);
 	vk.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
 	vk.vkCmdPushConstants(command_buffer, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &region->start);
+	profile_begin(0, entry.count);
 	vk.vkCmdDispatch(command_buffer, groups, 1, 1);
+	profile_end();
 	return &entry;
 }
 
@@ -1329,14 +1609,18 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	if (draw_count % 1024 == 0) {
 		Logger::info("GPU Vulkan renderer: %i draws, %i flushes, %i surface loads, %i ms uploads, %i ms flushes",
 			(int)draw_count, (int)flush_count, (int)upload_count, (int)(upload_time * 1000), (int)(download_time * 1000));
+#if GPU_VULKAN_PROFILE
+		profile_log();
+#endif
 	}
+	auto draw_start = std::chrono::steady_clock::now();
 
 	// Like GPURenderer::draw_triangles
 	bool any_target = state.depth.enabled && (state.depth.write || state.depth.stencil || state.depth.clear || state.depth.stencil_clear);
 	for (int i = 0; i < 8; i++) any_target |= state.targets[i].enabled;
 	any_target |= state.zpass_counts;
 	if (!any_target || !draw.count) return;
-	if (descriptor_sets + MAX_DRAW_SETS > MAX_SETS) flush();
+	if (descriptor_sets + MAX_DRAW_SETS > MAX_SETS) flush_for("descriptor sets");
 	flush_inputs(regs, draw);
 
 	// The front end on the CPU: the triangle records of all instances, in
@@ -1349,7 +1633,9 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	int64_t scale = 0;
 	for (uint32_t instance = 0; instance < std::max<uint32_t>(draw.instances, 1); instance++) {
 		triangles.clear();
+		auto shade_start = std::chrono::steady_clock::now();
 		assembler.assemble(instance, triangles);
+		profile_shade += seconds_since(shade_start);
 		for (const GPUPrimitiveAssembler::Triangle &t : triangles) {
 			GPUPrimitiveAssembler::Setup setup;
 			if (!GPUPrimitiveAssembler::setup(state, t, &setup)) continue;
@@ -1363,6 +1649,9 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 			scale = setup.scale;
 		}
 	}
+	profile_front += seconds_since(draw_start);
+	profile_triangles += count;
+	profile_vertices += (uint64_t)draw.count * std::max<uint32_t>(draw.instances, 1);
 	if (!count) return;
 	if (box.x1 > (int32_t)VIEWPORT_SIZE || box.y1 > (int32_t)VIEWPORT_SIZE) {
 		warn_once(0x10000000, "draw outside of the host viewport");
@@ -1422,6 +1711,7 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 		}
 	}
 	upload_time += seconds_since(texture_start);
+	profile_texture += seconds_since(texture_start);
 	begin_batch();
 
 	// Draw data
@@ -1571,6 +1861,7 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	rendering.renderArea.extent.width = VIEWPORT_SIZE;
 	rendering.renderArea.extent.height = VIEWPORT_SIZE;
 	rendering.layerCount = 1;
+	profile_begin(regs[SQ_PGM_START_PS / 4] << 8, (uint64_t)std::max(box.x1 - box.x0, 0) * std::max(box.y1 - box.y0, 0));
 	vk.vkCmdBeginRendering(command_buffer, &rendering);
 	vk.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, prog->pipeline);
 	vk.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &set, 0, nullptr);
@@ -1580,6 +1871,7 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	vk.vkCmdSetScissor(command_buffer, 0, 1, &vkscissor);
 	vk.vkCmdDraw(command_buffer, count * 6, 1, 0, 0);
 	vk.vkCmdEndRendering(command_buffer);
+	profile_end();
 
 	// Elements inside of the triangle boxes may have changed
 	auto mark = [&](Surface *s) {
@@ -1594,6 +1886,8 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 		if (colors[i]) mark(colors[i]);
 	}
 	if (depth) mark(depth);
+	submit_early((uint64_t)std::max(box.x1 - box.x0, 0) * std::max(box.y1 - box.y0, 0));
+	profile_draw += seconds_since(draw_start);
 
 	if (logging) {
 		Logger::info(

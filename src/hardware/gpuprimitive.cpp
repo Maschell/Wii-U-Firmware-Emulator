@@ -2,17 +2,24 @@
 #include "hardware/gpuregs.h"
 
 #include "common/stringutils.h"
+#include "common/threadpool.h"
 
 #include "physicalmemory.h"
 
 #include <algorithm>
-#include <map>
+#include <atomic>
+#include <unordered_map>
 
 #include <cmath>
 #include <cstring>
 
 
 static const uint32_t MAX_GPRS = 128;
+
+// Draws with fewer vertices are shaded on the GPU thread alone; the threads
+// take blocks of vertices
+static const size_t PARALLEL_MIN_VERTICES = 32;
+static const size_t VERTEX_BLOCK = 8;
 
 
 static float as_float(uint32_t value) {
@@ -35,17 +42,20 @@ static void swap_bytes(uint8_t *data, uint32_t size, uint32_t endian) {
 }
 
 
-GPUPrimitiveAssembler::GPUPrimitiveAssembler(PhysicalMemory *physmem, GPUShader *shader, GPUWarnings *warnings) {
+GPUPrimitiveAssembler::GPUPrimitiveAssembler(PhysicalMemory *physmem, GPUShader *shader, GPUWarnings *warnings,
+	ThreadPool *pool)
+{
 	this->physmem = physmem;
 	this->shader = shader;
 	this->warnings = warnings;
+	this->pool = pool;
 	regs = nullptr;
 	state = nullptr;
 	prim = 0;
 	vs_program = 0;
 	logging = false;
 	triangles = nullptr;
-	gprs.resize(MAX_GPRS);
+	gprs.resize(MAX_GPRS * pool->size());
 }
 
 void GPUPrimitiveAssembler::warn_once(uint32_t key, const char *message) {
@@ -119,8 +129,8 @@ void GPUPrimitiveAssembler::vertex_inputs(const uint32_t *regs, uint32_t index, 
 	gprs[0].v[3] = instance;
 }
 
-bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex) {
-	vertex_inputs(regs, index, instance, gprs.data());
+bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, GPUVector *gprs, Vertex *vertex) {
+	vertex_inputs(regs, index, instance, gprs);
 
 	GPUShader::Exports exports;
 	exports.pos_mask = 0;
@@ -129,7 +139,7 @@ bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, Vert
 	exports.killed = false;
 	exports.stream = nullptr;
 	exports.depth_written = false;
-	shader->run(context, GPUShader::TYPE_VERTEX, vs_program, gprs.data(), &exports);
+	shader->run(context, GPUShader::TYPE_VERTEX, vs_program, gprs, &exports);
 
 	if (!(exports.pos_mask & 1)) {
 		warn_once(0x07000000, "vertex shader without position export");
@@ -176,28 +186,41 @@ void GPUPrimitiveAssembler::project(Vertex *vertex) {
 
 void GPUPrimitiveAssembler::assemble(uint32_t instance, std::vector<Triangle> &triangles) {
 	this->triangles = &triangles;
-	vertices.clear();
 	extra_vertices.clear();
 
 	// Every vertex is shaded once per instance (post transform cache)
-	std::map<uint32_t, const Vertex *> cache;
-	std::vector<const Vertex *> shaded(draw.count);
+	std::unordered_map<uint32_t, uint32_t> cache;
+	std::vector<uint32_t> slots(draw.count);
+	indices.clear();
 	for (uint32_t i = 0; i < draw.count; i++) {
 		uint32_t index = fetch_index(physmem, draw, i);
-		auto it = cache.find(index);
-		if (it == cache.end()) {
-			Vertex vertex;
-			if (!shade_vertex(index, instance, &vertex)) {
-				shaded[i] = nullptr;
-				continue;
-			}
-			vertices.push_back(vertex);
-			it = cache.emplace(index, &vertices.back()).first;
-			if (logging && vertex_log.size() < 400) {
-				vertex_log += StringUtils::format(" (%f %f %f)", vertex.x, vertex.y, vertex.z);
+		auto entry = cache.emplace(index, (uint32_t)indices.size());
+		if (entry.second) indices.push_back(index);
+		slots[i] = entry.first->second;
+	}
+	vertices.resize(indices.size());
+	valid.assign(indices.size(), 0);
+
+	// The vertices do not depend on each other
+	std::atomic<size_t> next(0);
+	auto shade = [&](int thread) {
+		for (size_t start = next.fetch_add(VERTEX_BLOCK); start < indices.size(); start = next.fetch_add(VERTEX_BLOCK)) {
+			size_t end = std::min(start + VERTEX_BLOCK, indices.size());
+			for (size_t i = start; i < end; i++) {
+				valid[i] = shade_vertex(indices[i], instance, &gprs[thread * MAX_GPRS], &vertices[i]);
 			}
 		}
-		shaded[i] = it->second;
+	};
+	if (indices.size() < PARALLEL_MIN_VERTICES) shade(0);
+	else pool->run_shared(shade);
+
+	std::vector<const Vertex *> shaded(draw.count);
+	for (uint32_t i = 0; i < draw.count; i++) {
+		shaded[i] = valid[slots[i]] ? &vertices[slots[i]] : nullptr;
+	}
+	for (size_t i = 0; logging && i < vertices.size() && vertex_log.size() < 400; i++) {
+		if (!valid[i]) continue;
+		vertex_log += StringUtils::format(" (%f %f %f)", vertices[i].x, vertices[i].y, vertices[i].z);
 	}
 
 	auto triangle = [&](uint32_t a, uint32_t b, uint32_t c) {

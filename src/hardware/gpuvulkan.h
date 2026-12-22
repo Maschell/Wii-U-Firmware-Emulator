@@ -7,8 +7,10 @@
 #include "hardware/gputexture.h"
 #include "hardware/gputiling.h"
 
+#include "common/threadpool.h"
 #include "common/vulkan.h"
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <string>
@@ -176,7 +178,11 @@ private:
 
 	// Command buffer of the current batch
 	void begin_batch();
+	void begin_commands();
+	void submit(VkFence signal);
+	void submit_early(uint64_t pixels);
 	void submit_and_wait();
+	void flush_for(const char *cause);
 	void barrier();
 
 	Allocation allocate_upload(VkDeviceSize size);
@@ -210,6 +216,7 @@ private:
 	const Decoder &decoder(const GPUTextureUnit::Texture &texture);
 	void flush_inputs(const uint32_t *regs, const Draw &draw);
 	void init_srgb_tables();
+	bool test_fma();
 
 	void warn_once(uint32_t key, const std::string &message);
 
@@ -219,7 +226,11 @@ private:
 
 	VulkanDevice vk;
 	VkCommandPool command_pool;
-	VkCommandBuffer command_buffer;
+	std::vector<VkCommandBuffer> command_buffers; // of the batch, recorded and submitted one after the other
+	size_t submitted; // command buffers of the batch that the host GPU has
+	uint32_t unsubmitted_draws; // in the current command buffer
+	uint64_t unsubmitted_pixels;
+	VkCommandBuffer command_buffer; // the one that is recorded
 	VkFence fence;
 	VkDescriptorSetLayout set_layout;
 	VkPipelineLayout pipeline_layout;
@@ -247,6 +258,7 @@ private:
 	GPUWarnings warnings;
 	GPUTextureUnit textures; // of the vertex shader; decodes the texels of the pixel shader
 	GPUShader shader;
+	ThreadPool pool; // before the assembler, which uses it
 	GPUPrimitiveAssembler assembler;
 	GPUShaderTranslator translator;
 	std::vector<GPUPrimitiveAssembler::Triangle> triangles;
@@ -264,4 +276,30 @@ private:
 	uint64_t upload_count; // surfaces
 	double upload_time; // seconds, statistics
 	double download_time;
+
+	// GPU_VULKAN_PROFILE (config.h)
+	struct ProfileEntry {
+		uint32_t shader; // address of the pixel shader, 0 = texture decoder
+		uint64_t pixels; // of the bounding box
+	};
+	struct ProfileTotal {
+		double time; // seconds on the host GPU
+		uint64_t pixels;
+		uint32_t draws;
+	};
+	void profile_begin(uint32_t shader, uint64_t pixels);
+	void profile_end();
+	void profile_collect();
+	void profile_log();
+	VkQueryPool query_pool;
+	std::vector<ProfileEntry> profile_entries; // of the batch, two queries each
+	std::map<uint32_t, ProfileTotal> profile_totals;
+	uint64_t profile_vertices, profile_triangles;
+	double profile_shade;
+	double profile_wait, profile_front, profile_texture, profile_draw, profile_compile; // seconds of the CPU
+	uint32_t profile_programs; // compiled
+	uint64_t profile_bytes; // read back
+	const char *flush_cause; // of the next flush
+	std::map<std::string, uint32_t> profile_causes;
+	std::chrono::steady_clock::time_point profile_start;
 };

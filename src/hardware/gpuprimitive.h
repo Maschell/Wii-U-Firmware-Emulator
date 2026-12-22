@@ -11,6 +11,7 @@
 
 
 class PhysicalMemory;
+class ThreadPool;
 
 
 // Front end of the 3D pipeline, shared by both renderers: vertex grouper
@@ -62,7 +63,8 @@ public:
 		int32_t x0, y0, x1, y1; // pixels to test (inside of the scissor), x1/y1 exclusive
 	};
 
-	GPUPrimitiveAssembler(PhysicalMemory *physmem, GPUShader *shader, GPUWarnings *warnings);
+	// pool: shades the vertices of bigger draws
+	GPUPrimitiveAssembler(PhysicalMemory *physmem, GPUShader *shader, GPUWarnings *warnings, ThreadPool *pool);
 
 	// Reads the render state of a draw; false if the draw has nothing to do
 	// (primitive type not implemented, rasterization killed)
@@ -87,7 +89,7 @@ public:
 	static void vertex_inputs(const uint32_t *regs, uint32_t index, uint32_t instance, GPUVector *gprs);
 
 private:
-	bool shade_vertex(uint32_t index, uint32_t instance, Vertex *vertex);
+	bool shade_vertex(uint32_t index, uint32_t instance, GPUVector *gprs, Vertex *vertex);
 	void project(Vertex *vertex);
 	bool clipping() const;
 	void clip(std::vector<const Vertex *> &polygon, bool closed);
@@ -102,6 +104,7 @@ private:
 	PhysicalMemory *physmem;
 	GPUShader *shader;
 	GPUWarnings *warnings;
+	ThreadPool *pool;
 
 	const uint32_t *regs;
 	const GPURenderState *state;
@@ -110,8 +113,10 @@ private:
 	GPUShader::Context context;
 	uint32_t vs_program;
 
-	std::vector<GPUVector> gprs; // of the vertex shader
-	std::deque<Vertex> vertices; // shaded vertices of the instance
+	std::vector<GPUVector> gprs; // of the vertex shader, MAX_GPRS for each thread
+	std::vector<uint32_t> indices; // of the instance, each one once
+	std::vector<Vertex> vertices; // shaded vertices of the instance, like indices
+	std::vector<uint8_t> valid; // the vertex has a position
 	std::deque<Vertex> extra_vertices; // derived RECTLIST, line and point corners, clipped vertices
 	std::vector<Triangle> *triangles; // output of assemble
 };

@@ -209,6 +209,11 @@ public:
 	// The vertex shader that draws the bounding box of every triangle record
 	void raster_vertex_shader(std::vector<uint32_t> *spirv);
 
+	// The host GPU rounds Fma() of floats and doubles once, like std::fma.
+	// GLSL.std.450 allows a multiplication and an addition instead, so the
+	// renderer tests it (GPUVulkanRenderer::test_fma).
+	bool host_fma;
+
 	// Dwords of a triangle record with n pixel shader inputs
 	static uint32_t record_size(uint32_t inputs);
 
@@ -313,6 +318,9 @@ private:
 	uint32_t fsub(uint32_t a, uint32_t b);
 	uint32_t fmul(uint32_t a, uint32_t b);
 	uint32_t div_double(uint32_t a, uint32_t b); // rounded like IEEE
+	uint32_t div_double(uint32_t a, uint32_t b, uint32_t reciprocal); // the same with 1 / b of the host GPU
+	uint32_t div_const(uint32_t a, double b); // a / b as float, see div_float
+	uint32_t div_small(uint32_t a, float b);
 	uint32_t div_float(uint32_t a, uint32_t b);
 	uint32_t to_double(uint32_t f);
 	uint32_t to_float(uint32_t d);
@@ -369,8 +377,15 @@ private:
 	// double on the raw bits
 	uint32_t is_nan_bits(uint32_t value); // bool
 	uint32_t alu_input(uint32_t value); // double, denormals flushed
+	uint32_t alu_input_float(uint32_t value); // the same as float
 	uint32_t alu_result(uint32_t value); // double -> bits
 	uint32_t alu_result2(uint32_t a, uint32_t b, uint32_t value);
+	uint32_t alu_result_float(uint32_t value); // float -> bits
+	uint32_t alu_add(uint32_t a, uint32_t b);
+	uint32_t alu_mul(uint32_t a, uint32_t b); // MUL_IEEE
+	uint32_t alu_muladd(uint32_t a, uint32_t b, uint32_t c, double scale);
+	uint32_t alu_double(uint32_t value);
+	uint32_t alu_halve(uint32_t value);
 	uint32_t bits_to_double(uint32_t value); // exact, also denormals and NaN
 	uint32_t double_to_bits(uint32_t value); // rounded to nearest even, also denormals
 	uint32_t sqrt_double(uint32_t value); // rounded like IEEE
@@ -400,7 +415,8 @@ private:
 		bool bilinear, uint32_t *raw);
 	void tex_sample_filter(const TexFetch &fetch, uint32_t level, uint32_t u, uint32_t v, uint32_t slice,
 		uint32_t magnify, uint32_t *raw);
-	void tex_blend(const TexFetch &fetch, const uint32_t *a, const uint32_t *b, uint32_t fraction, uint32_t *result);
+	void tex_blend(const TexFetch &fetch, const uint32_t *a, const uint32_t *b, uint32_t fraction,
+		bool blended, uint32_t *result);
 	uint32_t lod_log2(uint32_t length);
 	bool uses_derivatives(uint32_t program);
 	uint32_t dadd(uint32_t a, uint32_t b);

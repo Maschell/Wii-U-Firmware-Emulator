@@ -100,6 +100,20 @@ static uint32_t result(uint32_t a, uint32_t b, double value) {
 	return result(value);
 }
 
+// product + c for a float: rounded to odd, so that the conversion to float
+// rounds the exact sum once [V console: gx2t_shader f_fma p197]. The product
+// of two floats is exact in double.
+static double add_once(double product, double c) {
+	double sum = product + c;
+	if (!std::isfinite(sum)) return sum;
+	double part = sum - product;
+	double error = (product - (sum - part)) + (c - part);
+	uint64_t bits;
+	memcpy(&bits, &sum, 8);
+	if (error != 0 && !(bits & 1)) sum = std::nextafter(sum, error > 0 ? INFINITY : -INFINITY);
+	return sum;
+}
+
 // Ordering of MIN_DX10 / MAX_DX10: denormals compare as zero, -0 < +0
 // [V console: min(-0, +0) = -0, min(+0, denormal) = denormal, max(+0,
 // denormal) = +0]
@@ -1053,19 +1067,17 @@ uint32_t GPUShader::alu_op3(const AluInst &inst, const uint32_t *src) {
 		if (is_nan(src[1])) return src[1];
 		if (std::isnan(product)) return GENERATED_NAN;
 		if (is_nan(src[2])) return src[2];
-		return result((product + c) * scale);
+		return result(add_once(product, c) * scale);
 	};
 	switch (inst.opcode) {
 		case OP3_MULADD: return muladd(mul_dx9(a, b), 1);
 		case OP3_MULADD_M2: return muladd(mul_dx9(a, b), 2);
 		case OP3_MULADD_M4: return muladd(mul_dx9(a, b), 4);
 		case OP3_MULADD_D2: return muladd(mul_dx9(a, b), 0.5);
-		// Fused: the product is exact in double, std::fma rounds the sum once
+		// Fused
 		// TODO: f_fma/f_muladd are one ULP off in some effective
 		// subtractions (console rounds 0.5-0.7 ULP down, 0.5 + 2.5 ULP up)
-		case OP3_MULADD_IEEE:
-			if (is_nan(src[0]) || is_nan(src[1]) || is_nan(src[2]) || std::isnan(a * b)) return muladd(a * b, 1);
-			return result(std::fma(a, b, c));
+		case OP3_MULADD_IEEE: return muladd(a * b, 1);
 		case OP3_CNDE: return a == 0 ? src[1] : src[2];
 		case OP3_CNDGT: return a > 0 ? src[1] : src[2];
 		case OP3_CNDGE: return a >= 0 ? src[1] : src[2];

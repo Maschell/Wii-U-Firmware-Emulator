@@ -52,77 +52,18 @@ static void swap_bytes(uint8_t *data, uint32_t size, uint32_t endian) {
 	}
 }
 
-// Threads that shade pixels, including the GPU thread. The emulator itself
-// keeps four threads busy (ARM and three PowerPC cores).
-static int raster_threads() {
-	int cores = (int)std::thread::hardware_concurrency();
-	return std::max(1, std::min(cores - 4, 16));
-}
+static const int RASTER_THREADS = 16; // including the GPU thread
 
 // Draws with fewer pixels in their bounding boxes are shaded on the GPU
 // thread alone
 static const uint64_t PARALLEL_MIN_PIXELS = 4096;
 
 
-GPURenderer::ThreadPool::ThreadPool(int count) {
-	task = nullptr;
-	generation = 0;
-	pending = 0;
-	stop = false;
-	for (int i = 1; i < count; i++) {
-		threads.emplace_back(&ThreadPool::loop, this, i);
-	}
-}
-
-GPURenderer::ThreadPool::~ThreadPool() {
-	{
-		std::lock_guard<std::mutex> lock(mutex);
-		stop = true;
-	}
-	start_cond.notify_all();
-	for (std::thread &thread : threads) thread.join();
-}
-
-void GPURenderer::ThreadPool::run(const std::function<void(int)> &task) {
-	{
-		std::lock_guard<std::mutex> lock(mutex);
-		this->task = &task;
-		pending = (int)threads.size();
-		generation++;
-	}
-	start_cond.notify_all();
-	task(0);
-	std::unique_lock<std::mutex> lock(mutex);
-	done_cond.wait(lock, [this] { return pending == 0; });
-	this->task = nullptr;
-}
-
-void GPURenderer::ThreadPool::loop(int index) {
-	uint64_t seen = 0;
-	while (true) {
-		const std::function<void(int)> *current;
-		{
-			std::unique_lock<std::mutex> lock(mutex);
-			start_cond.wait(lock, [&] { return stop || generation != seen; });
-			if (stop) return;
-			seen = generation;
-			current = task;
-		}
-		(*current)(index);
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			pending--;
-		}
-		done_cond.notify_one();
-	}
-}
-
-
 GPURenderer::GPURenderer(PhysicalMemory *physmem, const GPUTiling *tiling) :
 	textures(physmem, tiling),
 	shader(physmem, &textures),
-	assembler(physmem, &shader, &warnings),
-	pool(raster_threads()),
+	pool(ThreadPool::renderer_threads(RASTER_THREADS)),
+	assembler(physmem, &shader, &warnings, &pool),
 	warnings("GPU renderer")
 {
 	this->physmem = physmem;

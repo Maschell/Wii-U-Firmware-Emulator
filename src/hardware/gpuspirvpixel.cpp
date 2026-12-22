@@ -111,10 +111,14 @@ uint32_t GPUShaderTranslator::to_float(uint32_t d) {
 }
 
 // Vulkan allows divisions to be off by a few ULP. The quotient of the host
-// GPU is corrected with its exact remainder (Dekker: the product q * b as the
-// sum of two doubles, with Veltkamp splitting, which needs correctly rounded
-// multiplications and additions only), which gives the rounded quotient.
+// GPU is corrected with its exact remainder, which gives the rounded
+// quotient.
 uint32_t GPUShaderTranslator::div_double(uint32_t a, uint32_t b) {
+	if (host_fma) return div_double(a, b, m->op(S::OpFDiv, t_double, {cd(1), b}));
+
+	// The product q * b as the sum of two doubles (Dekker, with Veltkamp
+	// splitting), which needs correctly rounded multiplications and additions
+	// only
 	auto add = [&](uint32_t x, uint32_t y) { return m->op(S::OpFAdd, t_double, {x, y}); };
 	auto sub = [&](uint32_t x, uint32_t y) { return m->op(S::OpFSub, t_double, {x, y}); };
 	auto mul = [&](uint32_t x, uint32_t y) { return m->op(S::OpFMul, t_double, {x, y}); };
@@ -137,10 +141,43 @@ uint32_t GPUShaderTranslator::div_double(uint32_t a, uint32_t b) {
 	return select_type(t_double, special, q, corrected);
 }
 
-// Rounding to double and then to float gives the rounded float quotient
-// (53 >= 2 * 24 + 2 bits)
+// Two corrections with the exact remainder a - q * b: the first one gives a
+// quotient that is off by one ULP at most, the second one the rounded
+// quotient. b is a float or an integer, so 1 / b does not overflow.
+uint32_t GPUShaderTranslator::div_double(uint32_t a, uint32_t b, uint32_t reciprocal) {
+	if (!host_fma) return div_double(a, b);
+	uint32_t negative = m->op(S::OpFNegate, t_double, {b});
+	uint32_t first = m->op(S::OpFMul, t_double, {a, reciprocal});
+	uint32_t q = first;
+	for (int i = 0; i < 2; i++) {
+		uint32_t r = m->ext(S::GLSL_Fma, t_double, {q, negative, a});
+		q = m->ext(S::GLSL_Fma, t_double, {r, reciprocal, q});
+	}
+	// Zero, infinite and NaN quotients need no correction
+	uint32_t special = lor(lor(m->op(S::OpIsNan, t_bool, {first}), m->op(S::OpIsInf, t_bool, {first})),
+		m->op(S::OpFOrdEqual, t_bool, {first, cd(0)}));
+	return select_type(t_double, special, first, q);
+}
+
+// The quotient of two floats is at least 2^-49 (relative) away from the
+// middle between two floats, or it is a float. The error of the double
+// division of the host GPU is below that, so it gives the rounded float.
 uint32_t GPUShaderTranslator::div_float(uint32_t a, uint32_t b) {
-	return to_float(div_double(to_double(a), to_double(b)));
+	return to_float(m->op(S::OpFDiv, t_double, {to_double(a), to_double(b)}));
+}
+
+// a (double) and b have up to 24 significant bits
+uint32_t GPUShaderTranslator::div_const(uint32_t a, double b) {
+	return to_float(m->op(S::OpFMul, t_double, {a, cd(1.0 / b)}));
+}
+
+// a / b for integers from -b to b, b = 4 or 8 * (2^n - 1), n <= 12: one
+// correction gives the rounded quotient (checked for all of them)
+uint32_t GPUShaderTranslator::div_small(uint32_t a, float b) {
+	if (!host_fma) return div_const(to_double(a), b);
+	uint32_t q = fmul(a, cf(1.0f / b));
+	uint32_t r = m->ext(S::GLSL_Fma, t_float, {q, cf(-b), a});
+	return m->ext(S::GLSL_Fma, t_float, {r, cf(1.0f / b), q});
 }
 
 // std::min(a, b) = b < a ? b : a
@@ -403,11 +440,13 @@ bool GPUShaderTranslator::decode_element(const TargetConfig &target, const Bytes
 			uint32_t f;
 			if (sign) {
 				uint32_t s = m->op(S::OpConvertSToF, t_float, {m->op(S::OpBitcast, t_int, {svalue})});
-				f = float_max(div_float(s, cf((float)((1ull << (n - 1)) - 1))), cf(-1.0f));
+				f = float_max(n <= 24 ? div_const(to_double(s), (double)((1ull << (n - 1)) - 1)) :
+					div_float(s, cf((float)((1ull << (n - 1)) - 1))), cf(-1.0f));
 			}
 			else {
 				uint32_t d = m->op(S::OpConvertUToF, t_double, {value});
-				f = to_float(div_double(d, cd((double)((1ull << n) - 1))));
+				double max = (double)((1ull << n) - 1);
+				f = n <= 24 ? div_const(d, max) : to_float(div_double(d, cd(max)));
 			}
 			if (target.srgb && k < 3) {
 				if (n == 8) f = data_float(m->op(S::OpIAdd, t_uint, {c(DD_SRGB_DECODE), value}));
@@ -486,15 +525,29 @@ bool GPUShaderTranslator::encode_element(const TargetConfig &target, const uint3
 				else {
 					x = fmul(f, cf(scale));
 				}
-				uint32_t xd = to_double(x);
-				uint32_t rounded = m->ext(S::GLSL_Floor, t_double, {m->op(S::OpFAdd, t_double, {m->ext(S::GLSL_FAbs, t_double, {xd}), cd(0.5)})});
-				uint32_t negative = m->op(S::OpFOrdLessThan, t_bool, {x, cf(0)});
-				uint32_t r = select_type(t_double, negative, m->op(S::OpFNegate, t_double, {rounded}), rounded);
-				// (uint32_t)(int32_t)r for x86: out of range gives 0x80000000
-				uint32_t valid = land(m->op(S::OpFOrdGreaterThanEqual, t_bool, {r, cd(-2147483648.0)}),
-					m->op(S::OpFOrdLessThan, t_bool, {r, cd(2147483648.0)}));
-				uint32_t converted = m->op(S::OpConvertFToS, t_int, {select_type(t_double, valid, r, cd(0))});
-				value = select(valid, as_uint(converted), c(0x80000000));
+				if (n <= 16) {
+					// |x| is below 2^16, so its fraction is exact
+					uint32_t magnitude = m->ext(S::GLSL_FAbs, t_float, {x});
+					uint32_t whole = m->ext(S::GLSL_Floor, t_float, {magnitude});
+					uint32_t up = m->op(S::OpFOrdGreaterThanEqual, t_bool, {fsub(magnitude, whole), cf(0.5f)});
+					value = m->op(S::OpConvertFToU, t_uint, {whole});
+					value = m->op(S::OpIAdd, t_uint, {value, select(up, c(1), c(0))});
+					if (sign) {
+						uint32_t negative = m->op(S::OpFOrdLessThan, t_bool, {x, cf(0)});
+						value = select(negative, m->op(S::OpISub, t_uint, {c(0), value}), value);
+					}
+				}
+				else {
+					uint32_t xd = to_double(x);
+					uint32_t rounded = m->ext(S::GLSL_Floor, t_double, {m->op(S::OpFAdd, t_double, {m->ext(S::GLSL_FAbs, t_double, {xd}), cd(0.5)})});
+					uint32_t negative = m->op(S::OpFOrdLessThan, t_bool, {x, cf(0)});
+					uint32_t r = select_type(t_double, negative, m->op(S::OpFNegate, t_double, {rounded}), rounded);
+					// (uint32_t)(int32_t)r for x86: out of range gives 0x80000000
+					uint32_t valid = land(m->op(S::OpFOrdGreaterThanEqual, t_bool, {r, cd(-2147483648.0)}),
+						m->op(S::OpFOrdLessThan, t_bool, {r, cd(2147483648.0)}));
+					uint32_t converted = m->op(S::OpConvertFToS, t_int, {select_type(t_double, valid, r, cd(0))});
+					value = select(valid, as_uint(converted), c(0x80000000));
+				}
 			}
 		}
 
@@ -512,10 +565,10 @@ uint32_t GPUShaderTranslator::depth_decode(uint32_t format, const Bytes &bytes) 
 	uint32_t raw = field(bytes, 0, bytes.size() * 8);
 	switch (format) {
 		case DEPTH_16:
-			return div_float(m->op(S::OpConvertUToF, t_float, {raw}), cf(65535.0f));
+			return div_const(m->op(S::OpConvertUToF, t_double, {raw}), 65535.0);
 		case DEPTH_X8_24:
 		case DEPTH_8_24:
-			return div_float(m->op(S::OpConvertUToF, t_float, {raw}), cf(16777215.0f));
+			return div_const(m->op(S::OpConvertUToF, t_double, {raw}), 16777215.0);
 		case DEPTH_X8_24_FLOAT:
 		case DEPTH_8_24_FLOAT: {
 			uint32_t exponent = m->op(S::OpShiftRightLogical, t_uint, {raw, c(20)});
@@ -1066,11 +1119,12 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 		inv_w[k] = data_float(vertex(k, 1));
 	}
 	uint32_t area = m->op(S::OpConvertSToF, t_double, {data_int64(rec(TR_AREA))});
+	uint32_t inv_area = m->op(S::OpFDiv, t_double, {cd(1), area});
 	uint32_t z_offset = data_float(rec(TR_Z_OFFSET));
 	uint32_t weight_linear[3], wd[3], bary_linear[3];
 	for (int i = 0; i < 3; i++) {
 		wd[i] = m->op(S::OpConvertSToF, t_double, {w[i]});
-		weight_linear[i] = div_double(wd[i], area);
+		weight_linear[i] = div_double(wd[i], area, inv_area);
 		bary_linear[i] = to_float(weight_linear[i]);
 	}
 	// Plane equation form: a constant z (a clear value) stays exact
@@ -1079,8 +1133,8 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 	uint32_t sample_z[8];
 	sample_z[0] = z;
 	for (uint32_t s = 0; s < samples && samples > 1; s++) {
-		uint32_t b1 = to_float(div_double(m->op(S::OpConvertSToF, t_double, {sample_w[s][1]}), area));
-		uint32_t b2 = to_float(div_double(m->op(S::OpConvertSToF, t_double, {sample_w[s][2]}), area));
+		uint32_t b1 = to_float(div_double(m->op(S::OpConvertSToF, t_double, {sample_w[s][1]}), area, inv_area));
+		uint32_t b2 = to_float(div_double(m->op(S::OpConvertSToF, t_double, {sample_w[s][2]}), area, inv_area));
 		sample_z[s] = fadd(fadd(fadd(vz[0], fmul(b1, fsub(vz[1], vz[0]))), fmul(b2, fsub(vz[2], vz[0]))), z_offset);
 	}
 
@@ -1106,8 +1160,9 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 			total = m->op(S::OpFAdd, t_double, {total, weight[i]});
 		}
 		uint32_t total_valid = m->op(S::OpFUnordNotEqual, t_bool, {total, cd(0.0)});
+		uint32_t inv_total = m->op(S::OpFDiv, t_double, {cd(1), total});
 		for (int i = 0; i < 3; i++) {
-			uint32_t normalized = select_type(t_double, total_valid, div_double(weight[i], total), weight_linear[i]);
+			uint32_t normalized = select_type(t_double, total_valid, div_double(weight[i], total, inv_total), weight_linear[i]);
 			weight[i] = select_type(t_double, affine, weight[i], normalized);
 		}
 

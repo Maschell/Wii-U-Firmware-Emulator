@@ -79,6 +79,8 @@ void SPIRVModule::name(uint32_t target, const std::string &name) {
 void SPIRVModule::decorate(uint32_t target, uint32_t decoration, std::initializer_list<uint32_t> args) {
 	std::vector<uint32_t> words = {target, decoration};
 	words.insert(words.end(), args.begin(), args.end());
+	// Types are created once per kind, so their users may decorate them again
+	if (!decorated.insert(words).second) return;
 	emit(decorations, OpDecorate, words);
 }
 

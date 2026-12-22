@@ -1,16 +1,14 @@
 #pragma once
 
+#include "common/threadpool.h"
+
 #include "hardware/gpubackend.h"
 #include "hardware/gpuprimitive.h"
 #include "hardware/gpushader.h"
 #include "hardware/gputexture.h"
 
-#include <condition_variable>
 #include <deque>
-#include <functional>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <cstdint>
@@ -61,26 +59,6 @@ private:
 		GPUVector color; // of the first write
 	};
 
-	class ThreadPool {
-	public:
-		ThreadPool(int threads);
-		~ThreadPool();
-		int size() const { return (int)threads.size() + 1; }
-		void run(const std::function<void(int)> &task); // task(0) on the calling thread
-
-	private:
-		void loop(int index);
-
-		std::vector<std::thread> threads;
-		std::mutex mutex;
-		std::condition_variable start_cond;
-		std::condition_variable done_cond;
-		const std::function<void(int)> *task;
-		uint64_t generation;
-		int pending;
-		bool stop;
-	};
-
 	void rasterize();
 	void rasterize_triangle(const Setup &setup, Worker &worker, int row, int rows);
 	void shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uint32_t coverage, const float *sample_z, const float *bary,
@@ -117,11 +95,11 @@ private:
 
 	GPURenderState state; // of the current draw
 
+	ThreadPool pool; // before the assembler, which uses it
 	GPUPrimitiveAssembler assembler;
 	std::vector<Triangle> triangles; // of the current instance
 	std::vector<Setup> setups;
 	std::vector<Worker> workers;
-	ThreadPool pool;
 	GPUWarnings warnings;
 
 	uint32_t draw_count;

@@ -212,6 +212,7 @@ GPUShaderTranslator::GPUShaderTranslator(PhysicalMemory *physmem, GPUWarnings *w
 	this->physmem = physmem;
 	this->warnings = warnings;
 	m = nullptr;
+	host_fma = false;
 }
 
 void GPUShaderTranslator::warn(uint32_t key, const char *message) {
@@ -1007,16 +1008,15 @@ void GPUShaderTranslator::emit_alu_group(Flow &flow, std::vector<AluInst> &group
 		if (!inst.op3 && is_float) {
 			uint32_t omod = (inst.word1 >> 5) & 3;
 			if (omod) {
-				double factor = omod == 1 ? 2 : omod == 2 ? 4 : 0.5;
-				uint32_t scaled = double_to_bits(dmul(bits_to_double(value), cd(factor)));
+				uint32_t scaled = omod == 3 ? alu_halve(value) : alu_double(value);
+				if (omod == 2) scaled = alu_double(scaled);
 				value = select(is_nan_bits(value), m->op(S::OpBitwiseOr, t_uint, {value, c(0x400000)}), scaled);
 			}
 		}
 		if ((inst.word1 >> 31) && is_float) {
-			uint32_t f = bits_to_double(value);
-			uint32_t positive = m->op(S::OpFOrdGreaterThan, t_bool, {f, cd(0)});
-			uint32_t above = m->op(S::OpFOrdGreaterThan, t_bool, {f, cd(1)});
-			value = select(positive, select(above, c(FLOAT_ONE), value), c(0));
+			// On the bits: positive numbers up to infinity, not NaN
+			uint32_t positive = m->op(S::OpULessThanEqual, t_bool, {value, c(0x7F800000)});
+			value = select(positive, m->ext(S::GLSL_UMin, t_uint, {value, c(FLOAT_ONE)}), c(0));
 		}
 
 		// PRED_SEL: 0 = always, 2 = predicate false, 3 = predicate true
@@ -1057,6 +1057,7 @@ void GPUShaderTranslator::emit_alu_group(Flow &flow, std::vector<AluInst> &group
 uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, const uint32_t (*vec)[2], bool *write) {
 	uint32_t a = src[0], b = src[1];
 	uint32_t fa = alu_input(a), fb = alu_input(b);
+	uint32_t xa = alu_input_float(a), xb = alu_input_float(b); // the same as floats
 	uint32_t ia = m->op(S::OpBitcast, t_int, {a}), ib = m->op(S::OpBitcast, t_int, {b});
 	bool update_exec = (inst.word1 >> 2) & 1;
 	bool update_pred = (inst.word1 >> 3) & 1;
@@ -1067,6 +1068,12 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 	auto dext = [&](uint32_t inst, uint32_t x) { return m->ext(inst, t_double, {x}); };
 	auto dsel = [&](uint32_t cond, uint32_t x, uint32_t y) { return select_type(t_double, cond, x, y); };
 	auto is_zero = [&](uint32_t x) { return cmp(S::OpFOrdEqual, x, cd(0)); };
+	auto fsel = [&](uint32_t cond, uint32_t x, uint32_t y) { return select_type(t_float, cond, x, y); };
+	// The rounding functions are exact in float; -0.5 gives -0
+	auto round = [&](uint32_t inst) {
+		uint32_t bits = uop(S::OpBitwiseAnd, alu_result_float(m->ext(inst, t_float, {xa})), c(0x7FFFFFFF));
+		return select(is_nan_bits(a), a, uop(S::OpBitwiseOr, bits, uop(S::OpBitwiseAnd, a, c(0x80000000))));
+	};
 	auto mul_dx9 = [&](uint32_t x, uint32_t y) { return dsel(lor(is_zero(x), is_zero(y)), cd(0), dmul(x, y)); };
 	// One float operand: a NaN is the result
 	auto unary = [&](uint32_t value) { return select(is_nan_bits(a), a, alu_result(value)); };
@@ -1107,14 +1114,14 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 	// flt_to_int / flt_to_uint of gpushader.cpp (the operand is the float
 	// of the flushed input)
 	auto flt_to_int = [&]() {
-		uint32_t f = to_float(fa);
+		uint32_t f = xa;
 		uint32_t value = float_to_int(f);
 		value = select(cmp(S::OpFOrdLessThanEqual, f, cf(-2147483648.0f)), c(0x80000000), value);
 		value = select(cmp(S::OpFOrdGreaterThanEqual, f, cf(2147483647.0f)), c(0x7FFFFFFF), value);
 		return select(m->op(S::OpIsNan, t_bool, {f}), zero, value);
 	};
 	auto flt_to_uint = [&]() {
-		uint32_t f = to_float(fa);
+		uint32_t f = xa;
 		uint32_t low = lor(m->op(S::OpIsNan, t_bool, {f}), cmp(S::OpFOrdLessThanEqual, f, cf(0)));
 		uint32_t value = float_to_uint(f);
 		value = select(cmp(S::OpFOrdGreaterThanEqual, f, cf(4294967295.0f)), ones, value);
@@ -1124,26 +1131,27 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 	auto recip_sqrt = [&]() { return div_double(cd(1), sqrt_double(fa)); };
 
 	switch (inst.opcode) {
-		case OP2_ADD: return alu_result2(a, b, dadd(fa, fb));
-		case OP2_MUL: return select(lor(is_zero(fa), is_zero(fb)), zero, alu_result2(a, b, dmul(fa, fb)));
-		case OP2_MUL_IEEE: return alu_result2(a, b, dmul(fa, fb));
-		case OP2_MAX: return alu_result(dsel(cmp(S::OpFOrdGreaterThanEqual, fa, fb), fa, fb));
-		case OP2_MIN: return alu_result(dsel(cmp(S::OpFOrdLessThan, fa, fb), fa, fb));
+		case OP2_ADD: return alu_add(a, b);
+		case OP2_MUL:
+			return select(lor(cmp(S::OpFOrdEqual, xa, cf(0)), cmp(S::OpFOrdEqual, xb, cf(0))), zero, alu_mul(a, b));
+		case OP2_MUL_IEEE: return alu_mul(a, b);
+		case OP2_MAX: return alu_result_float(fsel(cmp(S::OpFOrdGreaterThanEqual, xa, xb), xa, xb));
+		case OP2_MIN: return alu_result_float(fsel(cmp(S::OpFOrdLessThan, xa, xb), xa, xb));
 		case OP2_MAX_DX10: return minmax_dx10(true);
 		case OP2_MIN_DX10: return minmax_dx10(false);
-		case OP2_SETE: return select(cmp(S::OpFOrdEqual, fa, fb), one, zero);
-		case OP2_SETGT: return select(cmp(S::OpFOrdGreaterThan, fa, fb), one, zero);
-		case OP2_SETGE: return select(cmp(S::OpFOrdGreaterThanEqual, fa, fb), one, zero);
-		case OP2_SETNE: return select(cmp(S::OpFUnordNotEqual, fa, fb), one, zero);
-		case OP2_SETE_DX10: return select(cmp(S::OpFOrdEqual, fa, fb), ones, zero);
-		case OP2_SETGT_DX10: return select(cmp(S::OpFOrdGreaterThan, fa, fb), ones, zero);
-		case OP2_SETGE_DX10: return select(cmp(S::OpFOrdGreaterThanEqual, fa, fb), ones, zero);
-		case OP2_SETNE_DX10: return select(cmp(S::OpFUnordNotEqual, fa, fb), ones, zero);
-		case OP2_FRACT: return unary(dsub(fa, dext(S::GLSL_Floor, fa)));
-		case OP2_TRUNC: return unary(dext(S::GLSL_Trunc, fa));
-		case OP2_CEIL: return unary(dext(S::GLSL_Ceil, fa));
-		case OP2_RNDNE: return unary(dext(S::GLSL_RoundEven, fa));
-		case OP2_FLOOR: return unary(dext(S::GLSL_Floor, fa));
+		case OP2_SETE: return select(cmp(S::OpFOrdEqual, xa, xb), one, zero);
+		case OP2_SETGT: return select(cmp(S::OpFOrdGreaterThan, xa, xb), one, zero);
+		case OP2_SETGE: return select(cmp(S::OpFOrdGreaterThanEqual, xa, xb), one, zero);
+		case OP2_SETNE: return select(cmp(S::OpFUnordNotEqual, xa, xb), one, zero);
+		case OP2_SETE_DX10: return select(cmp(S::OpFOrdEqual, xa, xb), ones, zero);
+		case OP2_SETGT_DX10: return select(cmp(S::OpFOrdGreaterThan, xa, xb), ones, zero);
+		case OP2_SETGE_DX10: return select(cmp(S::OpFOrdGreaterThanEqual, xa, xb), ones, zero);
+		case OP2_SETNE_DX10: return select(cmp(S::OpFUnordNotEqual, xa, xb), ones, zero);
+		case OP2_FRACT: return select(is_nan_bits(a), a, alu_result_float(fsub(xa, m->ext(S::GLSL_Floor, t_float, {xa}))));
+		case OP2_TRUNC: return round(S::GLSL_Trunc);
+		case OP2_CEIL: return round(S::GLSL_Ceil);
+		case OP2_RNDNE: return round(S::GLSL_RoundEven);
+		case OP2_FLOOR: return round(S::GLSL_Floor);
 		case OP2_MOVA: mova(double_to_int(dext(S::GLSL_Floor, dadd(fa, cd(0.5))))); return a;
 		case OP2_MOVA_FLOOR: mova(double_to_int(dext(S::GLSL_Floor, fa))); return a;
 		case OP2_MOVA_INT:
@@ -1154,14 +1162,14 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 		case OP2_NOP: *write = false; return zero;
 		case OP2_PRED_SETGT_UINT: return pred(cmp(S::OpUGreaterThan, a, b));
 		case OP2_PRED_SETGE_UINT: return pred(cmp(S::OpUGreaterThanEqual, a, b));
-		case OP2_PRED_SETE: return pred(cmp(S::OpFOrdEqual, fa, fb));
-		case OP2_PRED_SETGT: return pred(cmp(S::OpFOrdGreaterThan, fa, fb));
-		case OP2_PRED_SETGE: return pred(cmp(S::OpFOrdGreaterThanEqual, fa, fb));
-		case OP2_PRED_SETNE: return pred(cmp(S::OpFUnordNotEqual, fa, fb));
-		case OP2_KILLE: return kill(cmp(S::OpFOrdEqual, fa, fb));
-		case OP2_KILLGT: return kill(cmp(S::OpFOrdGreaterThan, fa, fb));
-		case OP2_KILLGE: return kill(cmp(S::OpFOrdGreaterThanEqual, fa, fb));
-		case OP2_KILLNE: return kill(cmp(S::OpFUnordNotEqual, fa, fb));
+		case OP2_PRED_SETE: return pred(cmp(S::OpFOrdEqual, xa, xb));
+		case OP2_PRED_SETGT: return pred(cmp(S::OpFOrdGreaterThan, xa, xb));
+		case OP2_PRED_SETGE: return pred(cmp(S::OpFOrdGreaterThanEqual, xa, xb));
+		case OP2_PRED_SETNE: return pred(cmp(S::OpFUnordNotEqual, xa, xb));
+		case OP2_KILLE: return kill(cmp(S::OpFOrdEqual, xa, xb));
+		case OP2_KILLGT: return kill(cmp(S::OpFOrdGreaterThan, xa, xb));
+		case OP2_KILLGE: return kill(cmp(S::OpFOrdGreaterThanEqual, xa, xb));
+		case OP2_KILLNE: return kill(cmp(S::OpFUnordNotEqual, xa, xb));
 		case OP2_AND_INT: return uop(S::OpBitwiseAnd, a, b);
 		case OP2_OR_INT: return uop(S::OpBitwiseOr, a, b);
 		case OP2_XOR_INT: return uop(S::OpBitwiseXor, a, b);
@@ -1302,37 +1310,39 @@ uint32_t GPUShaderTranslator::alu_op2(const AluInst &inst, const uint32_t *src, 
 }
 
 uint32_t GPUShaderTranslator::alu_op3(const AluInst &inst, const uint32_t *src) {
-	uint32_t a = alu_input(src[0]), b = alu_input(src[1]), cc = alu_input(src[2]);
 	auto cmp = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_bool, {x, y}); };
-	auto is_zero = [&](uint32_t x) { return cmp(S::OpFOrdEqual, x, cd(0)); };
 	uint32_t ia = m->op(S::OpBitcast, t_int, {src[0]});
+	uint32_t xa = alu_input_float(src[0]), xb = alu_input_float(src[1]);
 	// muladd of gpushader.cpp: NaN operands in operand order; for
 	// MULADD_IEEE the NaN of 0 * inf comes before a NaN in c
-	auto muladd = [&](uint32_t product, double scale) {
-		uint32_t value = alu_result(dmul(dadd(product, cc), cd(scale)));
+	auto muladd = [&](double scale) {
+		uint32_t value = alu_muladd(src[0], src[1], src[2], scale);
 		value = select(is_nan_bits(src[2]), src[2], value);
-		value = select(m->op(S::OpIsNan, t_bool, {product}), c(GENERATED_NAN), value);
+		// 0 * inf; a NaN operand replaces the value below
+		uint32_t magnitude_a = m->op(S::OpBitwiseAnd, t_uint, {src[0], c(0x7FFFFFFF)});
+		uint32_t magnitude_b = m->op(S::OpBitwiseAnd, t_uint, {src[1], c(0x7FFFFFFF)});
+		uint32_t product_nan = lor(land(cmp(S::OpFOrdEqual, xa, cf(0)), ieq(magnitude_b, c(0x7F800000))),
+			land(cmp(S::OpFOrdEqual, xb, cf(0)), ieq(magnitude_a, c(0x7F800000))));
+		value = select(product_nan, c(GENERATED_NAN), value);
 		value = select(is_nan_bits(src[1]), src[1], value);
 		value = select(is_nan_bits(src[0]), src[0], value);
 		if (inst.opcode != OP3_MULADD_IEEE) {
-			uint32_t zero_product = lor(is_zero(a), is_zero(b));
-			uint32_t dx9 = select(is_nan_bits(src[2]), src[2], alu_result(dmul(cc, cd(scale))));
+			uint32_t zero_product = lor(cmp(S::OpFOrdEqual, xa, cf(0)), cmp(S::OpFOrdEqual, xb, cf(0)));
+			uint32_t dx9 = select(is_nan_bits(src[2]), src[2],
+				scale == 1 ? alu_result_float(alu_input_float(src[2])) : alu_result(dmul(alu_input(src[2]), cd(scale))));
 			value = select(zero_product, dx9, value);
 		}
 		return value;
 	};
-	auto mul_dx9 = [&]() { return select_type(t_double, lor(is_zero(a), is_zero(b)), cd(0), dmul(a, b)); };
 	switch (inst.opcode) {
-		case OP3_MULADD: return muladd(mul_dx9(), 1);
-		case OP3_MULADD_M2: return muladd(mul_dx9(), 2);
-		case OP3_MULADD_M4: return muladd(mul_dx9(), 4);
-		case OP3_MULADD_D2: return muladd(mul_dx9(), 0.5);
-		// Fused: the product of two floats is exact in double, so the sum
-		// rounds once like std::fma
-		case OP3_MULADD_IEEE: return muladd(dmul(a, b), 1);
-		case OP3_CNDE: return select(is_zero(a), src[1], src[2]);
-		case OP3_CNDGT: return select(cmp(S::OpFOrdGreaterThan, a, cd(0)), src[1], src[2]);
-		case OP3_CNDGE: return select(cmp(S::OpFOrdGreaterThanEqual, a, cd(0)), src[1], src[2]);
+		case OP3_MULADD: return muladd(1);
+		case OP3_MULADD_M2: return muladd(2);
+		case OP3_MULADD_M4: return muladd(4);
+		case OP3_MULADD_D2: return muladd(0.5);
+		case OP3_MULADD_IEEE: return muladd(1);
+		case OP3_CNDE: return select(cmp(S::OpFOrdEqual, xa, cf(0)), src[1], src[2]);
+		case OP3_CNDGT: return select(cmp(S::OpFOrdGreaterThan, xa, cf(0)), src[1], src[2]);
+		case OP3_CNDGE: return select(cmp(S::OpFOrdGreaterThanEqual, xa, cf(0)), src[1], src[2]);
 		case OP3_CNDE_INT: return select(ieq(src[0], c(0)), src[1], src[2]);
 		case OP3_CNDGT_INT: return select(cmp(S::OpSGreaterThan, ia, m->const_int(0)), src[1], src[2]);
 		case OP3_CNDGE_INT: return select(cmp(S::OpSGreaterThanEqual, ia, m->const_int(0)), src[1], src[2]);

@@ -7,10 +7,10 @@
 
 
 // The float semantics of the ALU like GPUShader (gpushader.cpp, the
-// reference for every function here): the operations compute in double on
-// the raw bits of the operands. The host GPU's float operations are not used
-// for results: they may flush denormals, change NaNs and are not always
-// correctly rounded. The functions that GLSL has only for 32 bit floats
+// reference for every function here). GPUShader computes in double; float
+// operations give the same results faster where the host GPU rounds them
+// correctly (addition, multiplication, Fma if host_fma) and denormals and
+// NaNs are handled on the raw bits. The functions that GLSL has only for 32 bit floats
 // (exp2, log2, sin, cos) are polynomials in double, close enough that the
 // float results nearly always equal those of the C library.
 
@@ -31,6 +31,112 @@ uint32_t GPUShaderTranslator::alu_input(uint32_t value) {
 	uint32_t denormal = ieq(m->op(S::OpBitwiseAnd, t_uint, {value, c(0x7F800000)}), c(0));
 	value = select(denormal, m->op(S::OpBitwiseAnd, t_uint, {value, c(0x80000000)}), value);
 	return to_double(as_float(value));
+}
+
+uint32_t GPUShaderTranslator::alu_input_float(uint32_t value) {
+	uint32_t denormal = ieq(m->op(S::OpBitwiseAnd, t_uint, {value, c(0x7F800000)}), c(0));
+	return as_float(select(denormal, m->op(S::OpBitwiseAnd, t_uint, {value, c(0x80000000)}), value));
+}
+
+// result() of a value that is exact or rounded once to float
+uint32_t GPUShaderTranslator::alu_result_float(uint32_t value) {
+	uint32_t bits = as_uint(value);
+	uint32_t denormal = ieq(m->op(S::OpBitwiseAnd, t_uint, {bits, c(0x7F800000)}), c(0));
+	bits = select(denormal, m->op(S::OpBitwiseAnd, t_uint, {bits, c(0x80000000)}), bits);
+	return select(m->op(S::OpIsNan, t_bool, {value}), c(GENERATED_NAN), bits);
+}
+
+// ADD: sums near the smallest normal number are exact
+uint32_t GPUShaderTranslator::alu_add(uint32_t a, uint32_t b) {
+	uint32_t result = alu_result_float(fadd(alu_input_float(a), alu_input_float(b)));
+	return select(is_nan_bits(a), a, select(is_nan_bits(b), b, result));
+}
+
+// MUL_IEEE. A product below FLT_MIN is zero even if it rounds up to FLT_MIN,
+// so that is decided on the exponents and the exact product of the mantissas.
+uint32_t GPUShaderTranslator::alu_mul(uint32_t a, uint32_t b) {
+	auto u = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_uint, {x, y}); };
+	uint32_t result = alu_result_float(fmul(alu_input_float(a), alu_input_float(b)));
+	auto exponent = [&](uint32_t x) { return u(S::OpBitwiseAnd, u(S::OpShiftRightLogical, x, c(23)), c(0xFF)); };
+	auto mantissa = [&](uint32_t x) {
+		return u(S::OpBitwiseOr, u(S::OpShiftLeftLogical, x, c(8)), c(0x80000000));
+	};
+	uint32_t sum = u(S::OpIAdd, exponent(a), exponent(b)); // FLT_MIN * 1.0 has 128
+	uint32_t pair = m->op(S::OpUMulExtended, m->type_struct({t_uint, t_uint}), {mantissa(a), mantissa(b)});
+	uint32_t below_two = m->op(S::OpULessThan, t_bool, {m->op(S::OpCompositeExtract, t_uint, {pair, 1}), c(0x80000000)});
+	uint32_t tiny = lor(m->op(S::OpULessThan, t_bool, {sum, c(127)}), land(ieq(sum, c(127)), below_two));
+	// 0 * inf is a NaN
+	tiny = land(tiny, lnot(is_nan_bits(result)));
+	result = select(tiny, u(S::OpBitwiseAnd, u(S::OpBitwiseXor, a, b), c(0x80000000)), result);
+	return select(is_nan_bits(a), a, select(is_nan_bits(b), b, result));
+}
+
+// (a * b + c) * scale for scale 0.5, 1, 2 or 4, rounded once like add_once()
+// of the interpreter. NaN operands are handled by the caller.
+uint32_t GPUShaderTranslator::alu_muladd(uint32_t a, uint32_t b, uint32_t c, double scale) {
+	// add_once: the product of two floats is exact in double, the sum is
+	// rounded to odd
+	auto exact = [&]() {
+		uint32_t product = dmul(alu_input(a), alu_input(b)), addend = alu_input(c);
+		uint32_t sum = dadd(product, addend);
+		uint32_t part = dsub(sum, product);
+		uint32_t error = dadd(dsub(product, dsub(sum, part)), dsub(addend, part)); // NaN if the sum is infinite
+		uint32_t bits = m->op(S::OpBitcast, t_uint64, {sum});
+		uint32_t even = ieq(m->op(S::OpBitwiseAnd, t_uint, {m->op(S::OpUConvert, t_uint, {bits}), this->c(1)}), this->c(0));
+		uint32_t up = m->op(S::OpLogicalEqual, t_bool, {m->op(S::OpFOrdGreaterThan, t_bool, {error, cd(0)}),
+			m->op(S::OpFOrdGreaterThan, t_bool, {sum, cd(0)})});
+		uint32_t next = select_type(t_uint64, up, m->op(S::OpIAdd, t_uint64, {bits, m->const_uint64(1)}),
+			m->op(S::OpISub, t_uint64, {bits, m->const_uint64(1)}));
+		uint32_t inexact = m->op(S::OpFOrdNotEqual, t_bool, {error, cd(0)});
+		sum = m->op(S::OpBitcast, t_double, {select_type(t_uint64, land(inexact, even), next, bits)});
+		return alu_result(dmul(sum, cd(scale)));
+	};
+	if (!host_fma) return exact();
+
+	uint32_t fa = alu_input_float(a), fb = alu_input_float(b);
+	uint32_t fused = alu_result_float(m->ext(S::GLSL_Fma, t_float, {fa, fb, alu_input_float(c)}));
+	uint32_t value = fused;
+	if (scale == 0.5) value = alu_halve(value);
+	if (scale >= 2) value = alu_double(value);
+	if (scale >= 4) value = alu_double(value);
+	if (scale != 1) value = select(is_nan_bits(fused), fused, value);
+
+	// The range is checked after the scale and before the rounding: a sum
+	// near FLT_MIN, or above the largest float with scale 0.5, needs the
+	// exact way. Without a product (a or b zero) the sum is c.
+	uint32_t magnitude = m->op(S::OpBitwiseAnd, t_uint, {fused, this->c(0x7FFFFFFF)});
+	uint32_t near = m->op(S::OpULessThan, t_bool, {magnitude, this->c(0x02000000)}); // 2^-123
+	near = land(near, lnot(lor(m->op(S::OpFOrdEqual, t_bool, {fa, cf(0)}), m->op(S::OpFOrdEqual, t_bool, {fb, cf(0)}))));
+	if (scale == 0.5) near = lor(near, ieq(magnitude, this->c(0x7F800000)));
+	uint32_t result = m->local(m->type_pointer(S::STORAGE_FUNCTION, t_uint));
+	store(result, value);
+	begin_if(near);
+	store(result, exact());
+	end_if();
+	return load(t_uint, result);
+}
+
+// OMOD on the bits, denormals are kept: twice the value. The encoding of a
+// denormal is its value, so a shift doubles it, also into the normal range.
+uint32_t GPUShaderTranslator::alu_double(uint32_t value) {
+	auto u = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_uint, {x, y}); };
+	uint32_t magnitude = u(S::OpBitwiseAnd, value, c(0x7FFFFFFF));
+	uint32_t small = m->op(S::OpULessThan, t_bool, {magnitude, c(0x00800000)});
+	uint32_t next = m->ext(S::GLSL_UMin, t_uint, {u(S::OpIAdd, magnitude, c(0x00800000)), c(0x7F800000)});
+	uint32_t result = select(small, u(S::OpShiftLeftLogical, magnitude, c(1)), next);
+	return u(S::OpBitwiseOr, result, u(S::OpBitwiseAnd, value, c(0x80000000)));
+}
+
+// Half the value; a denormal result rounds to nearest even
+uint32_t GPUShaderTranslator::alu_halve(uint32_t value) {
+	auto u = [&](uint32_t opcode, uint32_t x, uint32_t y) { return m->op(opcode, t_uint, {x, y}); };
+	uint32_t magnitude = u(S::OpBitwiseAnd, value, c(0x7FFFFFFF));
+	uint32_t small = m->op(S::OpULessThan, t_bool, {magnitude, c(0x01000000)});
+	uint32_t half = u(S::OpShiftRightLogical, magnitude, c(1));
+	half = u(S::OpIAdd, half, u(S::OpBitwiseAnd, u(S::OpBitwiseAnd, magnitude, half), c(1)));
+	uint32_t infinite = ieq(magnitude, c(0x7F800000));
+	uint32_t result = select(small, half, select(infinite, magnitude, u(S::OpISub, magnitude, c(0x00800000))));
+	return u(S::OpBitwiseOr, result, u(S::OpBitwiseAnd, value, c(0x80000000)));
 }
 
 // result(double)
@@ -94,14 +200,23 @@ uint32_t GPUShaderTranslator::sqrt_double(uint32_t value) {
 		*lo = dsub(x, *hi);
 	};
 	uint32_t s = m->ext(S::GLSL_Sqrt, t_double, {value});
+	uint32_t special = lor(lor(m->op(S::OpIsNan, t_bool, {s}), m->op(S::OpIsInf, t_bool, {s})),
+		m->op(S::OpFOrdEqual, t_bool, {s, cd(0)}));
+	if (host_fma) {
+		uint32_t half = m->op(S::OpFDiv, t_double, {cd(0.5), s});
+		uint32_t q = s;
+		for (int i = 0; i < 2; i++) {
+			uint32_t remainder = m->ext(S::GLSL_Fma, t_double, {q, m->op(S::OpFNegate, t_double, {q}), value});
+			q = m->ext(S::GLSL_Fma, t_double, {remainder, half, q});
+		}
+		return select_type(t_double, special, s, q);
+	}
 	uint32_t p = dmul(s, s);
 	uint32_t sh, sl;
 	split(s, &sh, &sl);
 	uint32_t e = dadd(dadd(dsub(dmul(sh, sh), p), dmul(cd(2), dmul(sh, sl))), dmul(sl, sl));
 	uint32_t r = dsub(dsub(value, p), e);
 	uint32_t corrected = dadd(s, m->op(S::OpFDiv, t_double, {r, dmul(cd(2), s)}));
-	uint32_t special = lor(lor(m->op(S::OpIsNan, t_bool, {s}), m->op(S::OpIsInf, t_bool, {s})),
-		m->op(S::OpFOrdEqual, t_bool, {s, cd(0)}));
 	return select_type(t_double, special, s, corrected);
 }
 

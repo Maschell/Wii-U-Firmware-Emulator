@@ -2,6 +2,7 @@
 
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -297,4 +298,5 @@ private:
 	uint32_t entry_label;
 
 	std::map<std::vector<uint32_t>, uint32_t> declared; // opcode + operands -> id
+	std::set<std::vector<uint32_t>> decorated; // operands of OpDecorate
 };

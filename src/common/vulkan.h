@@ -79,6 +79,11 @@
 	F(vkCmdSetBlendConstants) \
 	F(vkCmdDraw) \
 	F(vkCmdDispatch) \
+	F(vkCreateQueryPool) \
+	F(vkDestroyQueryPool) \
+	F(vkCmdResetQueryPool) \
+	F(vkCmdWriteTimestamp) \
+	F(vkGetQueryPoolResults) \
 	F(vkCmdPushConstants)
 
 

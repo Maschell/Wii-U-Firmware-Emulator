@@ -15,3 +15,7 @@
 
 // Saves the SPIR-V of the Vulkan renderer to gpu_spirv/ (for spirv-val)
 #define GPU_SPIRV_DUMP 0
+
+// Logs where the time of the Vulkan renderer goes: host GPU time per pixel
+// shader (timestamp queries), CPU time per part of a draw
+#define GPU_VULKAN_PROFILE 0
