@@ -6,6 +6,8 @@
 #include "common/exceptions.h"
 #include "common/logger.h"
 
+#include <cstring>
+
 
 PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCSystemControl *control, PPCSnoop *snoop, int index) :
 	Processor(emulator, index + 1, true),
@@ -45,13 +47,15 @@ void PPCProcessor::reset() {
 	
 	jitPageBase = 0;
 	jitBudget = 0;
+	jitSlice = 0;
 	jitHostPage = nullptr;
+	jitMemBase = physmem->hostPointer(0);
 	jitCodeChanged = false;
-	for (int i = 0; i < MMUCache::ENTRIES; i++) {
-		jitNoEntries[i] = {1, 0, 0xFFFFFFFF};
-	}
-	jitReadEntry = jitNoEntries;
-	jitWriteEntry = jitNoEntries;
+	jitSliceEnd = false;
+	jitDataTag = JIT_NO_TAG;
+	jitChainTag = JIT_NO_TAG;
+	jitEra = 0;
+	clearJITTables();
 
 	batsLogged.clear();
 }
@@ -182,95 +186,131 @@ bool PPCProcessor::hasDebugPoints() {
 	return false;
 }
 
-// Executes up to limit instructions in the JIT code of one page (at least
-// one unless the code had to be translated again). The block stops before the
-// timer would raise the decrementer exception or check the interrupts, so
-// both happen after the same instruction as with one instruction per call.
-// Returns the number of instructions.
-// Filled with {1, 0, 0xFFFFFFFF} by the constructor: (addr & ~mask) is
-// always 0
-MMUCacheEntry PPCProcessor::jitNoEntries[MMUCache::ENTRIES];
+void PPCProcessor::clearJITTables() {
+	memset(jitReadTLB, 0, sizeof(jitReadTLB));
+	memset(jitWriteTLB, 0, sizeof(jitWriteTLB));
+	memset(jitChain, 0, sizeof(jitChain));
+}
 
+// Called before the translated code runs, after everything that may have
+// changed the MSR or dropped translations or code
+void PPCProcessor::setJITTags(bool debugPoints) {
+	// The tags hold 29 bits of the generations: start again with empty tables
+	// before they repeat
+	uint64_t era = (mmu.cache.generation >> 28) + ((mmu.cache.generation + jit.generation) >> 28);
+	if (era != jitEra) {
+		jitEra = era;
+		clearJITTables();
+	}
+
+	// Breakpoints and watchpoints need every instruction and access in C++
+	jitDataTag = debugPoints ? JIT_NO_TAG : dataTag();
+	jitChainTag = debugPoints ? JIT_NO_TAG : chainTag();
+}
+
+// Pages that are only entered at the start of a slice, for the checks there:
+// the syslog tap and the hooks of PPCHacks
+bool PPCProcessor::startsSlice(uint32_t page) {
+	return page == (DEBUG_POINT & ~0xFFF) || (hacks.isActive() && hacks.isHookPage(page));
+}
+
+// Executes a slice: up to limit instructions (at least one unless the code
+// had to be translated again) in one or more blocks of JIT code. The slice
+// stops before the timer would raise the decrementer exception or check the
+// interrupts, so both happen after the same instruction as with one
+// instruction per call, and before an instruction that needs the current time
+// base (jitSliceEnd). Returns the number of instructions.
 uint32_t PPCProcessor::execute(uint32_t limit) {
 	if (snoop->pending(index - 1)) {
 		applySnoop();
 	}
 
 	// Not with breakpoints or watchpoints: a skip would pass them by
-	if (hacks.isActive() && !hasDebugPoints() && hacks.check()) {
+	bool debugPoints = hasDebugPoints();
+	if (hacks.isActive() && !debugPoints && hacks.check()) {
 		return 1; // the hack moved the core on (src/hacks/ppchacks.cpp)
 	}
 
-	uint32_t addr = core.pc;
-	uint32_t instrs = 1;
-	
-	bool supervisor = !(core.msr & 0x4000);
-	if (mmu.translate(&addr, MemoryAccess::Instruction, supervisor)) {
-		uint32_t budget = limit;
-		if (budget > (uint32_t)(100 - timer)) {
-			budget = 100 - timer;
+	uint32_t budget = limit;
+	if (budget > (uint32_t)(100 - timer)) {
+		budget = 100 - timer;
+	}
+
+	// DEC becomes -1 after DEC + 1 time base ticks
+	uint64_t decrementer = ((uint64_t)core.sprs[PPCCore::DEC] + 1) * instrsPerTick - tickInstrs;
+	if (budget > decrementer) {
+		budget = decrementer;
+	}
+
+	// The pc must be checked after every instruction
+	if ((core.pc & ~0xFFF) == (DEBUG_POINT & ~0xFFF) || debugPoints) {
+		budget = 1;
+	}
+
+	jitSlice = budget;
+	jitBudget = budget;
+	jitSliceEnd = false;
+
+	while (jitBudget && !jitSliceEnd) {
+		uint32_t page = core.pc & ~0xFFF;
+		bool special = startsSlice(page);
+		if (special && jitBudget != budget) break;
+
+		if (snoop->pending(index - 1)) {
+			applySnoop();
 		}
-		
-		// DEC becomes -1 after DEC + 1 time base ticks
-		uint64_t decrementer = ((uint64_t)core.sprs[PPCCore::DEC] + 1) * instrsPerTick - tickInstrs;
-		if (budget > decrementer) {
-			budget = decrementer;
+
+		uint32_t addr = core.pc;
+		bool supervisor = !(core.msr & 0x4000);
+		if (!mmu.translate(&addr, MemoryAccess::Instruction, supervisor)) {
+			// SRR1[1-4] tell the cause
+			core.triggerException(PPCCore::ISI);
+			core.sprs[PPCCore::SRR1] |= mmu.fault;
+			jitBudget--;
+			continue;
 		}
-		
-		// The pc must be checked after every instruction
-		bool debugPoints = hasDebugPoints();
-		if ((core.pc & ~0xFFF) == (DEBUG_POINT & ~0xFFF) || debugPoints) {
-			budget = 1;
-		}
-		
-		jitPageBase = core.pc & ~0xFFF;
-		jitBudget = budget;
+
+		char *code = jit.lookup(addr);
+		jitPageBase = page;
 		jitHostPage = physmem->hostPointer(addr & ~0xFFF);
-		
-		if ((core.msr & 0x10) && !debugPoints) {
-			jitReadEntry = mmu.cache.entrySet(MemoryAccess::DataRead, supervisor);
-			jitWriteEntry = mmu.cache.entrySet(MemoryAccess::DataWrite, supervisor);
+
+		setJITTags(debugPoints);
+		if (!special && !debugPoints) {
+			JITChainEntry &entry = jitChain[(page >> 12) % JIT_CHAIN_ENTRIES];
+			entry.tag = jitChainTag + page;
+			entry.hostPage = jitHostPage;
+			entry.code = code;
 		}
-		else {
-			jitReadEntry = jitNoEntries;
-			jitWriteEntry = jitNoEntries;
-		}
-		
-		PPCJIT::Entry entry = jit.lookup(addr);
-		entry(this, jitHostPage);
-		
-		instrs = budget - jitBudget;
-		
+
+		jit.enter(this, jitHostPage, code + PPCJIT::entryOffset(addr));
+
 		#if STATS
 		jit.blocks++;
 		if (!jitBudget) jit.budgetEnds++;
 		if (jitCodeChanged) jit.codeChanges++;
 		#endif
-		
+
 		if (jitCodeChanged) {
+			// The code may have gone on to another page
 			jitCodeChanged = false;
-			jit.invalidateBlock(addr);
-			if (!instrs) return 0;
+			jit.invalidateBlock(jitHostPage - jitMemBase);
 		}
-		
-		#if STATS
-		instrsExecuted += instrs;
-		jit.instrsExecuted += instrs;
-		#endif
 	}
-	else {
-		// SRR1[1-4] tell the cause
-		core.triggerException(PPCCore::ISI);
-		core.sprs[PPCCore::SRR1] |= mmu.fault;
-	}
-	
+
+	uint32_t instrs = budget - jitBudget;
+
+	#if STATS
+	instrsExecuted += instrs;
+	jit.instrsExecuted += instrs;
+	#endif
+
 	updateTimer(instrs);
 	checkDebugPoints();
-	
+
 	#if BREAKPOINTS
 	checkBreakpoints(core.pc);
 	#endif
-	
+
 	return instrs;
 }
 

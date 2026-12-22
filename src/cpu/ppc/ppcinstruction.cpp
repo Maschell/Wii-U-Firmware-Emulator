@@ -655,6 +655,12 @@ void PPCInstr_mtspr(PPCInstruction *instr, PPCProcessor *cpu) {
 		cpu->resetGatherPipe();
 	}
 
+	// The translations of the JIT code leave out the block of the gather pipe
+	// (PPCProcessor::jitCacheBlock)
+	if (spr == PPCCore::WPAR || spr == PPCCore::HID2) {
+		cpu->mmu.cache.invalidate();
+	}
+
 	if (spr == PPCCore::DMAL) {
 		uint32_t dmau = cpu->core.sprs[PPCCore::DMAU];
 		uint32_t dmal = cpu->core.sprs[PPCCore::DMAL];

@@ -28,6 +28,8 @@ public:
 	
 	template <class T>
 	bool read(uint32_t addr, T *value) {
+		uint32_t virt = addr;
+
 		#if WATCHPOINTS
 		checkWatchpoints(false, true, addr, sizeof(T));
 		#endif
@@ -44,12 +46,15 @@ public:
 		checkWatchpoints(false, false, addr, sizeof(T));
 		#endif
 		
+		jitCacheBlock(jitReadTLB, virt, addr, false);
 		*value = physmem->read<T>(addr);
 		return true;
 	}
 	
 	template <class T>
 	bool write(uint32_t addr, T value) {
+		uint32_t virt = addr;
+
 		#if WATCHPOINTS
 		checkWatchpoints(true, true, addr, sizeof(T));
 		#endif
@@ -75,6 +80,7 @@ public:
 			}
 		}
 		
+		jitCacheBlock(jitWriteTLB, virt, addr, true);
 		reservation->store(addr, [&] {
 			physmem->writeFromCPU<T>(addr, value);
 		});
@@ -115,18 +121,54 @@ public:
 	// State of the translated code that is running (PPCCodeGenerator)
 	uint32_t jitPageBase;
 	uint32_t jitBudget;
+	uint32_t jitSlice; // jitBudget at the start of the slice (execute)
 	char *jitHostPage;
+	char *jitMemBase; // host address of physical address 0
 	bool jitCodeChanged;
-	
-	// MMU cache entries (MMUCache::ENTRIES) of the data reads and writes of
-	// the block (the MSR does not change in a block): the code accesses RAM
-	// inline on a hit. With data translation off or watchpoints set they
-	// point to jitNoEntries, which never match, and every access calls
-	// read/write.
-	MMUCacheEntry *jitReadEntry;
-	MMUCacheEntry *jitWriteEntry;
-	static MMUCacheEntry jitNoEntries[MMUCache::ENTRIES];
-	
+	bool jitSliceEnd; // the code needs an updateTimer (time base, decrementer)
+
+	// Tags of the two tables below: the upper half holds the generation of
+	// the translations (and of the code) and the MSR bits that the entries
+	// depend on, so an entry of another generation or mode never matches and
+	// an invalidation does not have to clear the tables. JIT_NO_TAG never
+	// matches an entry.
+	static const uint64_t JIT_NO_TAG = 0x7FFFFFFFull << 32;
+	uint64_t jitDataTag;
+	uint64_t jitChainTag;
+
+	// Translations of the 128 KB blocks that loads and stores used (BAT
+	// blocks and pages are never smaller, PPCMMU): the code accesses RAM
+	// inline on a hit. Filled by read and write. tag: dataTag + number of the
+	// block, offset: host address - effective address
+	struct JITTLBEntry {
+		uint64_t tag;
+		uint64_t offset;
+	};
+	static const int JIT_TLB_ENTRIES = 256;
+	JITTLBEntry jitReadTLB[JIT_TLB_ENTRIES];
+	JITTLBEntry jitWriteTLB[JIT_TLB_ENTRIES];
+
+	// Code of the pages that ran last: a branch to another page does not have
+	// to return to execute. tag: chainTag + virtual address of the page
+	struct JITChainEntry {
+		uint64_t tag;
+		char *hostPage;
+		char *code;
+		uint64_t unused;
+	};
+	static const int JIT_CHAIN_ENTRIES = 256;
+	JITChainEntry jitChain[JIT_CHAIN_ENTRIES];
+
+	uint64_t dataTag() {
+		uint32_t mode = ((core.msr >> 4) & 1) | ((core.msr >> 13) & 2); // DR, PR
+		return makeTag(mmu.cache.generation, mode);
+	}
+
+	uint64_t chainTag() {
+		uint32_t mode = ((core.msr >> 5) & 1) | ((core.msr >> 13) & 2); // IR, PR
+		return makeTag(mmu.cache.generation + jit.generation, mode);
+	}
+
 	#if STATS
 	uint64_t instrsExecuted;
 	#endif
@@ -148,7 +190,30 @@ public:
 private:
 	friend class PPCHacks;
 
-	uint32_t execute(uint32_t limit);
+	JIT_ABI uint32_t execute(uint32_t limit);
+	bool startsSlice(uint32_t page);
+	void setJITTags(bool debugPoints);
+	void clearJITTables();
+
+	static uint64_t makeTag(uint64_t generation, uint32_t mode) {
+		uint32_t tag = 0x80000000 | ((uint32_t)generation & 0x1FFFFFFF) << 2 | mode;
+		return (uint64_t)tag << 32;
+	}
+
+	// An access was translated: remember its block for the translated code if
+	// it is RAM. The block of the write gather pipe is left out for stores
+	// (a mtspr to WPAR or HID2 invalidates the translations).
+	void jitCacheBlock(JITTLBEntry *table, uint32_t virt, uint32_t phys, bool write) {
+		if (isHardware(phys)) return;
+		if (write && (core.sprs[PPCCore::HID2] & 0x40000000) &&
+			(core.sprs[PPCCore::WPAR] >> 17) == (phys >> 17)) return;
+
+		JITTLBEntry &entry = table[(virt >> 17) % JIT_TLB_ENTRIES];
+		entry.tag = dataTag() + (virt >> 17);
+		entry.offset = (uint64_t)jitMemBase + phys - virt;
+	}
+
+	uint64_t jitEra; // of the tags, see setJITTags
 	void updateTimer(uint32_t instrs);
 	bool hasDebugPoints();
 	void checkDebugPoints();

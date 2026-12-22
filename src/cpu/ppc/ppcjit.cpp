@@ -12,6 +12,16 @@ PPCJIT::PPCJIT(PhysicalMemory *physmem) {
 	
 	table = new char *[0x100000]();
 	sizes = new uint32_t[0x100000]();
+	generation = 0;
+
+	PPCCodeGenerator generator;
+	generator.generateEnter();
+	enterSize = generator.size();
+	enter = (Enter)exec_alloc(enterSize);
+	if (!enter) {
+		runtime_error("Failed to allocate memory for generated code");
+	}
+	memcpy((void *)enter, generator.get(), enterSize);
 	
 	#if STATS
 	instrsExecuted = 0;
@@ -27,6 +37,7 @@ PPCJIT::~PPCJIT() {
 	invalidate();
 	delete[] table;
 	delete[] sizes;
+	exec_free((void *)enter, enterSize);
 }
 
 void PPCJIT::reset() {
@@ -44,6 +55,7 @@ void PPCJIT::reset() {
 void PPCJIT::invalidateBlock(uint32_t addr) {
 	int index = addr >> 12;
 	if (table[index]) {
+		generation++;
 		exec_free(table[index], sizes[index]);
 		table[index] = nullptr;
 		
@@ -54,6 +66,7 @@ void PPCJIT::invalidateBlock(uint32_t addr) {
 }
 
 void PPCJIT::invalidate() {
+	generation++;
 	for (int i = 0; i < 0x100000; i++) {
 		if (table[i]) {
 			exec_free(table[i], sizes[i]);
@@ -76,7 +89,7 @@ char *PPCJIT::generateCode(uint32_t addr) {
 		words[i] = physmem->read<uint32_t>(addr + i * 4);
 	}
 	
-	PPCCodeGenerator generator(physmem->hostPointer(0));
+	PPCCodeGenerator generator;
 	generator.generatePage(words);
 	
 	size_t size = generator.size();

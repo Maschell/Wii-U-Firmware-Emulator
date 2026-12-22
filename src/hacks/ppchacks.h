@@ -9,9 +9,9 @@ class PPCProcessor;
 // [HACK] HLE debug aids on the PPC (Cafe OS kernel), the counterpart of
 // ARMHacks: off unless their option is given. They depend on fixed addresses of the retail 5.5.x
 // kernel and check the kernel code there before they act. The hook point is
-// the start of PPCProcessor::execute: a hook address is only seen when a JIT
-// block starts there (true for both addresses below, which are only reached
-// by a branch from another page).
+// the start of PPCProcessor::execute: a hook address is only seen when a slice
+// starts there (true for both addresses below: they are only reached by a
+// branch from another page, and execute starts a slice for isHookPage).
 //
 // --idle-skip: a core without a ready thread runs the coreinit
 // idle loop, which calls syscall 0x2C (KeProcYieldCore) again and again.
@@ -30,7 +30,10 @@ public:
 	// The core is reset: forget the measurements and check the kernel again
 	void reset();
 
-	// Called before each block while active. True if the hack moved the core
+	// The page of the hook addresses
+	static bool isHookPage(uint32_t page) { return page == 0xFFF10000; }
+
+	// Called before each slice while active. True if the hack moved the core
 	// on (the pc changed), then the block must not run.
 	bool check();
 

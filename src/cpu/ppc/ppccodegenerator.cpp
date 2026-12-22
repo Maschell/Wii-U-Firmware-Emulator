@@ -22,8 +22,14 @@
 #define BUDGET offsetof(PPCProcessor, jitBudget)
 #define HOSTPAGE offsetof(PPCProcessor, jitHostPage)
 #define CODECHANGED offsetof(PPCProcessor, jitCodeChanged)
-#define READENTRY offsetof(PPCProcessor, jitReadEntry)
-#define WRITEENTRY offsetof(PPCProcessor, jitWriteEntry)
+#define SLICE offsetof(PPCProcessor, jitSlice)
+#define SLICEEND offsetof(PPCProcessor, jitSliceEnd)
+#define MEMBASE offsetof(PPCProcessor, jitMemBase)
+#define DATATAG offsetof(PPCProcessor, jitDataTag)
+#define READTLB offsetof(PPCProcessor, jitReadTLB)
+#define WRITETLB offsetof(PPCProcessor, jitWriteTLB)
+#define CHAINTAG offsetof(PPCProcessor, jitChainTag)
+#define CHAIN offsetof(PPCProcessor, jitChain)
 #define RESERVATION offsetof(PPCProcessor, reservation)
 
 
@@ -51,6 +57,20 @@ JIT_ABI void executeFunc(PPCProcessor *cpu, PPCInstruction instr, PPCInstrFunc f
 	cpu->jit.instrsExecuted--;
 	#endif
 	
+	func(&instr, cpu);
+}
+
+// The same for a floating point instruction: MSR[FP] is checked when it runs,
+// as in PPCInstruction::execute
+JIT_ABI void executeFloat(PPCProcessor *cpu, PPCInstruction instr, PPCInstrFunc func) {
+	#if STATS
+	cpu->jit.instrsExecuted--;
+	#endif
+
+	if (!(cpu->core.msr & 0x2000)) {
+		cpu->core.triggerException(PPCCore::FloatingPointUnavailable);
+		return;
+	}
 	func(&instr, cpu);
 }
 
@@ -85,8 +105,7 @@ static JIT_ABI bool storeMemory(PPCProcessor *cpu, uint32_t addr, uint32_t value
 }
 
 
-PPCCodeGenerator::PPCCodeGenerator(char *memBase) : generator(0x20000) {
-	this->memBase = memBase;
+PPCCodeGenerator::PPCCodeGenerator() : generator(0x20000) {
 	index = 0;
 	codeSize = 0;
 	isolatedInstr = false;
@@ -98,6 +117,25 @@ char *PPCCodeGenerator::get() {
 
 size_t PPCCodeGenerator::size() {
 	return codeSize;
+}
+
+// void (PPCProcessor *cpu, char *hostPage, char *entry): the way from C++ into
+// the code of a page. Two pushes keep the stack as callHelper expects it.
+void PPCCodeGenerator::generateEnter() {
+	generator.seek(0);
+	generator.pushReg64(RBX);
+	generator.pushReg64(RBP);
+	generator.movReg64(RBP, RSI);
+	generator.loadMem32(RBX, RDI, BUDGET);
+	generator.jumpReg64(RDX);
+	codeSize = generator.tell();
+}
+
+// Back to the caller of the enter code; a tail call may follow instead of ret
+void PPCCodeGenerator::generateLeave() {
+	generator.storeMem32(RDI, BUDGET, RBX);
+	generator.popReg64(RBP);
+	generator.popReg64(RBX);
 }
 
 void PPCCodeGenerator::generatePage(const uint32_t *words) {
@@ -140,7 +178,7 @@ void PPCCodeGenerator::generatePage(const uint32_t *words) {
 		// with the MMU off).
 		uint32_t swapped = words[i];
 		Endian::swap(&swapped);
-		generator.cmpMemImm32(RSI, i * 4, swapped);
+		generator.cmpMemImm32(RBP, i * 4, swapped);
 		jumpIf(COND_NE, TO_MISMATCH_STUB, i);
 		
 		generateInstr(instr);
@@ -150,32 +188,81 @@ void PPCCodeGenerator::generatePage(const uint32_t *words) {
 	for (int i = 0; i < 0x400; i++) {
 		nextStubs[i] = generator.tell();
 		generator.movImm32(RAX, i * 4 + 4);
-		jumpTo(TO_EXIT, 0);
-		
+		jumpTo(TO_CHAIN, 0);
+
 		mismatchStubs[i] = generator.tell();
 		generator.movImm32(RAX, i * 4);
 		jumpTo(TO_MISMATCH, 0);
 	}
-	
+
 	// An instruction raised an exception (the pc is already set) or changed
 	// the pc
 	exceptionExit = generator.tell();
-	generator.subMemImm8(RDI, BUDGET, 1);
+	generator.decReg32(RBX);
+	generateLeave();
 	generator.ret();
-	
+
+	// EAX = page offset (chainCommon) or virtual address (chainAbsolute) of
+	// the next instruction: go on in the code of its page if the budget is
+	// not used up and the page is in PPCProcessor::jitChain
+	chainCommon = generator.tell();
+	generator.addRegMem32(RAX, RDI, PAGEBASE);
+	chainAbsolute = generator.tell();
+	size_t leave[3];
+	generator.testReg32(RBX, RBX);
+	leave[0] = generator.jumpIfRel32(COND_E);
+	generator.testRegImm32(RAX, 3); // the pc keeps the low bits
+	leave[1] = generator.jumpIfRel32(COND_NE);
+	generator.movReg32(RCX, RAX);
+	generator.shrImm32(RCX, 12);
+	generator.andImm32(RCX, PPCProcessor::JIT_CHAIN_ENTRIES - 1);
+	generator.shlImm32(RCX, 5); // sizeof(JITChainEntry)
+	generator.movReg32(RDX, RAX);
+	generator.andImm32(RDX, ~0xFFF);
+	generator.addRegMem64(RDX, RDI, CHAINTAG);
+	generator.cmpRegMemIndex64(RDX, RDI, RCX, CHAIN + offsetof(PPCProcessor::JITChainEntry, tag));
+	leave[2] = generator.jumpIfRel32(COND_NE);
+	generator.storeMem32(RDI, PAGEBASE, RDX);
+	generator.loadMemIndex64(RBP, RDI, RCX, CHAIN + offsetof(PPCProcessor::JITChainEntry, hostPage));
+	generator.storeMem64(RDI, HOSTPAGE, RBP);
+	generator.andImm32(RAX, 0xFFF);
+	generator.shrImm32(RAX, 2);
+	generator.imulRegImm32(RAX, RAX, 5);
+	generator.loadMemIndex64(RCX, RDI, RCX, CHAIN + offsetof(PPCProcessor::JITChainEntry, code));
+	generator.addRegReg64(RCX, RAX);
+	generator.jumpReg64(RCX);
+	for (int i = 0; i < 3; i++) {
+		generator.patchRel32(leave[i], generator.tell());
+	}
+	generator.storeMem32(RDI, PC, RAX);
+	generateLeave();
+	generator.ret();
+
+	// EAX = page offset of the pc: back to the processor
 	exitCommon = generator.tell();
 	generator.addRegMem32(RAX, RDI, PAGEBASE);
 	generator.storeMem32(RDI, PC, RAX);
+	generateLeave();
 	generator.ret();
-	
+
+	// An instruction that needs the time base of now, but instructions ran
+	// since the last PPCProcessor::updateTimer: end the slice before it
+	timedCommon = generator.tell();
+	generator.addRegMem32(RAX, RDI, PAGEBASE);
+	generator.storeMem32(RDI, PC, RAX);
+	generator.storeMemImm8(RDI, SLICEEND, 1);
+	generateLeave();
+	generator.ret();
+
 	// The instruction differs from the word it was translated from: the
 	// processor translates the page again and continues there
 	mismatchCommon = generator.tell();
 	generator.addRegMem32(RAX, RDI, PAGEBASE);
 	generator.storeMem32(RDI, PC, RAX);
 	generator.storeMemImm8(RDI, CODECHANGED, 1);
+	generateLeave();
 	generator.ret();
-	
+
 	codeSize = generator.tell();
 	
 	for (const Fixup &fixup : fixups) {
@@ -185,6 +272,9 @@ void PPCCodeGenerator::generatePage(const uint32_t *words) {
 		else if (fixup.kind == TO_MISMATCH_STUB) target = mismatchStubs[fixup.index];
 		else if (fixup.kind == TO_EXCEPTION) target = exceptionExit;
 		else if (fixup.kind == TO_EXIT) target = exitCommon;
+		else if (fixup.kind == TO_CHAIN) target = chainCommon;
+		else if (fixup.kind == TO_CHAIN_ABSOLUTE) target = chainAbsolute;
+		else if (fixup.kind == TO_TIMED) target = timedCommon;
 		else if (fixup.kind == TO_MISMATCH) target = mismatchCommon;
 		else if (fixup.kind == TO_LABEL_TABLE) target = 0x400 * 5;
 		generator.patchRel32(fixup.pos, target);
@@ -357,7 +447,7 @@ void PPCCodeGenerator::generateInstr(PPCInstruction instr) {
 		else if (type == 316) generateLogical(instr, LOGIC_XOR);
 		else if (type == 339) generateMfspr(instr);
 		else if (type == 343) generateLoadx<int16_t>(instr);
-		else if (type == 371) generateIsolated(instr); // mftb
+		else if (type == 371) generateTimed(instr, false); // mftb
 		else if (type == 375) generateUnimplemented(instr);
 		else if (type == 407) generateStorex<uint16_t>(instr);
 		else if (type == 412) generateLogical(instr, LOGIC_ORC);
@@ -487,8 +577,9 @@ void PPCCodeGenerator::generateError(PPCInstruction instr) {
 	isolatedInstr = true;
 	loadNextPC(RAX);
 	generator.storeMem32(RDI, PC, RAX);
-	generator.subMemImm8(RDI, BUDGET, 1);
+	generator.decReg32(RBX);
 	generator.movImm32(RSI, instr.value);
+	generateLeave();
 	generator.jumpAbs(RAX, (uint64_t)throwInstr);
 }
 
@@ -496,11 +587,11 @@ void PPCCodeGenerator::generateError(PPCInstruction instr) {
 // instruction goes through PPCInstruction::execute)
 static uint64_t interpreterCall(PPCInstruction instr, uint64_t *func) {
 	PPCInstrFunc decoded = instr.decode();
-	if (decoded && !instr.isFloatingPoint()) {
+	if (decoded) {
 		// Same as PPCInstruction::execute: only floating point
 		// instructions depend on MSR[FP]
 		*func = (uint64_t)decoded;
-		return (uint64_t)executeFunc;
+		return instr.isFloatingPoint() ? (uint64_t)executeFloat : (uint64_t)executeFunc;
 	}
 	*func = 0;
 	return (uint64_t)executeInstr;
@@ -526,41 +617,59 @@ void PPCCodeGenerator::generateUnimplemented(PPCInstruction instr) {
 }
 
 // An instruction that changes the state the translated code depends on (MSR,
-// translation, code) or reads or writes the timebase or the decrementer,
-// which only advance at the end of a block (PPCProcessor::updateTimer). It
-// always starts a block of its own: the code of the previous instruction
-// leaves the page before it.
+// translation, code). It always starts a block of its own (the code of the
+// previous instruction leaves the page before it), and PPCProcessor::execute
+// sets the state again after it.
 void PPCCodeGenerator::generateIsolated(PPCInstruction instr) {
 	isolatedInstr = true;
-	
+	generateTailCall(instr);
+}
+
+// Runs the interpreter function as the last thing of a block
+void PPCCodeGenerator::generateTailCall(PPCInstruction instr) {
 	uint64_t func;
 	uint64_t helper = interpreterCall(instr, &func);
-	
+
 	loadNextPC(RAX);
 	generator.storeMem32(RDI, PC, RAX);
-	generator.subMemImm8(RDI, BUDGET, 1);
+	generator.decReg32(RBX);
 	generator.movImm32(RSI, instr.value);
 	if (func) generator.movImm64(RDX, func);
+	generateLeave();
 	generator.jumpAbs(RAX, helper);
+}
+
+// An instruction that reads or writes the time base or the decrementer, which
+// only advance at the end of a slice (PPCProcessor::updateTimer): it must be
+// the first instruction of a slice, and a write ends the slice, because the
+// budget depends on the decrementer.
+void PPCCodeGenerator::generateTimed(PPCInstruction instr, bool write) {
+	generator.cmpRegMem32(RBX, RDI, SLICE);
+	size_t first = generator.jumpIfRel32(COND_E);
+	generator.movImm32(RAX, index * 4);
+	jumpTo(TO_TIMED, 0);
+	generator.patchRel32(first, generator.tell());
+	if (write) {
+		generator.storeMemImm8(RDI, SLICEEND, 1);
+	}
+	generateTailCall(instr);
 }
 
 // The instruction is done: continue with the next one unless the budget is
 // used up or the page ends
 void PPCCodeGenerator::endInstr() {
-	generator.subMemImm8(RDI, BUDGET, 1);
+	generator.decReg32(RBX);
 	jumpIf(COND_E, TO_NEXT_STUB, index);
 	if (index == 0x3FF) {
 		jumpTo(TO_NEXT_STUB, index);
 	}
 }
 
-// Calls a helper (System V ABI). RSI holds the host address of the page
-// for checkCode, the helper may change it.
+// Calls a helper (System V ABI, it keeps RBX and RBP)
 void PPCCodeGenerator::callHelper(uint64_t func) {
 	generator.pushReg64(RDI);
 	generator.callAbs(RAX, func);
 	generator.popReg64(RDI);
-	generator.loadMem64(RSI, RDI, HOSTPAGE);
 }
 
 // Calls a memory helper and leaves the page if it raised an exception
@@ -590,61 +699,40 @@ void PPCCodeGenerator::generateAddressX(PPCInstruction instr) {
 	}
 }
 
-// ESI = effective address. Translates it with the MMU cache entries of the
-// block (PPCProcessor::jitReadEntry/jitWriteEntry, the same index and test
-// as MMUCache::translate) and checks that the physical address is RAM:
-// RCX = host address. Everything else jumps to the slow path (the
-// positions are stored in slow, the count is returned), which calls
-// PPCProcessor::read/write: misses, translation off, watchpoints, MMIO
-// (isHardware, here 0x0C000000-0x0DFFFFFF and 0xD0000000 and above, which
-// also covers 0xFFE00000 of translatePhysical), and for stores the write
-// gather pipe (WPAR) and granules reserved by a core (PPCReservation::store
-// takes the lock then).
+// ESI = effective address. Looks its 128 KB block up in the translations of
+// the core (PPCProcessor::jitReadTLB/jitWriteTLB): RCX = host address.
+// Everything else jumps to the slow path (the positions are stored in slow,
+// the count is returned), which calls PPCProcessor::read/write: blocks that
+// were not used yet, watchpoints, MMIO, the block of the write gather pipe
+// (PPCProcessor::jitCacheBlock), and for stores the granules reserved by a
+// core (PPCReservation::store takes the lock then).
 int PPCCodeGenerator::generateTranslate(bool write, size_t *slow) {
+	static_assert(PPCProcessor::JIT_TLB_ENTRIES == 256, "index of the TLB is 8 bits");
+	uint32_t table = write ? WRITETLB : READTLB;
 	int count = 0;
-	generator.loadMem64(RCX, RDI, write ? WRITEENTRY : READENTRY);
 	generator.movReg32(RAX, RSI);
-	generator.shrImm32(RAX, 12);
-	generator.andImm32(RAX, MMUCache::ENTRIES - 1);
-	generator.imulRegImm32(RAX, RAX, sizeof(MMUCacheEntry));
-	generator.addRegReg64(RCX, RAX);
-	generator.loadMem32(RAX, RCX, offsetof(MMUCacheEntry, mask));
-	generator.movReg32(RDX, RAX);
-	generator.notReg32(RDX);
-	generator.andReg32(RDX, RSI);
-	generator.cmpRegMem32(RDX, RCX, offsetof(MMUCacheEntry, vaddr));
+	generator.shrImm32(RAX, 17);
+	generator.movzx8(RCX, RAX);
+	generator.shlImm32(RCX, 4); // sizeof(JITTLBEntry)
+	generator.addRegMem64(RAX, RDI, DATATAG);
+	generator.cmpRegMemIndex64(RAX, RDI, RCX, table + offsetof(PPCProcessor::JITTLBEntry, tag));
 	slow[count++] = generator.jumpIfRel32(COND_NE);
-	
-	// EDX = physical address
-	generator.movReg32(RDX, RSI);
-	generator.andReg32(RDX, RAX);
-	generator.orRegMem32(RDX, RCX, offsetof(MMUCacheEntry, paddr));
-	
-	generator.compareImm32(RDX, 0xD0000000);
-	slow[count++] = generator.jumpIfRel32(COND_AE);
-	generator.movReg32(RAX, RDX);
-	generator.andImm32(RAX, 0xFE000000);
-	generator.compareImm32(RAX, 0x0C000000);
-	slow[count++] = generator.jumpIfRel32(COND_E);
-	
+	generator.loadMemIndex64(RCX, RDI, RCX, table + offsetof(PPCProcessor::JITTLBEntry, offset));
+
+	// The upper half of RSI is 0 (every address is computed in ESI)
+	generator.addRegReg64(RCX, RSI);
+
 	if (write) {
-		// ECX = granule
-		generator.movReg32(RCX, RDX);
-		generator.andImm32(RCX, ~0x1F);
-		generator.loadMem32(RAX, RDI, SPR(WPAR));
-		generator.andImm32(RAX, ~0x1F);
-		generator.cmpRegReg32(RAX, RCX);
-		slow[count++] = generator.jumpIfRel32(COND_E);
-		
+		// EDX = granule of the physical address
+		generator.movReg64(RDX, RCX);
+		generator.subRegMem64(RDX, RDI, MEMBASE);
+		generator.andImm32(RDX, ~0x1F);
 		generator.loadMem64(RAX, RDI, RESERVATION);
 		for (int core = 0; core < 3; core++) {
-			generator.cmpRegMem32(RCX, RAX, PPCReservation::granulesOffset() + core * 4);
+			generator.cmpRegMem32(RDX, RAX, PPCReservation::granulesOffset() + core * 4);
 			slow[count++] = generator.jumpIfRel32(COND_E);
 		}
 	}
-	
-	generator.movImm64(RCX, (uint64_t)memBase);
-	generator.addRegReg64(RCX, RDX);
 	return count;
 }
 
@@ -670,7 +758,6 @@ void PPCCodeGenerator::generateLoadAccess(int reg, bool reverse) {
 		}
 	}
 	generator.storeMem32(RDI, REG(reg), RAX);
-	generator.loadMem64(RSI, RDI, HOSTPAGE);
 	size_t done = generator.jumpRel32();
 	
 	for (int i = 0; i < count; i++) {
@@ -705,7 +792,6 @@ void PPCCodeGenerator::generateStoreAccess(int reg, bool reverse) {
 		}
 		generator.storeMem32(RCX, 0, RAX);
 	}
-	generator.loadMem64(RSI, RDI, HOSTPAGE);
 	size_t done = generator.jumpRel32();
 	
 	for (int i = 0; i < count; i++) {
@@ -797,20 +883,19 @@ int PPCCodeGenerator::generateConditionCheck(PPCInstruction instr, size_t *jumps
 // The branch is taken: continue at the target if it is in the page and the
 // budget allows it, else leave the page
 void PPCCodeGenerator::generateBranchTaken(bool absolute, int displacement) {
+	generator.decReg32(RBX);
 	if (absolute) {
-		generator.subMemImm8(RDI, BUDGET, 1);
-		generator.storeMemImm32(RDI, PC, displacement);
-		generator.ret();
+		generator.movImm32(RAX, displacement);
+		jumpTo(TO_CHAIN_ABSOLUTE, 0);
 		return;
 	}
-	
+
 	int target = index * 4 + displacement;
-	generator.subMemImm8(RDI, BUDGET, 1);
 	if (target >= 0 && target < 0x1000) {
 		jumpIf(COND_NE, TO_LABEL, target / 4);
 	}
 	generator.movImm32(RAX, target);
-	jumpTo(TO_EXIT, 0);
+	jumpTo(TO_CHAIN, 0);
 }
 
 void PPCCodeGenerator::generateB(PPCInstruction instr) {
@@ -849,7 +934,7 @@ void PPCCodeGenerator::generateBranchSpr(PPCInstruction instr, uint32_t spr) {
 		loadNextPC(RDX);
 		generator.storeMem32(RDI, SPR(LR), RDX);
 	}
-	generator.subMemImm8(RDI, BUDGET, 1);
+	generator.decReg32(RBX);
 	size_t budgetEnd = generator.jumpIfRel32(COND_E);
 	
 	// EDX = page offset of the target
@@ -869,8 +954,7 @@ void PPCCodeGenerator::generateBranchSpr(PPCInstruction instr, uint32_t spr) {
 	
 	generator.patchRel32(budgetEnd, generator.tell());
 	generator.patchRel32(otherPage, generator.tell());
-	generator.storeMem32(RDI, PC, RAX);
-	generator.ret();
+	jumpTo(TO_CHAIN_ABSOLUTE, 0);
 	for (int i = 0; i < count; i++) {
 		generator.patchRel32(jumps[i], generator.tell());
 	}
@@ -1159,38 +1243,56 @@ void PPCCodeGenerator::generateMtcrf(PPCInstruction instr) {
 	endInstr();
 }
 
-// The SPRs that mfspr / mtspr read and write without side effects. The
-// time base and the decrementer are not in the list: they advance with
-// every instruction (PPCProcessor::updateTimer).
-bool PPCCodeGenerator::isPlainSpr(PPCInstruction instr, bool write) {
-	PPCCore::SPR spr = convertSpr(instr.spr());
-	if (spr == PPCCore::LR || spr == PPCCore::CTR || spr == PPCCore::XER) {
-		return true;
-	}
+// The time base and the decrementer: they advance with the instructions
+// (PPCProcessor::updateTimer)
+static bool isTimeSpr(PPCCore::SPR spr) {
+	return spr == PPCCore::TBL || spr == PPCCore::TBU || spr == PPCCore::DEC;
+}
+
+// The SPRs that mfspr / mtspr read and write without side effects (see
+// PPCInstr_mfspr and PPCInstr_mtspr)
+bool PPCCodeGenerator::isPlainSpr(PPCCore::SPR spr, bool write) {
 	if (!write) {
-		return spr == PPCCore::SRR0 || spr == PPCCore::SRR1;
+		return spr != PPCCore::SCR && !isTimeSpr(spr);
 	}
-	return false;
+
+	static const PPCCore::SPR plain[] = {
+		PPCCore::LR, PPCCore::CTR, PPCCore::XER, PPCCore::SRR0, PPCCore::SRR1,
+		PPCCore::DAR, PPCCore::DSISR, PPCCore::SPRG0, PPCCore::SPRG1,
+		PPCCore::SPRG2, PPCCore::SPRG3
+	};
+	for (PPCCore::SPR other : plain) {
+		if (spr == other) return true;
+	}
+	return spr >= PPCCore::GQR0 && spr < PPCCore::GQR0 + 8;
 }
 
 void PPCCodeGenerator::generateMfspr(PPCInstruction instr) {
-	if (!isPlainSpr(instr, false)) {
+	PPCCore::SPR spr = convertSpr(instr.spr());
+	if (isTimeSpr(spr)) {
+		generateTimed(instr, false);
+		return;
+	}
+	if (!isPlainSpr(spr, false)) {
 		generateIsolated(instr);
 		return;
 	}
-	
-	PPCCore::SPR spr = convertSpr(instr.spr());
+
 	generator.loadMem32(RAX, RDI, offsetof(PPCProcessor, core.sprs) + spr * 4);
 	generateResult(instr.rD(), false);
 }
 
 void PPCCodeGenerator::generateMtspr(PPCInstruction instr) {
-	if (!isPlainSpr(instr, true)) {
+	PPCCore::SPR spr = convertSpr(instr.spr());
+	if (isTimeSpr(spr)) {
+		generateTimed(instr, true);
+		return;
+	}
+	if (!isPlainSpr(spr, true)) {
 		generateIsolated(instr);
 		return;
 	}
-	
-	PPCCore::SPR spr = convertSpr(instr.spr());
+
 	generator.loadMem32(RAX, RDI, REG(instr.rS()));
 	generator.storeMem32(RDI, offsetof(PPCProcessor, core.sprs) + spr * 4, RAX);
 	endInstr();

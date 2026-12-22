@@ -167,6 +167,16 @@ public:
 	void swap16(Register reg); // 4 bytes, rol r16, 8
 	void leaRip64(Register reg); // 7 bytes, displacement filled in by patchRel32
 	void jumpReg64(Register reg); // 2 bytes
+	void decReg32(Register reg); // 2 bytes
+	void testRegImm32(Register reg, uint32_t value); // 6 bytes
+	void movzx8(Register dest, Register source); // 3 bytes, source AL to BL
+	void storeMem64(Register base, uint32_t offset, Register source); // 7+ bytes
+	void addRegMem64(Register reg, Register base, uint32_t offset); // 7+ bytes
+	void subRegMem64(Register reg, Register base, uint32_t offset); // 7+ bytes
+
+	// [base + index + offset]
+	void loadMemIndex64(Register dest, Register base, Register index, uint32_t offset); // 8 bytes
+	void cmpRegMemIndex64(Register reg, Register base, Register index, uint32_t offset); // 8 bytes
 
 	// Jumps with a 32 bit displacement that is filled in later by
 	// patchRel32. They return the position of the displacement.
