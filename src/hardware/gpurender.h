@@ -29,7 +29,7 @@ class GPUTiling;
 //
 // [R] public AMD R6xx/R7xx register reference for the register fields
 // (VGT, PA, SPI, SQ, DB, CB). Not implemented, with a warning: multisampling,
-// mip map selection, streamout, geometry shaders, point sizes from the vertex
+// anisotropic filtering, streamout, geometry shaders, point sizes from the vertex
 // shader.
 class GPURenderer : public GPUBackend {
 public:
@@ -54,6 +54,7 @@ private:
 	// pixels of one row are still written in primitive order.
 	struct Worker {
 		std::vector<GPUVector> gprs;
+		std::vector<GPUVector> quad_gprs[4]; // pixel shader per quad
 		uint32_t pixels;
 		uint32_t writes;
 		uint64_t zpass[2]; // samples that passed the depth and stencil tests, per render backend
@@ -84,6 +85,10 @@ private:
 	void rasterize_triangle(const Setup &setup, Worker &worker, int row, int rows);
 	void shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uint32_t coverage, const float *sample_z, const float *bary,
 		const double *weight, const double *weight_linear, const Vertex *const *v, bool front);
+	void setup_inputs(GPUVector *gprs, int32_t x, int32_t y, float z, const float *bary, const double *weight,
+		const double *weight_linear, const Vertex *const *v, bool front);
+	void output_pixel(Worker &worker, int32_t x, int32_t y, uint32_t coverage, const float *sample_z,
+		const GPUShader::Exports &exports, bool front);
 
 	void setup_state();
 
@@ -108,6 +113,7 @@ private:
 	GPUShader::Context context;
 	uint32_t vs_program;
 	uint32_t ps_program;
+	bool ps_quads; // the pixel shader uses derivatives: shaded per 2x2 quad
 
 	GPURenderState state; // of the current draw
 

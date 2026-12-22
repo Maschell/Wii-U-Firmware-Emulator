@@ -268,6 +268,8 @@ private:
 		int32_t offset[3];
 		uint32_t interpolated; // bool
 		uint32_t gradients[2][4]; // float
+		uint32_t derivatives[2][4]; // float, in the quad (quad_derivatives)
+		bool quad; // derivatives are valid
 	};
 
 	// Values of one pixel during the ROP
@@ -399,6 +401,8 @@ private:
 	void tex_sample_filter(const TexFetch &fetch, uint32_t level, uint32_t u, uint32_t v, uint32_t slice,
 		uint32_t magnify, uint32_t *raw);
 	void tex_blend(const TexFetch &fetch, const uint32_t *a, const uint32_t *b, uint32_t fraction, uint32_t *result);
+	uint32_t lod_log2(uint32_t length);
+	bool uses_derivatives(uint32_t program);
 	uint32_t dadd(uint32_t a, uint32_t b);
 	uint32_t dsub(uint32_t a, uint32_t b);
 	uint32_t dmul(uint32_t a, uint32_t b);
@@ -423,6 +427,7 @@ private:
 	// Current module
 	SPIRVModule *m;
 	bool pixel;
+	bool quad_derivatives; // the pixel shader takes derivatives from the quad (subgroup quad operations)
 	uint32_t t_void, t_bool, t_uint, t_int, t_float, t_uvec4, t_vec4, t_vec3, t_ivec3;
 	uint32_t t_uint64, t_int64, t_double;
 	uint32_t t_fn_void;

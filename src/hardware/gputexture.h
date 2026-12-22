@@ -97,6 +97,8 @@ public:
 		bool interpolated; // the coordinates are an unchanged interpolated pixel shader input
 		int32_t offset[3]; // texels
 		float gradients[2][4]; // SAMPLE_G*: derivatives of the coordinate in x and y
+		float derivatives[2][4]; // of the coordinate in the quad (SAMPLE, SAMPLE_LB, SAMPLE_C*, GET_LOD)
+		bool quad; // a pixel shader that runs per quad: derivatives are valid
 	};
 
 	// Description of a surface in memory with its element format, as used

@@ -24,6 +24,8 @@ static const uint32_t SCOPE_DEVICE = 1;
 static const uint32_t CAPABILITY_FLOAT64 = 10;
 static const uint32_t CAPABILITY_SIGNED_ZERO_INF_NAN_PRESERVE = 4466;
 static const uint32_t CAPABILITY_PIXEL_INTERLOCK = 5378;
+static const uint32_t CAPABILITY_GROUP_NON_UNIFORM = 61;
+static const uint32_t CAPABILITY_GROUP_NON_UNIFORM_QUAD = 68;
 static const uint32_t VIEWPORT_SIZE = 16384; // host viewport of the raster vertex shader
 
 // COMP_SWAP: which shader output goes to the memory components x-w [R]
@@ -973,6 +975,14 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 	bool resolve = cfg.special_op == GPURenderState::SPECIAL_RESOLVE_BOX;
 	bool expand = cfg.special_op == GPURenderState::SPECIAL_EXPAND_SAMPLES;
 	bool shade = !depth_copy && !resolve && !expand;
+	// A pixel shader with derivatives runs in the pixels that are not
+	// covered as well (helper pixels of the quad), like GPURenderer
+	bool quads = shade && uses_derivatives(reg(SQ_PGM_START_PS) << 8);
+	if (quads) {
+		m->capability(CAPABILITY_GROUP_NON_UNIFORM);
+		m->capability(CAPABILITY_GROUP_NON_UNIFORM_QUAD);
+		quad_derivatives = true;
+	}
 	uint32_t guest = shade ? translate_program(reg(SQ_PGM_START_PS) << 8, TYPE_PIXEL) : 0;
 
 	uint32_t p_in_vec4 = m->type_pointer(S::STORAGE_INPUT, t_vec4);
@@ -1075,7 +1085,7 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 	}
 
 	if (shade) {
-		begin_if(load(t_bool, v_alive));
+		if (!quads) begin_if(load(t_bool, v_alive));
 
 		// Perspective weights of the position w (float) and of the
 		// parameters (double), like GPURenderer::rasterize_triangle
@@ -1146,6 +1156,7 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 		m->op(S::OpFunctionCall, t_void, {guest});
 
 		uint32_t alive = lnot(load(t_bool, v_killed));
+		if (quads) alive = land(load(t_bool, v_alive), alive);
 		uint32_t pixel_mask = load(t_uint, v_pixel_mask);
 		uint32_t exported0 = m->op(S::OpINotEqual, t_bool, {m->op(S::OpBitwiseAnd, t_uint, {pixel_mask, c(1)}), c(0)});
 		uint32_t pixel0 = load(t_uvec4, m->op(S::OpAccessChain, p_uvec4_private, {v_pixel, c(0)}));
@@ -1161,7 +1172,7 @@ void GPUShaderTranslator::translate_pixel_shader(std::vector<uint32_t> *spirv) {
 			alive = land(alive, m->op(S::OpINotEqual, t_bool, {updated, c(0)}));
 		}
 		store(v_alive, alive);
-		end_if();
+		if (!quads) end_if();
 	}
 
 	// The color and depth blocks, in primitive order per pixel

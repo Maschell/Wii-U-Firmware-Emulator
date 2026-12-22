@@ -20,19 +20,23 @@ endif
 LDFLAGS = $(FLAGS) -pthread
 SRCFLAGS = $(FLAGS) -Isrc -MMD
 
+# A second build next to a running main.exe: make BUILD=build/x TARGET=build/x/main
+BUILD ?= build
+TARGET ?= main
+
 SRC = $(shell find src/ -type f -name "*.cpp")
 SRC += $(shell find src/ -type f -name "*.c")
-OBJS = $(patsubst src/%,build/%.o,$(SRC))
+OBJS = $(patsubst src/%,$(BUILD)/%.o,$(SRC))
 
-main: $(OBJS)
+$(TARGET): $(OBJS)
 	$(CXX) -o $@ $(LDFLAGS) $(OBJS) $(LIBS)
 
-build/%.o: src/%
+$(BUILD)/%.o: src/%
 	@mkdir -p $(dir $@)
 	$(CXX) $(SRCFLAGS) -c -o $@ $<
 
 clean:
-	rm -rf build
-	rm -f main main.exe
+	rm -rf $(BUILD)
+	rm -f $(TARGET) $(TARGET).exe
 
 -include $(OBJS:.o=.d)

@@ -27,12 +27,16 @@ static const uint32_t DIM_2D_ARRAY_MSAA = 7;
 // TEX_INST
 static const uint32_t TEX_LD = 0x03;
 static const uint32_t TEX_GET_RESINFO = 0x04;
+static const uint32_t TEX_GET_LOD = 0x06;
 static const uint32_t TEX_FETCH4 = 0x0F;
+static const uint32_t TEX_SAMPLE = 0x10;
 static const uint32_t TEX_SAMPLE_L = 0x11;
+static const uint32_t TEX_SAMPLE_LB = 0x12;
 static const uint32_t TEX_SAMPLE_LZ = 0x13;
 static const uint32_t TEX_SAMPLE_G = 0x14;
 static const uint32_t TEX_SAMPLE_G_LZ = 0x17;
 static const uint32_t TEX_SAMPLE_C = 0x18;
+static const uint32_t TEX_SAMPLE_C_LB = 0x1A;
 static const uint32_t TEX_SAMPLE_C_LZ = 0x1B;
 static const uint32_t TEX_SAMPLE_C_G = 0x1C;
 static const uint32_t TEX_SAMPLE_C_G_LZ = 0x1F;
@@ -369,6 +373,29 @@ void GPUShaderTranslator::tex_blend(const TexFetch &fetch, const uint32_t *a, co
 }
 
 // fetch_texture
+// Like lod_log2 of the interpreter: linear between the log2 of the
+// mantissas 1 + k/8 (constants of the C library), rounded to 6 fractional
+// bits. length: float above 0
+uint32_t GPUShaderTranslator::lod_log2(uint32_t length) {
+	uint32_t bits = as_uint(length);
+	uint32_t exponent = m->op(S::OpISub, t_int, {m->op(S::OpBitcast, t_int,
+		{m->op(S::OpShiftRightLogical, t_uint, {bits, c(23)})}), m->const_int(127)});
+	uint32_t k = m->op(S::OpBitwiseAnd, t_uint, {m->op(S::OpShiftRightLogical, t_uint, {bits, c(20)}), c(7)});
+	uint32_t t = m->op(S::OpFMul, t_double, {m->op(S::OpConvertUToF, t_double,
+		{m->op(S::OpBitwiseAnd, t_uint, {bits, c(0xFFFFF)})}), cd(1.0 / 1048576.0)});
+	uint32_t la = cd(std::log2(1 + 7 / 8.0)), lb = cd(std::log2(2.0));
+	for (int n = 6; n >= 0; n--) {
+		uint32_t is = m->op(S::OpIEqual, t_bool, {k, c(n)});
+		la = select_type(t_double, is, cd(std::log2(1 + n / 8.0)), la);
+		lb = select_type(t_double, is, cd(std::log2(1 + n / 8.0 + 1 / 8.0)), lb);
+	}
+	uint32_t value = m->op(S::OpFAdd, t_double, {m->op(S::OpConvertSToF, t_double, {exponent}),
+		m->op(S::OpFMul, t_double, {la, m->op(S::OpFSub, t_double, {cd(1.0), t})})});
+	value = m->op(S::OpFAdd, t_double, {value, m->op(S::OpFMul, t_double, {lb, t})});
+	value = m->ext(S::GLSL_Floor, t_double, {m->op(S::OpFAdd, t_double, {m->op(S::OpFMul, t_double, {value, cd(64.0)}), cd(0.5)})});
+	return to_float(m->op(S::OpFMul, t_double, {value, cd(1.0 / 64.0)}));
+}
+
 void GPUShaderTranslator::emit_texture_fetch(const TexFetch &fetch, uint32_t *result) {
 	const GPUTextureUnit::Texture &texture = fetch.texture;
 	bool integer_format = texture.element.num_format == GPUTextureUnit::NUM_INT;
@@ -460,15 +487,16 @@ void GPUShaderTranslator::emit_texture_fetch(const TexFetch &fetch, uint32_t *re
 		}
 
 		uint32_t lod = cf(0);
-		bool lz = fetch.inst == TEX_SAMPLE_LZ || fetch.inst == TEX_SAMPLE_C_LZ ||
-			fetch.inst == TEX_SAMPLE_G_LZ || fetch.inst == TEX_SAMPLE_C_G_LZ;
 		bool gradients = (fetch.inst >= TEX_SAMPLE_G && fetch.inst < TEX_SAMPLE_G_LZ) ||
 			(fetch.inst >= TEX_SAMPLE_C_G && fetch.inst < TEX_SAMPLE_C_G_LZ);
+		bool derivatives = fetch.quad && (fetch.inst == TEX_SAMPLE || fetch.inst == TEX_SAMPLE_LB ||
+			fetch.inst == TEX_SAMPLE_C || fetch.inst == TEX_SAMPLE_C_LB || fetch.inst == TEX_GET_LOD);
 		if (fetch.inst == TEX_SAMPLE_L) lod = fetch.coord[3];
-		else if (gradients) {
+		else if (gradients || derivatives) {
+			const uint32_t (*g)[4] = gradients ? fetch.gradients : fetch.derivatives;
 			uint32_t length[2];
 			for (int i = 0; i < 2; i++) {
-				uint32_t gx = fetch.gradients[i][0], gy = fetch.gradients[i][1];
+				uint32_t gx = g[i][0], gy = g[i][1];
 				if (fetch.normalized[0]) gx = fmul(gx, cf((float)texture.width));
 				if (fetch.normalized[1]) gy = fmul(gy, cf((float)texture.height));
 				// [V] sqrt of the double is the correctly rounded float sqrt
@@ -476,14 +504,11 @@ void GPUShaderTranslator::emit_texture_fetch(const TexFetch &fetch, uint32_t *re
 				length[i] = to_float(m->ext(S::GLSL_Sqrt, t_double, {to_double(square)}));
 			}
 			uint32_t longest = float_max(length[0], length[1]);
-			// [V] The Log2 of the host GPU may differ from std::log2 in the
-			// last bits
 			uint32_t positive = m->op(S::OpFOrdGreaterThan, t_bool, {longest, cf(0)});
-			lod = select_type(t_float, positive, m->ext(S::GLSL_Log2, t_float, {longest}), cf(-1000.0f));
+			lod = select_type(t_float, positive, lod_log2(longest), cf(-1000.0f));
+			if (fetch.inst == TEX_SAMPLE_LB || fetch.inst == TEX_SAMPLE_C_LB) lod = fadd(lod, fetch.coord[3]);
 		}
-		else if (!lz) {
-			warn(0x14000000 | fetch.inst, "LOD from derivatives not implemented, using LOD 0");
-		}
+		uint32_t computed_lod = lod;
 		float min_lod = (fetch.sampler[1] & 0x3FF) / 64.0f;
 		float max_lod = ((fetch.sampler[1] >> 10) & 0x3FF) / 64.0f;
 		float lod_bias = ((int32_t)fetch.sampler[1] >> 20) / 64.0f;
@@ -542,6 +567,12 @@ void GPUShaderTranslator::emit_texture_fetch(const TexFetch &fetch, uint32_t *re
 
 		// The level may be outside of the view for a NaN LOD
 		level = m->ext(S::GLSL_UMin, t_uint, {level, c(levels - 1)});
+		if (fetch.inst == TEX_GET_LOD) {
+			result[0] = as_uint(computed_lod);
+			result[1] = mip_filter == 1 ? as_uint(m->op(S::OpConvertUToF, t_float, {level})) : mip_filter == 2 ? as_uint(lod) : c(0);
+			result[2] = result[3] = c(0);
+			return;
+		}
 		sample_one(level, raw);
 		if (mip_filter == 2 && levels > 1) {
 			uint32_t next = m->ext(S::GLSL_UMin, t_uint, {uadd(level, c(1)), c(levels - 1)});

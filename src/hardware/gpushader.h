@@ -72,6 +72,17 @@ public:
 	void run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports,
 		uint32_t interpolated = 0);
 
+	// Runs the pixel shader for the four pixels of a 2x2 quad (0 = x, y,
+	// 1 = x + 1, 2 = y + 1, 3 = both), which execute their texture clauses
+	// together: the texture unit takes the derivatives of the coordinates
+	// from the quad (LOD of SAMPLE, GET_GRADIENTS).
+	void run_quad(const Context &context, uint32_t program, GPUVector *const *gpr, Exports *const *exports,
+		uint32_t interpolated);
+
+	// True if the pixel shader at the given address uses derivatives, so it
+	// must run per quad
+	bool uses_derivatives(uint32_t program);
+
 private:
 	enum CFInst {
 		CF_NOP = 0,
@@ -120,6 +131,9 @@ private:
 	// TEX_INST of a texture clause (the others: GPUTextureUnit::fetch_texture)
 	enum TexInst {
 		TEX_VTX_FETCH = 0,
+		TEX_GET_LOD = 6,
+		TEX_GET_GRADIENTS_H = 7,
+		TEX_GET_GRADIENTS_V = 8,
 		TEX_SET_GRADIENTS_H = 11,
 		TEX_SET_GRADIENTS_V = 12
 	};
@@ -290,6 +304,10 @@ private:
 		float gradients[2][4]; // SET_GRADIENTS_H, SET_GRADIENTS_V
 	};
 
+	void init_state(State &state, const Context &context, Type type, uint32_t program, GPUVector *gpr,
+		Exports *exports, uint32_t interpolated);
+	bool tex_clause_at(State &state, uint32_t pc, uint32_t *addr, uint32_t *count, bool *end);
+
 	uint64_t read64(uint32_t addr);
 
 	bool exec_cf(State &state, uint32_t &pc);
@@ -297,7 +315,7 @@ private:
 	void exec_alu_group(State &state, AluGroup &group, const uint32_t *literals, const uint32_t *kcache);
 	void exec_vtx_clause(State &state, uint32_t addr, uint32_t count);
 	void exec_vtx_fetch(State &state, uint32_t word0, uint32_t word1, uint32_t word2);
-	void exec_tex_clause(State &state, uint32_t addr, uint32_t count);
+	void exec_tex_clause(State *const *lanes, uint32_t count_lanes, const int *lane_index, uint32_t addr, uint32_t count);
 	void exec_export(State &state, uint32_t word0, uint32_t word1);
 	void exec_mem_stream(State &state, uint32_t buffer, uint32_t word0, uint32_t word1);
 

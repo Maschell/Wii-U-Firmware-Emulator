@@ -175,6 +175,11 @@ static const uint32_t SRC_CFILE = 256;
 static const uint32_t TEX_VTX_FETCH = 0x00;
 static const uint32_t TEX_LD = 0x03;
 static const uint32_t TEX_GET_RESINFO = 0x04;
+static const uint32_t TEX_GET_LOD = 0x06;
+static const uint32_t OP_GROUP_NON_UNIFORM_QUAD_BROADCAST = 365;
+static const uint32_t SCOPE_SUBGROUP = 3;
+static const uint32_t TEX_GET_GRADIENTS_H = 0x07;
+static const uint32_t TEX_GET_GRADIENTS_V = 0x08;
 static const uint32_t TEX_SET_GRADIENTS_H = 0x0B;
 static const uint32_t TEX_SET_GRADIENTS_V = 0x0C;
 static const uint32_t TEX_FETCH4 = 0x0F;
@@ -311,6 +316,7 @@ void GPUShaderTranslator::end_if() {
 // variables
 void GPUShaderTranslator::begin_module(bool pixel) {
 	this->pixel = pixel;
+	quad_derivatives = false;
 	m->capability(1); // Shader
 	m->capability(10); // Float64
 	m->capability(11); // Int64
@@ -1501,6 +1507,29 @@ void GPUShaderTranslator::emit_vertex_fetch(uint32_t slot, uint32_t index, uint3
 	}
 }
 
+// Texture instructions that take the derivatives of the quad, like
+// GPUShader::uses_derivatives
+static bool needs_derivatives(uint32_t inst) {
+	return inst == 0x10 || inst == 0x12 || inst == 0x18 || inst == 0x1A || (inst >= 6 && inst <= 8);
+}
+
+bool GPUShaderTranslator::uses_derivatives(uint32_t program) {
+	for (uint32_t pc = 0; pc < 4096; pc++) {
+		uint64_t inst = read64(program + pc * 8);
+		uint32_t word0 = inst & 0xFFFFFFFF;
+		uint32_t word1 = inst >> 32;
+		if (word1 & (1 << 29)) continue; // CF_ALU
+		if (((word1 >> 23) & 0x7F) == CF_TEX) {
+			uint32_t count = (((word1 >> 10) & 7) | (((word1 >> 19) & 1) << 3)) + 1;
+			for (uint32_t i = 0; i < count; i++) {
+				if (needs_derivatives(read64(program + word0 * 8 + i * 16) & 0x1F)) return true;
+			}
+		}
+		if (word1 & (1 << 21)) return false; // END_OF_PROGRAM
+	}
+	return false;
+}
+
 // Texture clause: 16 bytes per instruction, like GPUShader::exec_tex_clause
 void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t count) {
 	for (uint32_t i = 0; i < count; i++) {
@@ -1552,7 +1581,37 @@ void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t co
 			store(m->op(S::OpAccessChain, p_uvec4_private, {v_gradients, c(inst - TEX_SET_GRADIENTS_H)}), bits);
 			continue;
 		}
-		if (inst != TEX_LD && inst != TEX_GET_RESINFO && inst != TEX_FETCH4 && (inst < TEX_SAMPLE || inst > TEX_SAMPLE_C_G_LZ)) {
+		// Derivatives in the quad like GPUShader::exec_tex_clause: x pixel 1 -
+		// pixel 0, y pixel 2 - pixel 0 (quad index of the subgroup quad
+		// operations: 0 = x, y, 1 = x + 1, 2 = y + 1, 3 = both)
+		fetch.quad = quad_derivatives && flow.type == TYPE_PIXEL && needs_derivatives(inst);
+		for (int k = 0; k < 4; k++) {
+			fetch.derivatives[0][k] = fetch.derivatives[1][k] = cf(0);
+			if (!fetch.quad) continue;
+			uint32_t q[3];
+			for (uint32_t n = 0; n < 3; n++) {
+				q[n] = m->op(OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, t_float, {c(SCOPE_SUBGROUP), fetch.coord[k], c(n)});
+			}
+			fetch.derivatives[0][k] = fsub(q[1], q[0]);
+			fetch.derivatives[1][k] = fsub(q[2], q[0]);
+		}
+		if (inst == TEX_GET_GRADIENTS_H || inst == TEX_GET_GRADIENTS_V) {
+			uint32_t dst = word1 & 0x7F;
+			uint32_t sel[4] = {(word1 >> 9) & 7, (word1 >> 12) & 7, (word1 >> 15) & 7, (word1 >> 18) & 7};
+			for (int k = 0; k < 4; k++) {
+				uint32_t value;
+				if (sel[k] < 4) value = as_uint(fetch.derivatives[inst - TEX_GET_GRADIENTS_H][sel[k]]);
+				else if (sel[k] == 4) value = c(0);
+				else if (sel[k] == 5) value = c(FLOAT_ONE);
+				else continue;
+				store(gpr_pointer(c(dst), k), value);
+			}
+			clear_interpolated(c(dst), 0);
+			continue;
+		}
+		if (inst != TEX_LD && inst != TEX_GET_RESINFO && inst != TEX_FETCH4 && inst != TEX_GET_LOD &&
+			(inst < TEX_SAMPLE || inst > TEX_SAMPLE_C_G_LZ))
+		{
 			warn(0x0B000000 | inst, StringUtils::format("TEX instruction %i not implemented", inst).c_str());
 			continue;
 		}

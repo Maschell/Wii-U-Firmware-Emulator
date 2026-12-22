@@ -129,7 +129,10 @@ GPURenderer::GPURenderer(PhysicalMemory *physmem, const GPUTiling *tiling) :
 	this->tiling = tiling;
 	regs = nullptr;
 	workers.resize(pool.size());
-	for (Worker &worker : workers) worker.gprs.resize(MAX_GPRS);
+	for (Worker &worker : workers) {
+		worker.gprs.resize(MAX_GPRS);
+		for (int i = 0; i < 4; i++) worker.quad_gprs[i].resize(MAX_GPRS);
+	}
 	reset();
 }
 
@@ -181,6 +184,8 @@ void GPURenderer::setup_state() {
 	context.regs = regs;
 	context.fetch_program = regs[SQ_PGM_START_FS / 4] << 8;
 	state.read(regs, warnings);
+	ps_quads = shader.uses_derivatives(ps_program) && !(state.depth.enabled && state.depth.copy) &&
+		state.special_op != GPURenderState::SPECIAL_RESOLVE_BOX && state.special_op != GPURenderState::SPECIAL_EXPAND_SAMPLES;
 }
 
 void GPURenderer::draw(const uint32_t *regs, const Draw &draw) {
@@ -302,31 +307,44 @@ void GPURenderer::rasterize_triangle(const Setup &setup, Worker &worker, int row
 		}
 	}
 
-	int32_t first = y0 + ((row - y0 % rows) % rows + rows) % rows;
-	for (int32_t y = first; y < y1; y += rows) {
+	struct Pixel {
+		uint32_t coverage;
+		float z;
+		float sample_z[8];
+		float bary[3];
+		double weight[3], weight_linear[3];
+	};
+	// The coverage of a pixel and, if it is covered or a helper pixel of a
+	// quad, the values at its center
+	auto compute = [&](int32_t x, int32_t y, bool helper, Pixel &p) {
 		int64_t py = y * scale + center;
-		for (int32_t x = x0; x < x1; x++) {
-			int64_t px = x * scale + center;
-			int64_t w[3];
-			for (int i = 0; i < 3; i++) w[i] = edges[i].a * px + edges[i].b * py + edges[i].c;
-			uint32_t coverage = 0;
-			for (uint32_t s = 0; s < samples; s++) {
-				bool inside = true;
-				for (int i = 0; i < 3 && inside; i++) {
-					int64_t ws = w[i] + edges[i].a * sample_dx[s] + edges[i].b * sample_dy[s];
-					inside = ws > 0 || (ws == 0 && edges[i].inclusive);
-				}
-				if (inside) coverage |= 1 << s;
+		int64_t px = x * scale + center;
+		int64_t w[3];
+		for (int i = 0; i < 3; i++) w[i] = edges[i].a * px + edges[i].b * py + edges[i].c;
+		uint32_t coverage = 0;
+		for (uint32_t s = 0; s < samples; s++) {
+			bool inside = true;
+			for (int i = 0; i < 3 && inside; i++) {
+				int64_t ws = w[i] + edges[i].a * sample_dx[s] + edges[i].b * sample_dy[s];
+				inside = ws > 0 || (ws == 0 && edges[i].inclusive);
 			}
-			coverage &= state.aa_mask[(x & 1) + (y & 1) * 2];
-			if (!coverage) continue;
+			if (inside) coverage |= 1 << s;
+		}
+		if (x < x0 || x >= x1 || y < y0 || y >= y1) coverage = 0;
+		coverage &= state.aa_mask[(x & 1) + (y & 1) * 2];
+		p.coverage = coverage;
+		if (!coverage && !helper) return;
 
+		float *sample_z = p.sample_z;
+		float *bary = p.bary;
+		double *weight = p.weight, *weight_linear = p.weight_linear;
+		{
 			float bary_linear[3];
 			for (int i = 0; i < 3; i++) bary_linear[i] = (float)((double)w[i] / (double)fixed_area);
 			// Plane equation form: a constant z (a clear value) stays exact
 			float z = v[0]->z + bary_linear[1] * (v[1]->z - v[0]->z) + bary_linear[2] * (v[2]->z - v[0]->z);
 			z += z_offset;
-			float sample_z[8];
+			p.z = z;
 			sample_z[0] = z;
 			for (uint32_t s = 0; s < samples && samples > 1; s++) {
 				float b1 = (float)((double)(w[1] + edges[1].a * sample_dx[s] + edges[1].b * sample_dy[s]) / (double)fixed_area);
@@ -334,7 +352,6 @@ void GPURenderer::rasterize_triangle(const Setup &setup, Worker &worker, int row
 				sample_z[s] = v[0]->z + b1 * (v[1]->z - v[0]->z) + b2 * (v[2]->z - v[0]->z) + z_offset;
 			}
 
-			float bary[3];
 			float sum = 0;
 			for (int i = 0; i < 3; i++) {
 				bary[i] = bary_linear[i] * v[i]->inv_w;
@@ -344,7 +361,6 @@ void GPURenderer::rasterize_triangle(const Setup &setup, Worker &worker, int row
 
 			// Interpolation weights of the parameters, exact (linear: on the
 			// subpixel grid) up to double precision
-			double weight_linear[3], weight[3];
 			for (int i = 0; i < 3; i++) weight_linear[i] = (double)w[i] / (double)fixed_area;
 			double total = 0;
 			for (int i = 0; i < 3; i++) {
@@ -355,10 +371,60 @@ void GPURenderer::rasterize_triangle(const Setup &setup, Worker &worker, int row
 				for (int i = 0; i < 3; i++) weight[i] = total != 0 ? weight[i] / total : weight_linear[i];
 			}
 
-			worker.pixels++;
-			shade_pixel(worker, x, y, z, coverage, sample_z, bary, weight, weight_linear, ordered, front);
+		}
+	};
 
+	if (!ps_quads) {
+		int32_t first = y0 + ((row - y0 % rows) % rows + rows) % rows;
+		for (int32_t y = first; y < y1; y += rows) {
+			for (int32_t x = x0; x < x1; x++) {
+				Pixel p;
+				compute(x, y, false, p);
+				if (!p.coverage) continue;
+				worker.pixels++;
+				shade_pixel(worker, x, y, p.z, p.coverage, p.sample_z, p.bary, p.weight, p.weight_linear, ordered, front);
+			}
+		}
+		return;
+	}
 
+	// Per quad: a thread owns every n-th row of quads
+	auto floor_div2 = [](int32_t value) { return value >= 0 ? value / 2 : -((1 - value) / 2); };
+	int32_t qy0 = floor_div2(y0), qy1 = floor_div2(y1 - 1) + 1;
+	int32_t qx0 = floor_div2(x0), qx1 = floor_div2(x1 - 1) + 1;
+	int32_t first = qy0 + ((row - qy0 % rows) % rows + rows) % rows;
+	for (int32_t qy = first; qy < qy1; qy += rows) {
+		for (int32_t qx = qx0; qx < qx1; qx++) {
+			Pixel p[4];
+			bool covered = false;
+			for (int i = 0; i < 4; i++) {
+				compute(qx * 2 + (i & 1), qy * 2 + (i >> 1), false, p[i]);
+				covered |= p[i].coverage != 0;
+			}
+			if (!covered) continue;
+			GPUVector *gprs[4];
+			GPUShader::Exports exports[4];
+			GPUShader::Exports *exports_ptr[4];
+			for (int i = 0; i < 4; i++) {
+				int32_t x = qx * 2 + (i & 1), y = qy * 2 + (i >> 1);
+				if (!p[i].coverage) compute(x, y, true, p[i]);
+				gprs[i] = worker.quad_gprs[i].data();
+				setup_inputs(gprs[i], x, y, p[i].z, p[i].bary, p[i].weight, p[i].weight_linear, ordered, front);
+				exports[i].pos_mask = 0;
+				exports[i].param_mask = 0;
+				exports[i].pixel_mask = 0;
+				exports[i].killed = false;
+				exports[i].stream = nullptr;
+				exports[i].depth_written = false;
+				exports_ptr[i] = &exports[i];
+			}
+			shader.run_quad(context, ps_program, gprs, exports_ptr, state.ps_input_count);
+			for (int i = 0; i < 4; i++) {
+				if (!p[i].coverage) continue;
+				worker.pixels++;
+				if (exports[i].killed) continue;
+				output_pixel(worker, qx * 2 + (i & 1), qy * 2 + (i >> 1), p[i].coverage, p[i].sample_z, exports[i], front);
+			}
 		}
 	}
 }
@@ -379,9 +445,27 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uin
 		return;
 	}
 
+	setup_inputs(worker.gprs.data(), x, y, z, bary, weight, weight_linear, v, front);
+
+	GPUShader::Exports exports;
+	exports.pos_mask = 0;
+	exports.param_mask = 0;
+	exports.pixel_mask = 0;
+	exports.killed = false;
+	exports.stream = nullptr;
+	exports.depth_written = false;
+	shader.run(context, GPUShader::TYPE_PIXEL, ps_program, worker.gprs.data(), &exports, state.ps_input_count);
+	if (exports.killed) return;
+	output_pixel(worker, x, y, coverage, sample_z, exports, front);
+}
+
+// The inputs of the pixel shader: interpolated parameters, position, face
+void GPURenderer::setup_inputs(GPUVector *gprs, int32_t x, int32_t y, float z, const float *bary, const double *weight,
+	const double *weight_linear, const Vertex *const *v, bool front)
+{
 	uint32_t num_gprs = std::min<uint32_t>(regs[SQ_PGM_RESOURCES_PS / 4] & 0xFF, MAX_GPRS);
 	for (uint32_t i = state.ps_input_count; i < num_gprs; i++) {
-		worker.gprs[i] = GPUVector{{0, 0, 0, 0}};
+		gprs[i] = GPUVector{{0, 0, 0, 0}};
 	}
 
 	// Interpolated inputs: SPI_PS_INPUT_CNTL_n selects the parameter by
@@ -391,7 +475,7 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uin
 		uint32_t cntl = state.ps_input_cntl[i];
 		int param = state.vs_param(i, v[0]->param_mask);
 
-		GPUVector &gpr = worker.gprs[i];
+		GPUVector &gpr = gprs[i];
 		if (param < 0) {
 			uint32_t def = (cntl >> 8) & 3;
 			uint32_t xyz = def >= 2 ? FLOAT_ONE : 0;
@@ -419,7 +503,7 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uin
 	}
 
 	if (state.ps_position) {
-		GPUVector &gpr = worker.gprs[state.ps_position_gpr];
+		GPUVector &gpr = gprs[state.ps_position_gpr];
 		gpr.v[0] = as_bits(x + state.pixel_center);
 		gpr.v[1] = as_bits(y + state.pixel_center);
 		gpr.v[2] = as_bits(z);
@@ -428,19 +512,15 @@ void GPURenderer::shade_pixel(Worker &worker, int32_t x, int32_t y, float z, uin
 	if (state.ps_face) {
 		// [V] front facing: 1.0 (or all bits set) / back facing: 0
 		uint32_t value = front ? (state.ps_face_all_bits ? 0xFFFFFFFF : FLOAT_ONE) : 0;
-		worker.gprs[state.ps_face_gpr].v[state.ps_face_chan] = value;
+		gprs[state.ps_face_gpr].v[state.ps_face_chan] = value;
 	}
+}
 
-	GPUShader::Exports exports;
-	exports.pos_mask = 0;
-	exports.param_mask = 0;
-	exports.pixel_mask = 0;
-	exports.killed = false;
-	exports.stream = nullptr;
-	exports.depth_written = false;
-	shader.run(context, GPUShader::TYPE_PIXEL, ps_program, worker.gprs.data(), &exports, state.ps_input_count);
-	if (exports.killed) return;
-
+// Alpha test, alpha to mask, depth/stencil test and the color writes of a
+// shaded pixel
+void GPURenderer::output_pixel(Worker &worker, int32_t x, int32_t y, uint32_t coverage, const float *sample_z,
+	const GPUShader::Exports &exports, bool front)
+{
 	if (state.alpha_test && (exports.pixel_mask & 1)) {
 		if (!compare(state.alpha_func, as_float(exports.pixel[0].v[3]), state.alpha_ref)) return;
 	}

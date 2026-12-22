@@ -33,6 +33,7 @@ static const uint32_t DIM_2D_ARRAY_MSAA = 7;
 // TEX_INST
 static const uint32_t TEX_LD = 0x03;
 static const uint32_t TEX_GET_RESINFO = 0x04;
+static const uint32_t TEX_GET_LOD = 0x06;
 static const uint32_t TEX_FETCH4 = 0x0F;
 static const uint32_t TEX_SAMPLE = 0x10;
 static const uint32_t TEX_SAMPLE_L = 0x11;
@@ -41,6 +42,7 @@ static const uint32_t TEX_SAMPLE_LZ = 0x13;
 static const uint32_t TEX_SAMPLE_G = 0x14;
 static const uint32_t TEX_SAMPLE_G_LZ = 0x17;
 static const uint32_t TEX_SAMPLE_C = 0x18;
+static const uint32_t TEX_SAMPLE_C_LB = 0x1A;
 static const uint32_t TEX_SAMPLE_C_LZ = 0x1B;
 static const uint32_t TEX_SAMPLE_C_G = 0x1C;
 static const uint32_t TEX_SAMPLE_C_G_LZ = 0x1F;
@@ -956,6 +958,22 @@ void GPUTextureUnit::select_level(const Texture &texture, uint32_t level, Textur
 	result->slice_height = info.height;
 }
 
+// log2 of the longest derivative or gradient in texels, as the texture unit
+// computes it for the LOD: linear between the exact values at the mantissas
+// 1 + k/8, rounded to 6 fractional bits [V console gx2t_texture qlod_quad:
+// all 256 pixels, lengths 1.125-2.875; 4 or 16 segments, or truncation
+// instead of rounding, give other LODs]
+static float lod_log2(float length) {
+	int exponent;
+	double mantissa = std::frexp((double)length, &exponent) * 2; // 1-2
+	exponent--;
+	int k = std::min((int)std::floor((mantissa - 1) * 8), 7);
+	double a = 1 + k / 8.0;
+	double t = (mantissa - a) * 8;
+	double value = exponent + std::log2(a) * (1 - t) + std::log2(a + 1 / 8.0) * t;
+	return (float)(std::floor(value * 64 + 0.5) / 64);
+}
+
 // Linear filter between two mip levels or two slices of a 3D texture:
 // normalized components are blended as codes and rounded to float once;
 // blending the floats gives the next float in some pixels [V gx2t_texture
@@ -1149,7 +1167,7 @@ void GPUTextureUnit::sample_level(const uint32_t *regs, const TextureFetch &fetc
 
 bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fetch, uint32_t *result) {
 	Texture texture;
-	if (fetch.inst != TEX_LD && fetch.inst != TEX_GET_RESINFO && fetch.inst != TEX_FETCH4 &&
+	if (fetch.inst != TEX_LD && fetch.inst != TEX_GET_RESINFO && fetch.inst != TEX_FETCH4 && fetch.inst != TEX_GET_LOD &&
 		(fetch.inst < TEX_SAMPLE || fetch.inst > TEX_SAMPLE_C_G_LZ))
 	{
 		return false;
@@ -1254,32 +1272,34 @@ bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fet
 		// LOD: SAMPLE_L takes it from w, the *_LZ instructions use 0, the
 		// SAMPLE_G* instructions compute it from the gradients (log2 of the
 		// longer one in texels; mip_grad_aniso takes the x gradient of 8
-		// texels: level 3) [V console gx2t_texture mip_grad_*]. The LOD from
-		// the derivatives (SAMPLE, SAMPLE_LB) needs the pixels of a quad,
-		// which the shader does not run together: LOD 0 [V].
+		// texels: level 3) [V console gx2t_texture mip_grad_*]. SAMPLE,
+		// SAMPLE_LB, SAMPLE_C, SAMPLE_C_LB and GET_LOD take the derivatives
+		// of the quad the same way, *_LB adds w (log2: lod_log2) [V console
+		// gx2t_texture mip_deriv_*, qlod_*, mip_bias_*]. Without a quad
+		// (vertex shader) the LOD is 0 [V].
 		// 0x1F (SAMPLE_C_G_LZ [R R700 ISA]) is what the shader compiler emits
 		// for textureGather; the console returns the depth compare of one
 		// texel there (0 for a sampler without a compare function) [V console
 		// gx2t_texture gather_*, shadow_gather_less].
 		float lod = 0;
-		bool lz = fetch.inst == TEX_SAMPLE_LZ || fetch.inst == TEX_SAMPLE_C_LZ ||
-			fetch.inst == TEX_SAMPLE_G_LZ || fetch.inst == TEX_SAMPLE_C_G_LZ;
 		bool gradients = (fetch.inst >= TEX_SAMPLE_G && fetch.inst < TEX_SAMPLE_G_LZ) ||
 			(fetch.inst >= TEX_SAMPLE_C_G && fetch.inst < TEX_SAMPLE_C_G_LZ);
+		bool derivatives = fetch.quad && (fetch.inst == TEX_SAMPLE || fetch.inst == TEX_SAMPLE_LB ||
+			fetch.inst == TEX_SAMPLE_C || fetch.inst == TEX_SAMPLE_C_LB || fetch.inst == TEX_GET_LOD);
 		if (fetch.inst == TEX_SAMPLE_L) lod = fetch.coord[3];
-		else if (gradients) {
+		else if (gradients || derivatives) {
+			const float (*g)[4] = gradients ? fetch.gradients : fetch.derivatives;
 			float length[2];
 			for (int i = 0; i < 2; i++) {
-				float gx = fetch.gradients[i][0] * (fetch.normalized[0] ? texture.width : 1);
-				float gy = fetch.gradients[i][1] * (fetch.normalized[1] ? texture.height : 1);
+				float gx = g[i][0] * (fetch.normalized[0] ? texture.width : 1);
+				float gy = g[i][1] * (fetch.normalized[1] ? texture.height : 1);
 				length[i] = std::sqrt(gx * gx + gy * gy);
 			}
 			float longest = std::max(length[0], length[1]);
-			lod = longest > 0 ? std::log2(longest) : -1000.0f;
+			lod = longest > 0 ? lod_log2(longest) : -1000.0f;
+			if (fetch.inst == TEX_SAMPLE_LB || fetch.inst == TEX_SAMPLE_C_LB) lod += fetch.coord[3];
 		}
-		else if (!lz) {
-			warn_once(0x07000000 | fetch.inst, "LOD from derivatives not implemented, using LOD 0");
-		}
+		float computed_lod = lod;
 		// SQ_TEX_SAMPLER_WORD1: MIN_LOD (9-0), MAX_LOD (19-10), unsigned,
 		// LOD_BIAS (31-20), signed, 6 fractional bits [RE gx2.rpl
 		// GX2InitSamplerLOD]
@@ -1306,6 +1326,14 @@ bool GPUTextureUnit::fetch_texture(const uint32_t *regs, const TextureFetch &fet
 		else if (mip_filter == 2) {
 			level = (uint32_t)std::floor(lod);
 			fraction = lod - level;
+		}
+		// GET_LOD: x the computed LOD, y the LOD the mip filter uses (the
+		// level for the point filter); textureQueryLod swaps them [V console
+		// gx2t_texture qlod_*: point mip filter only]
+		if (fetch.inst == TEX_GET_LOD) {
+			float values[4] = {computed_lod, mip_filter == 1 ? (float)level : mip_filter == 2 ? lod : 0, 0, 0};
+			for (int c = 0; c < 4; c++) memcpy(&result[c], &values[c], 4);
+			return true;
 		}
 		if (filter > 1) {
 			warn_once(0x08000000 | filter, StringUtils::format("texture filter %i not implemented, using bilinear", filter).c_str());

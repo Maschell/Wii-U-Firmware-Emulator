@@ -188,10 +188,9 @@ uint64_t GPUShader::read64(uint32_t addr) {
 	return lo | ((uint64_t)hi << 32);
 }
 
-void GPUShader::run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports,
-	uint32_t interpolated)
+void GPUShader::init_state(State &state, const Context &context, Type type, uint32_t program, GPUVector *gpr,
+	Exports *exports, uint32_t interpolated)
 {
-	State state;
 	state.interpolated[0] = state.interpolated[1] = 0;
 	for (int i = 0; i < 4; i++) state.gradients[0][i] = state.gradients[1][i] = 0;
 	for (uint32_t i = 0; i < interpolated && i < 128; i++) {
@@ -210,7 +209,13 @@ void GPUShader::run(const Context &context, Type type, uint32_t program, GPUVect
 	}
 	state.ps = 0;
 	state.loop_index = 0;
+}
 
+void GPUShader::run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports,
+	uint32_t interpolated)
+{
+	State state;
+	init_state(state, context, type, program, gpr, exports, interpolated);
 	uint32_t pc = 0;
 	for (uint32_t i = 0; i < MAX_INSTRUCTIONS; i++) {
 		if (!exec_cf(state, pc)) return;
@@ -219,6 +224,97 @@ void GPUShader::run(const Context &context, Type type, uint32_t program, GPUVect
 		if (exports->killed) return;
 	}
 	warn_once(0x01000000, "instruction limit reached, endless loop?");
+}
+
+// The four pixels of a quad run their CF programs on their own and meet at
+// every texture clause: the pixels at the clause with the lowest address
+// execute it together, instruction by instruction, so a fetch sees the
+// coordinates of the other pixels as they are at that instruction. Pixels
+// that are not covered (helper pixels) run the shader as well; the caller
+// ignores their exports. A killed pixel stops [V: the console takes its
+// values for the derivatives further, not tested].
+void GPUShader::run_quad(const Context &context, uint32_t program, GPUVector *const *gpr, Exports *const *exports,
+	uint32_t interpolated)
+{
+	State states[4];
+	uint32_t pc[4] = {0, 0, 0, 0};
+	uint32_t steps[4] = {0, 0, 0, 0};
+	bool done[4] = {false, false, false, false};
+	for (int l = 0; l < 4; l++) {
+		init_state(states[l], context, TYPE_PIXEL, program, gpr[l], exports[l], interpolated);
+	}
+	while (true) {
+		uint32_t next = 0xFFFFFFFF;
+		uint32_t addr = 0, count = 0;
+		bool end = false;
+		for (int l = 0; l < 4; l++) {
+			while (!done[l]) {
+				if (states[l].active && tex_clause_at(states[l], pc[l], &addr, &count, &end)) break;
+				if (steps[l]++ >= MAX_INSTRUCTIONS) {
+					warn_once(0x01000000, "instruction limit reached, endless loop?");
+					done[l] = true;
+				}
+				else if (!exec_cf(states[l], pc[l]) || exports[l]->killed) done[l] = true;
+			}
+			if (!done[l]) next = std::min(next, pc[l]);
+		}
+		if (next == 0xFFFFFFFF) return;
+
+		State *lanes[4];
+		int index[4];
+		uint32_t n = 0;
+		for (int l = 0; l < 4; l++) {
+			if (!done[l] && pc[l] == next) {
+				lanes[n] = &states[l];
+				index[n++] = l;
+			}
+		}
+		tex_clause_at(*lanes[0], next, &addr, &count, &end);
+		exec_tex_clause(lanes, n, index, addr, count);
+		for (uint32_t k = 0; k < n; k++) {
+			int l = index[k];
+			pc[l]++;
+			steps[l]++;
+			if (end) done[l] = true;
+		}
+	}
+}
+
+// True if the CF instruction at pc is a texture clause
+bool GPUShader::tex_clause_at(State &state, uint32_t pc, uint32_t *addr, uint32_t *count, bool *end) {
+	uint64_t inst = read64(state.program + pc * 8);
+	uint32_t word0 = inst & 0xFFFFFFFF;
+	uint32_t word1 = inst >> 32;
+	if (word1 & (1 << 29)) return false; // CF_ALU
+	if (((word1 >> 23) & 0x7F) != CF_TEX) return false;
+	*addr = word0;
+	*count = (((word1 >> 10) & 7) | (((word1 >> 19) & 1) << 3)) + 1;
+	*end = word1 & (1 << 21);
+	return true;
+}
+
+// Texture instructions that take the derivatives of the quad: SAMPLE,
+// SAMPLE_LB, SAMPLE_C, SAMPLE_C_LB [R R700 ISA], GET_LOD, GET_GRADIENTS_H/V
+static bool needs_derivatives(uint32_t inst) {
+	return inst == 0x10 || inst == 0x12 || inst == 0x18 || inst == 0x1A || (inst >= 6 && inst <= 8);
+}
+
+bool GPUShader::uses_derivatives(uint32_t program) {
+	for (uint32_t pc = 0; pc < MAX_INSTRUCTIONS; pc++) {
+		uint64_t inst = read64(program + pc * 8);
+		uint32_t word0 = inst & 0xFFFFFFFF;
+		uint32_t word1 = inst >> 32;
+		if (word1 & (1 << 29)) continue; // CF_ALU
+		uint32_t opcode = (word1 >> 23) & 0x7F;
+		if (opcode == CF_TEX) {
+			uint32_t count = (((word1 >> 10) & 7) | (((word1 >> 19) & 1) << 3)) + 1;
+			for (uint32_t i = 0; i < count; i++) {
+				if (needs_derivatives(read64(program + word0 * 8 + i * 16) & 0x1F)) return true;
+			}
+		}
+		if (word1 & (1 << 21)) return false; // END_OF_PROGRAM
+	}
+	return false;
 }
 
 // Executes the CF instruction at pc. Returns false at the end of the program.
@@ -302,7 +398,11 @@ bool GPUShader::exec_cf(State &state, uint32_t &pc) {
 			break;
 
 		case CF_TEX:
-			if (state.active) exec_tex_clause(state, addr, count);
+			if (state.active) {
+				State *lanes[1] = {&state};
+				int index[1] = {-1};
+				exec_tex_clause(lanes, 1, index, addr, count);
+			}
 			break;
 
 		case CF_VTX:
@@ -1055,9 +1155,19 @@ void GPUShader::exec_vtx_fetch(State &state, uint32_t word0, uint32_t word1, uin
 }
 
 // Texture clause: 16 bytes per instruction
-void GPUShader::exec_tex_clause(State &state, uint32_t addr, uint32_t count) {
+// Executes a texture clause for one pixel or vertex (lane_index -1) or for
+// the pixels of a quad at the clause (lane_index: their position, 0-3).
+// The derivatives of a coordinate are the differences in the quad: in x
+// pixel 1 - pixel 0 (pixel 3 - pixel 2 if one is missing), in y pixel 2 -
+// pixel 0 (pixel 3 - pixel 1), the same for the four pixels [V console
+// gx2t_texture mip_deriv_quad, qlod_quad: one LOD per quad].
+void GPUShader::exec_tex_clause(State *const *lanes, uint32_t count_lanes, const int *lane_index, uint32_t addr,
+	uint32_t count)
+{
+	State &first = *lanes[0];
+	bool quad = lane_index[0] >= 0;
 	for (uint32_t i = 0; i < count; i++) {
-		uint32_t base = state.program + addr * 8 + i * 16;
+		uint32_t base = first.program + addr * 8 + i * 16;
 		uint64_t lo = read64(base);
 		uint64_t hi = read64(base + 8);
 		uint32_t word0 = lo & 0xFFFFFFFF;
@@ -1065,56 +1175,92 @@ void GPUShader::exec_tex_clause(State &state, uint32_t addr, uint32_t count) {
 		uint32_t word2 = hi & 0xFFFFFFFF;
 
 		if ((word0 & 0x1F) == TEX_VTX_FETCH) {
-			exec_vtx_fetch(state, word0, word1, word2);
+			for (uint32_t l = 0; l < count_lanes; l++) exec_vtx_fetch(*lanes[l], word0, word1, word2);
 			continue;
 		}
 
-		GPUTextureUnit::TextureFetch fetch;
-		fetch.inst = word0 & 0x1F;
-		fetch.resource = (word0 >> 8) & 0xFF;
-		fetch.sampler = (word2 >> 15) & 0x1F;
-		if (state.type != TYPE_PIXEL) {
-			fetch.resource += 160; // [R] resources of the vertex shader start at 160
-			fetch.sampler += 18; // samplers of the vertex shader start at 18
-		}
+		GPUTextureUnit::TextureFetch fetches[4];
+		float coords[4][4];
+		bool present[4] = {false, false, false, false};
 		uint32_t src_gpr = (word0 >> 16) & 0x7F;
 		uint32_t src_sel[4] = {(word2 >> 20) & 7, (word2 >> 23) & 7, (word2 >> 26) & 7, (word2 >> 29) & 7};
-		for (int c = 0; c < 4; c++) {
-			uint32_t s = src_sel[c];
-			if (s < 4) fetch.coord[c] = as_float(state.gpr[src_gpr].v[s]);
-			else fetch.coord[c] = s == 5 ? 1.0f : 0.0f;
-			fetch.coord_bits[c] = s < 4 ? state.gpr[src_gpr].v[s] : 0;
-			fetch.normalized[c] = (word1 >> (28 + c)) & 1; // COORD_TYPE: 1 = normalized
+		for (uint32_t l = 0; l < count_lanes; l++) {
+			State &state = *lanes[l];
+			GPUTextureUnit::TextureFetch &fetch = fetches[l];
+			fetch.inst = word0 & 0x1F;
+			fetch.resource = (word0 >> 8) & 0xFF;
+			fetch.sampler = (word2 >> 15) & 0x1F;
+			if (state.type != TYPE_PIXEL) {
+				fetch.resource += 160; // [R] resources of the vertex shader start at 160
+				fetch.sampler += 18; // samplers of the vertex shader start at 18
+			}
+			for (int c = 0; c < 4; c++) {
+				uint32_t s = src_sel[c];
+				if (s < 4) fetch.coord[c] = as_float(state.gpr[src_gpr].v[s]);
+				else fetch.coord[c] = s == 5 ? 1.0f : 0.0f;
+				fetch.coord_bits[c] = s < 4 ? state.gpr[src_gpr].v[s] : 0;
+				fetch.normalized[c] = (word1 >> (28 + c)) & 1; // COORD_TYPE: 1 = normalized
+			}
+			fetch.interpolated = state.type == TYPE_PIXEL && ((state.interpolated[src_gpr / 64] >> (src_gpr % 64)) & 1);
+			fetch.offset[0] = ((int32_t)(word2 << 27)) >> 28; // 5 bit signed, in half texels
+			fetch.offset[1] = ((int32_t)(word2 << 22)) >> 28;
+			fetch.offset[2] = ((int32_t)(word2 << 17)) >> 28;
+			if (quad) {
+				present[lane_index[l]] = true;
+				for (int c = 0; c < 4; c++) coords[lane_index[l]][c] = fetch.coord[c];
+			}
 		}
-		fetch.interpolated = state.type == TYPE_PIXEL && ((state.interpolated[src_gpr / 64] >> (src_gpr % 64)) & 1);
-		fetch.offset[0] = ((int32_t)(word2 << 27)) >> 28; // 5 bit signed, in half texels
-		fetch.offset[1] = ((int32_t)(word2 << 22)) >> 28;
-		fetch.offset[2] = ((int32_t)(word2 << 17)) >> 28;
+		uint32_t inst = word0 & 0x1F;
 
 		// SET_GRADIENTS_H/V: the derivatives of the coordinate in x and y
 		// for the SAMPLE_G* instructions that follow [R R700 ISA]
-		if (fetch.inst == TEX_SET_GRADIENTS_H || fetch.inst == TEX_SET_GRADIENTS_V) {
-			for (int c = 0; c < 4; c++) state.gradients[fetch.inst - TEX_SET_GRADIENTS_H][c] = fetch.coord[c];
+		if (inst == TEX_SET_GRADIENTS_H || inst == TEX_SET_GRADIENTS_V) {
+			for (uint32_t l = 0; l < count_lanes; l++) {
+				for (int c = 0; c < 4; c++) lanes[l]->gradients[inst - TEX_SET_GRADIENTS_H][c] = fetches[l].coord[c];
+			}
 			continue;
-		}
-		for (int c = 0; c < 4; c++) {
-			fetch.gradients[0][c] = state.gradients[0][c];
-			fetch.gradients[1][c] = state.gradients[1][c];
 		}
 
-		uint32_t data[4];
-		if (!textures->fetch_texture(state.context->regs, fetch, data)) {
-			warn_once(0x0B000000 | fetch.inst, StringUtils::format("TEX instruction %i not implemented", fetch.inst).c_str());
-			continue;
+		float derivatives[2][4];
+		for (int c = 0; c < 4; c++) {
+			float dx = 0, dy = 0;
+			if (present[0] && present[1]) dx = coords[1][c] - coords[0][c];
+			else if (present[2] && present[3]) dx = coords[3][c] - coords[2][c];
+			if (present[0] && present[2]) dy = coords[2][c] - coords[0][c];
+			else if (present[1] && present[3]) dy = coords[3][c] - coords[1][c];
+			derivatives[0][c] = dx;
+			derivatives[1][c] = dy;
 		}
 
 		uint32_t dst = word1 & 0x7F;
 		uint32_t sel[4] = {(word1 >> 9) & 7, (word1 >> 12) & 7, (word1 >> 15) & 7, (word1 >> 18) & 7};
-		for (int c = 0; c < 4; c++) {
-			if (sel[c] < 4) state.gpr[dst].v[c] = data[sel[c]];
-			else if (sel[c] == 4) state.gpr[dst].v[c] = 0;
-			else if (sel[c] == 5) state.gpr[dst].v[c] = FLOAT_ONE;
+		for (uint32_t l = 0; l < count_lanes; l++) {
+			State &state = *lanes[l];
+			GPUTextureUnit::TextureFetch &fetch = fetches[l];
+			for (int c = 0; c < 4; c++) {
+				fetch.gradients[0][c] = state.gradients[0][c];
+				fetch.gradients[1][c] = state.gradients[1][c];
+				fetch.derivatives[0][c] = derivatives[0][c];
+				fetch.derivatives[1][c] = derivatives[1][c];
+			}
+			fetch.quad = quad;
+
+			uint32_t data[4];
+			if (inst == TEX_GET_GRADIENTS_H || inst == TEX_GET_GRADIENTS_V) {
+				// [R R700 ISA] the derivatives of the source in x or y
+				for (int c = 0; c < 4; c++) data[c] = as_bits(derivatives[inst - TEX_GET_GRADIENTS_H][c]);
+			}
+			else if (!textures->fetch_texture(state.context->regs, fetch, data)) {
+				warn_once(0x0B000000 | inst, StringUtils::format("TEX instruction %i not implemented", inst).c_str());
+				continue;
+			}
+
+			for (int c = 0; c < 4; c++) {
+				if (sel[c] < 4) state.gpr[dst].v[c] = data[sel[c]];
+				else if (sel[c] == 4) state.gpr[dst].v[c] = 0;
+				else if (sel[c] == 5) state.gpr[dst].v[c] = FLOAT_ONE;
+			}
+			state.interpolated[dst / 64] &= ~(1ull << (dst % 64));
 		}
-		state.interpolated[dst / 64] &= ~(1ull << (dst % 64));
 	}
 }
