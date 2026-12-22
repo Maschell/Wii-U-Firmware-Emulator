@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <condition_variable>
 #include <thread>
@@ -216,6 +217,9 @@ public:
 	// Called when the ring buffer is empty: rendering results go to memory
 	void idle() { renderer->flush(); }
 
+	// Called at the start of every draw (CPController)
+	std::function<void()> draw_started;
+
 private:
 	enum Opcode {
 		PM4_NOP = 0x10,
@@ -419,6 +423,11 @@ public:
 	// MEM_SEMAPHORE): GPUController::update kicks the thread now and then
 	bool stalled() { return waiting; }
 
+	// Waits until the thread has executed the packets of the last kick up to
+	// the first draw (or up to a packet that waits). Call it without
+	// pm4_lock and GPUController::lock, the thread needs both.
+	void wait_fetched();
+
 	uint32_t read(uint32_t addr);
 	void write(uint32_t addr, uint32_t value);
 
@@ -452,6 +461,9 @@ private:
 	std::condition_variable wake;
 	bool work;
 	bool stop;
+	bool fetching; // executes packets, no draw since the thread took the work
+	bool drawing; // since the first draw until the ring is processed
+	std::condition_variable fetched; // with wake_lock: fetching or drawing changed
 	std::atomic<bool> waiting;
 	std::atomic<uint32_t> resets; // incremented by reset (pm4_lock)
 	
@@ -732,6 +744,7 @@ private:
 	void dc_register(uint32_t addr, DCController **dc, uint32_t *offset);
 	void check_config_reg(uint32_t addr, const char *access);
 	bool uses_pm4(uint32_t addr, bool write);
+	void write_register(uint32_t addr, uint32_t value);
 
 	PhysicalMemory *physmem;
 	EmulatedClock *clock;

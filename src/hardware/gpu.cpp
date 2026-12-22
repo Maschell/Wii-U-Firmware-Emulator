@@ -483,6 +483,8 @@ void PM4Processor::feed(Parser &parser, uint32_t value) {
 }
 
 void PM4Processor::draw(uint32_t count, bool indexed, uint32_t index_addr, const uint32_t *immediate) {
+	if (draw_started) draw_started();
+
 	GPUBackend::Draw draw;
 	draw.count = count;
 	draw.instances = num_instances;
@@ -1037,8 +1039,21 @@ CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const 
 	this->physmem = physmem;
 	work = false;
 	stop = false;
+	fetching = false;
+	drawing = false;
 	waiting = false;
 	resets = 0;
+
+	pm4.draw_started = [this] {
+		// Only this thread changes drawing
+		if (drawing) return;
+		{
+			std::lock_guard<std::mutex> guard(wake_lock);
+			fetching = false;
+			drawing = true;
+		}
+		fetched.notify_all();
+	};
 }
 
 CPController::~CPController() {
@@ -1051,6 +1066,7 @@ void CPController::shutdown() {
 		stop = true;
 	}
 	wake.notify_one();
+	fetched.notify_all();
 	if (thread.joinable()) {
 		thread.join();
 	}
@@ -1067,18 +1083,34 @@ void CPController::kick() {
 	wake.notify_one();
 }
 
+// On the console the command processor fetches the ring as soon as CP_RB_WPTR
+// is written and executes packets that only write registers or memory within
+// a few microseconds [V], while a draw takes longer. Waking the thread takes
+// tens of microseconds of host time, in which the PPC would run on for
+// thousands of instructions. So the PPC waits here for the packets before the
+// first draw; from there on both run side by side. The kernel exploit of the
+// Aroma start needs this: it increments the free list index of the kernel heap
+// with two MEM_SEMAPHORE packets and registers a driver right after.
+void CPController::wait_fetched() {
+	std::unique_lock<std::mutex> guard(wake_lock);
+	// A packet that writes CP_RB_WPTR cannot wait for its own thread
+	if (std::this_thread::get_id() == thread.get_id()) return;
+	fetched.wait(guard, [this] { return stop || drawing || (!work && !fetching); });
+}
+
 // The command processor runs on its own host thread, like the GPU runs next
 // to the CPU on the console: a PPC that submits commands does not execute
-// (and render) them itself any more. It does not take part in TimeSync, the
-// commands of a kick are executed at once in host time, so seen from the
-// emulated time the GPU is a little slower or faster than before, depending
-// on the host [V].
+// (and render) them itself any more. It does not take part in TimeSync: the
+// packets up to the first draw of a kick are done when the write of
+// CP_RB_WPTR returns (wait_fetched), the draws and everything behind them
+// take host time, so in emulated time they depend on the host [V].
 void CPController::thread_func() {
 	std::unique_lock<std::mutex> guard(wake_lock);
 	while (true) {
 		wake.wait(guard, [this] { return work || stop; });
 		if (stop) return;
 		work = false;
+		fetching = true;
 		uint32_t generation = resets;
 		guard.unlock();
 
@@ -1093,6 +1125,9 @@ void CPController::thread_func() {
 		}
 
 		guard.lock();
+		fetching = false;
+		drawing = false;
+		fetched.notify_all();
 	}
 }
 
@@ -1130,6 +1165,7 @@ void CPController::reset() {
 	resets++;
 	std::lock_guard<std::mutex> guard(wake_lock);
 	work = false;
+	fetched.notify_all();
 }
 
 // Runs on the command processor thread with pm4_lock held
@@ -1861,6 +1897,13 @@ uint32_t GPUController::read(uint32_t addr) {
 }
 
 void GPUController::write(uint32_t addr, uint32_t value) {
+	write_register(addr, value);
+	if (addr == CPController::CP_RB_WPTR) {
+		cp.wait_fetched(); // without the locks
+	}
+}
+
+void GPUController::write_register(uint32_t addr, uint32_t value) {
 	std::unique_lock<std::recursive_mutex> pm4_guard(cp.pm4_lock, std::defer_lock);
 	if (uses_pm4(addr, true)) pm4_guard.lock();
 	std::lock_guard<std::recursive_mutex> guard(lock);
