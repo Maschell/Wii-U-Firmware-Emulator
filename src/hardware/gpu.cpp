@@ -1670,7 +1670,8 @@ GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock, cons
 	dc1("DRC"),
 	cp(physmem, clock, &tiling, backend),
 	dma(physmem),
-	hdp(physmem, &tiling)
+	hdp(physmem, &tiling),
+	uvd(physmem)
 {
 	this->physmem = physmem;
 	this->clock = clock;
@@ -1683,6 +1684,8 @@ GPUController::~GPUController() {
 }
 
 void GPUController::reset() {
+	uvd.reset();
+
 	std::lock_guard<std::recursive_mutex> pm4_guard(cp.pm4_lock);
 	std::lock_guard<std::recursive_mutex> guard(lock);
 
@@ -1809,6 +1812,10 @@ void GPUController::update() {
 	if (cp.check_interrupts()) {
 		trigger_irq(0xB5, 0, 0, 0);
 	}
+	// Source of the UVD trap [RE: uvd.rpl registers its handler for 0x7C]
+	if (uvd.check_interrupts()) {
+		trigger_irq(0x7C, 0, 0, 0);
+	}
 }
 
 bool GPUController::check_interrupts() {
@@ -1849,6 +1856,9 @@ bool GPUController::uses_pm4(uint32_t addr, bool write) {
 }
 
 uint32_t GPUController::read(uint32_t addr) {
+	// Independent of the 3D engine, has its own synchronization
+	if (UVDController::is_register(addr)) return uvd.read(addr);
+
 	std::unique_lock<std::recursive_mutex> pm4_guard(cp.pm4_lock, std::defer_lock);
 	if (uses_pm4(addr, false)) pm4_guard.lock();
 	std::lock_guard<std::recursive_mutex> guard(lock);
@@ -1910,6 +1920,11 @@ void GPUController::write(uint32_t addr, uint32_t value) {
 }
 
 void GPUController::write_register(uint32_t addr, uint32_t value) {
+	if (UVDController::is_register(addr)) {
+		uvd.write(addr, value);
+		return;
+	}
+
 	std::unique_lock<std::recursive_mutex> pm4_guard(cp.pm4_lock, std::defer_lock);
 	if (uses_pm4(addr, true)) pm4_guard.lock();
 	std::lock_guard<std::recursive_mutex> guard(lock);

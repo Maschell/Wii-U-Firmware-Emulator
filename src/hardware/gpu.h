@@ -4,6 +4,7 @@
 #include "hardware/gputiling.h"
 #include "hardware/gpubackend.h"
 #include "hardware/gpustreamout.h"
+#include "hardware/uvd.h"
 
 #include <memory>
 #include <string>
@@ -754,6 +755,7 @@ private:
 	CPController cp;
 	DMAController dma;
 	HDPController hdp;
+	UVDController uvd;
 	
 	uint32_t ih_ring_size();
 
