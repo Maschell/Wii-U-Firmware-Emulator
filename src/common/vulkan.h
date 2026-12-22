@@ -59,6 +59,7 @@
 	F(vkCreatePipelineLayout) \
 	F(vkDestroyPipelineLayout) \
 	F(vkCreateGraphicsPipelines) \
+	F(vkCreateComputePipelines) \
 	F(vkDestroyPipeline) \
 	F(vkCreateDescriptorPool) \
 	F(vkDestroyDescriptorPool) \
@@ -76,7 +77,9 @@
 	F(vkCmdSetViewport) \
 	F(vkCmdSetScissor) \
 	F(vkCmdSetBlendConstants) \
-	F(vkCmdDraw)
+	F(vkCmdDraw) \
+	F(vkCmdDispatch) \
+	F(vkCmdPushConstants)
 
 
 // A Vulkan 1.3 device with one graphics queue and the function pointers to

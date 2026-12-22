@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hardware/gputiling.h"
+
 #include <mutex>
 #include <vector>
 
@@ -7,7 +9,6 @@
 
 
 class PhysicalMemory;
-class GPUTiling;
 
 
 // Texture and vertex fetch unit: reads vertex buffers and textures that are
@@ -192,7 +193,19 @@ public:
 	bool read_texels(const uint32_t *regs, uint32_t resource, std::vector<uint32_t> *data,
 		std::vector<TexelLevel> *levels, uint32_t *range = nullptr);
 
+	// The byte address of every texel that read_texels decodes, in the same
+	// order (one per texel and sample), and the levels (offsets as there).
+	// Not for block compressed formats.
+	bool texel_addresses(const uint32_t *regs, uint32_t resource, std::vector<uint32_t> *addresses,
+		std::vector<TexelLevel> *levels);
+
+	// The four values of an element as read_texel_raw returns them. False if
+	// the format is not supported.
+	static bool decode_texel(const Element &element, const uint8_t *data, uint32_t *result);
+
 private:
+	std::vector<Texture> texel_levels(const Texture &texture, std::vector<TexelLevel> *levels, uint64_t *total);
+	static GPUTiling::Surface texel_surface(const Texture &texture);
 	bool read_texture(const uint32_t *regs, uint32_t index, Texture *texture);
 	void select_level(const Texture &texture, uint32_t level, Texture *result);
 	void sample_level(const uint32_t *regs, const TextureFetch &fetch, const Texture &texture, float u, float v,

@@ -231,6 +231,12 @@ public:
 	// cache flushes) and when it runs out of commands.
 	virtual void flush() = 0;
 
+	// A cache flush of the GPU (SURFACE_SYNC, events without a memory write):
+	// the draws after it see the results of the draws before it and what the
+	// CPU wrote. The CPU looks at the results after a fence, which calls
+	// flush(), so a host GPU backend can keep them.
+	virtual void sync() { flush(); }
+
 	// Logs the state and result of the next draws
 	virtual void log_draws(uint32_t count) = 0;
 

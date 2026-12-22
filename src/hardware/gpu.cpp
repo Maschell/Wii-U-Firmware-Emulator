@@ -501,12 +501,10 @@ void PM4Processor::draw(uint32_t count, bool indexed, uint32_t index_addr, const
 	renderer->draw(regs.data(), draw);
 }
 
-// Packets that read or write memory themselves, or flush the caches of the
-// GPU: memory has to hold the results of the draws before them
+// Packets that read or write memory themselves: memory has to hold the
+// results of the draws before them
 bool PM4Processor::accesses_memory(int opcode) {
 	switch (opcode) {
-		case PM4_SURFACE_SYNC:
-		case PM4_EVENT_WRITE:
 		case PM4_EVENT_WRITE_EOP:
 		case PM4_MEM_WRITE:
 		case PM4_MEM_SEMAPHORE:
@@ -710,6 +708,14 @@ bool PM4Processor::execute(Parser &parser) {
 	}
 	if (accesses_memory(opcode)) {
 		renderer->flush();
+	}
+	else if (opcode == PM4_EVENT_WRITE) {
+		// With an address the event writes to memory (queries)
+		if (args.size() >= 4) renderer->flush();
+		else renderer->sync();
+	}
+	else if (opcode == PM4_SURFACE_SYNC) {
+		renderer->sync();
 	}
 	switch (opcode) {
 		// Packets without an effect outside of rendering: draws, cache

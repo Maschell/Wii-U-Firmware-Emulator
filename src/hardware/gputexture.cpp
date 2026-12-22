@@ -551,6 +551,56 @@ bool GPUTextureUnit::filters_codes(const Element &element) {
 	return element.num_format == NUM_NORM && !element.srgb && format_components(element.format, bits, &is_float) && !is_float;
 }
 
+// The levels of the view of a texture and their place in the data of
+// read_texels, total: its size in dwords
+std::vector<GPUTextureUnit::Texture> GPUTextureUnit::texel_levels(const Texture &texture, std::vector<TexelLevel> *levels,
+	uint64_t *total)
+{
+	bool array = texture.dim == DIM_1D_ARRAY || texture.dim == DIM_2D_ARRAY || texture.dim == DIM_2D_ARRAY_MSAA;
+	uint32_t count = texture.last_level >= texture.base_level ? texture.last_level - texture.base_level + 1 : 1;
+	uint32_t stride = filters_codes(texture.element) ? 8 : 4;
+	std::vector<Texture> current(count);
+	*total = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		select_level(texture, texture.base_level + i, &current[i]);
+		TexelLevel level;
+		level.width = current[i].width;
+		level.height = current[i].height;
+		level.slices = texture.dim == DIM_3D ? current[i].depth : array ? texture.depth :
+			texture.dim == DIM_CUBEMAP ? std::max(texture.depth, 6u) : 1; // [V] the faces of a cube
+		level.offset = (uint32_t)*total;
+		levels->push_back(level);
+		*total += (uint64_t)level.slices * level.height * level.width * texture.samples * stride;
+	}
+	return current;
+}
+
+bool GPUTextureUnit::texel_addresses(const uint32_t *regs, uint32_t resource, std::vector<uint32_t> *addresses,
+	std::vector<TexelLevel> *levels)
+{
+	Texture texture;
+	if (!read_texture(regs, resource, &texture) || is_compressed(texture.element.format)) return false;
+	uint64_t total;
+	std::vector<Texture> current = texel_levels(texture, levels, &total);
+	addresses->clear();
+	addresses->reserve(total / (filters_codes(texture.element) ? 8 : 4));
+	uint32_t first = texture.dim == DIM_3D ? 0 : texture.base_array;
+	for (size_t i = 0; i < current.size(); i++) {
+		GPUTiling::Surface surface = texel_surface(current[i]);
+		const TexelLevel &level = (*levels)[i];
+		for (uint32_t s = 0; s < level.slices; s++) {
+			for (uint32_t y = 0; y < level.height; y++) {
+				for (uint32_t x = 0; x < level.width; x++) {
+					for (uint32_t sample = 0; sample < texture.samples; sample++) {
+						addresses->push_back(tiling->address(surface, x, y, first + s, sample));
+					}
+				}
+			}
+		}
+	}
+	return true;
+}
+
 bool GPUTextureUnit::read_texels(const uint32_t *regs, uint32_t resource, std::vector<uint32_t> *data,
 	std::vector<TexelLevel> *levels, uint32_t *range)
 {
@@ -561,22 +611,10 @@ bool GPUTextureUnit::read_texels(const uint32_t *regs, uint32_t resource, std::v
 		range[1] = 0;
 	}
 	bool codes = filters_codes(texture.element);
-	bool array = texture.dim == DIM_1D_ARRAY || texture.dim == DIM_2D_ARRAY || texture.dim == DIM_2D_ARRAY_MSAA;
-	uint32_t count = texture.last_level >= texture.base_level ? texture.last_level - texture.base_level + 1 : 1;
 	uint32_t stride = codes ? 8 : 4;
-	std::vector<Texture> current(count);
-	uint64_t total = 0;
-	for (uint32_t i = 0; i < count; i++) {
-		select_level(texture, texture.base_level + i, &current[i]);
-		TexelLevel level;
-		level.width = current[i].width;
-		level.height = current[i].height;
-		level.slices = texture.dim == DIM_3D ? current[i].depth : array ? texture.depth :
-			texture.dim == DIM_CUBEMAP ? std::max(texture.depth, 6u) : 1; // [V] the faces of a cube
-		level.offset = (uint32_t)total;
-		levels->push_back(level);
-		total += (uint64_t)level.slices * level.height * level.width * texture.samples * stride;
-	}
+	uint64_t total;
+	std::vector<Texture> current = texel_levels(texture, levels, &total);
+	uint32_t count = current.size();
 	data->assign(total, 0);
 
 	// Rows of all levels and slices, decoded by several threads: they only
@@ -628,22 +666,39 @@ bool GPUTextureUnit::read_texels(const uint32_t *regs, uint32_t resource, std::v
 	return true;
 }
 
+// Block compressed surfaces are addressed in blocks [V: AddrLib elements,
+// pitch in texels / 4]
+GPUTiling::Surface GPUTextureUnit::texel_surface(const Texture &texture) {
+	bool compressed = is_compressed(texture.element.format);
+	GPUTiling::Surface surface;
+	surface.base = texture.base;
+	surface.pitch = compressed ? std::max(texture.pitch / 4, 1u) : texture.pitch;
+	surface.height = texture.slice_height ? texture.slice_height : compressed ? (texture.height + 3) / 4 : texture.height;
+	surface.bpp = format_bits(texture.element.format);
+	surface.tile_mode = texture.tile_mode;
+	surface.tile_type = texture.tile_thick ? GPUTiling::TILE_NON_DISPLAYABLE : GPUTiling::TILE_DISPLAYABLE;
+	surface.samples = texture.samples;
+	return surface;
+}
+
+// The texture unit returns sRGB decoded values with the precision of a
+// bfloat16 (the upper 16 bits of the float, rounded to nearest): this fits
+// every texel of gx2t_texture fmt_*_srgb, the exact float does not [V].
+bool GPUTextureUnit::decode_texel(const Element &element, const uint8_t *data, uint32_t *result) {
+	if (!decode(element, data, result)) return false;
+	if (element.srgb) {
+		for (int c = 0; c < 3; c++) result[c] = (result[c] + 0x8000) & 0xFFFF0000;
+	}
+	return true;
+}
+
 void GPUTextureUnit::read_texel_raw(const Texture &texture, uint32_t x, uint32_t y, uint32_t slice, uint32_t *result, uint32_t sample,
 	uint32_t *range)
 {
 	uint32_t bpp = format_bits(texture.element.format);
 	bool compressed = is_compressed(texture.element.format);
 
-	// Block compressed surfaces are addressed in blocks [V: AddrLib
-	// elements, pitch in texels / 4]
-	GPUTiling::Surface surface;
-	surface.base = texture.base;
-	surface.pitch = compressed ? std::max(texture.pitch / 4, 1u) : texture.pitch;
-	surface.height = texture.slice_height ? texture.slice_height : compressed ? (texture.height + 3) / 4 : texture.height;
-	surface.bpp = bpp;
-	surface.tile_mode = texture.tile_mode;
-	surface.tile_type = texture.tile_thick ? GPUTiling::TILE_NON_DISPLAYABLE : GPUTiling::TILE_DISPLAYABLE;
-	surface.samples = texture.samples;
+	GPUTiling::Surface surface = texel_surface(texture);
 	uint32_t addr = compressed ? tiling->address(surface, x / 4, y / 4, slice) : tiling->address(surface, x, y, slice, sample);
 
 	if (range) {
@@ -656,18 +711,11 @@ void GPUTextureUnit::read_texel_raw(const Texture &texture, uint32_t x, uint32_t
 	if (compressed) {
 		decode_block(texture.element.format, data, x & 3, y & 3, result, texture.element.format_signed[0]);
 		if (texture.element.srgb) {
-			for (int c = 0; c < 3; c++) result[c] = as_bits(srgb_to_linear(as_float(result[c])));
+			for (int c = 0; c < 3; c++) result[c] = (as_bits(srgb_to_linear(as_float(result[c]))) + 0x8000) & 0xFFFF0000;
 		}
 	}
-	else if (!decode(texture.element, data, result)) {
+	else if (!decode_texel(texture.element, data, result)) {
 		result[0] = result[1] = result[2] = result[3] = 0;
-		return;
-	}
-	// The texture unit returns sRGB decoded values with the precision of a
-	// bfloat16 (the upper 16 bits of the float, rounded to nearest): this fits
-	// every texel of gx2t_texture fmt_*_srgb, the exact float does not [V].
-	if (texture.element.srgb) {
-		for (int c = 0; c < 3; c++) result[c] = (result[c] + 0x8000) & 0xFFFF0000;
 	}
 }
 
