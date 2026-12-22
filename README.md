@@ -10,7 +10,7 @@ This emulator used to be written in both Python and C++. You can still find the 
 - A dump of a console that coldboots into Aroma boots into Aroma with a matching SD card image (`--sd`): the IOSU and PPC exploits work in the emulator, it boots with Aroma into the Wii U Menu, and the Aroma config menu can be opened there.
 - A console set up without NAND dumps (`scripts/setup_console.py`) boots to the initial setup of a new console and currently stops after `DRMAPP: Finalize`.
 - The GPU renders in software or with Vulkan; GX2 test programs match the console in most cases.
-- The UVD video decoder runs its firmware and decodes progressive H.264 (DuckTales Remastered plays its intro videos and reaches the title screen). Interlaced video and VC-1 are not supported yet.
+- The UVD video decoder runs its firmware and decodes progressive H.264; 23 test streams are bit exact with ffmpeg. Interlaced video and VC-1 are not supported yet.
 - Not emulated yet: network, Pro Controller and Wiimote.
 
 ## Instructions
