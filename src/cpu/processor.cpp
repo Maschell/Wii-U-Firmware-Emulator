@@ -1,4 +1,5 @@
 
+#include "common/platform.h"
 #include "emulator.h"
 #include "processor.h"
 #include "cpu/timesync.h"
@@ -92,6 +93,7 @@ void Processor::reportTime() {
 
 void Processor::threadFunc(Processor *cpu) {
 	current = cpu;
+	platform_separate_cores(TimeSync::CORES);
 	cpu->mainLoop();
 }
 

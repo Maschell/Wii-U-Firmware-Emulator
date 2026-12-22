@@ -692,8 +692,22 @@ void X86CodeGenerator::cmpRegMemIndex64(Register reg, Register base, Register in
 	u32(offset);
 }
 
+void X86CodeGenerator::storeMemIndex4(Register base, Register index, uint32_t offset, Register source) {
+	u8(0x89);
+	u8(0x84 | (source << 3));
+	u8(0x80 | (index << 3) | base);
+	u32(offset);
+}
+
 size_t X86CodeGenerator::jumpRel32() {
 	u8(0xE9);
+	size_t pos = offset;
+	u32(0);
+	return pos;
+}
+
+size_t X86CodeGenerator::callRel32() {
+	u8(0xE8);
 	size_t pos = offset;
 	u32(0);
 	return pos;

@@ -12,14 +12,19 @@ class ARMProcessor;
 // [HACK] HLE debug aids on the ARM (IOSU), kept apart from the emulation.
 // They change guest code or data at fixed addresses of IOSU 5.5.x and are
 // against the low level emulation of everything else; each one is off
-// unless its option is given. The only hook point is ARMProcessor::step, which
-// calls check after each instruction while any of them is enabled.
+// unless its option is given. The hook point is ARMProcessor: it calls check after
+// each instruction while any of them is enabled (after a block of ARM code,
+// which never runs in a page of isHookPage).
 class ARMHacks {
 public:
 	ARMHacks(Emulator *emulator, ARMProcessor *cpu);
 
 	// True if a command line option enabled a hack
 	bool isActive() const { return active; }
+
+	// The pages with the hook addresses of ARM code (Thumb code always runs
+	// instruction by instruction)
+	bool isHookPage(uint32_t page) const;
 
 	// Called after each instruction (and after checkDebugPoints) while active
 	void check();

@@ -39,6 +39,16 @@ void *exec_alloc(size_t size);
 void exec_free(void *ptr, size_t size);
 
 
+// For the threads of the emulated cores, which are busy all the time and share
+// much data: lets the calling thread run only on one logical processor of each
+// physical core, of the cores behind one L3 cache if it has enough of them for
+// the given number of threads. Windows otherwise puts such threads on the two
+// logical processors of the same core although other cores are idle (measured on
+// a Ryzen 9 5950X: 1.6 times slower). Without effect on Linux and on hosts with
+// too few cores.
+void platform_separate_cores(int threads);
+
+
 // Opens a file with O_BINARY on Windows (no newline translation).
 #ifndef O_BINARY
 #define O_BINARY 0

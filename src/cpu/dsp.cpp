@@ -24,76 +24,76 @@ static int64_t sign8(uint8_t value) {
 
 
 void DSPMailbox::reset() {
-	std::lock_guard<std::mutex> lock(mutex);
-	high = 0;
-	low = 0;
-	pending = false;
+	mail = 0;
 }
 
 uint16_t DSPMailbox::read_h() {
-	std::lock_guard<std::mutex> lock(mutex);
-	return (pending << 15) | (high & 0x7FFF);
+	return mail >> 16;
 }
 
 uint16_t DSPMailbox::read_l() {
-	std::lock_guard<std::mutex> lock(mutex);
-	pending = false;
-	return low;
+	return mail.fetch_and(~PENDING);
 }
 
 void DSPMailbox::write_h(uint16_t value) {
-	std::lock_guard<std::mutex> lock(mutex);
-	high = value;
+	uint32_t prev = mail;
+	uint32_t next;
+	do {
+		next = (prev & (PENDING | 0xFFFF)) | (uint32_t)(value & 0x7FFF) << 16;
+	} while (!mail.compare_exchange_weak(prev, next));
 }
 
 void DSPMailbox::write_l(uint16_t value) {
-	std::lock_guard<std::mutex> lock(mutex);
-	low = value;
-	pending = true;
+	uint32_t prev = mail;
+	uint32_t next;
+	do {
+		next = PENDING | (prev & 0x7FFF0000) | value;
+	} while (!mail.compare_exchange_weak(prev, next));
 }
 
 
 DSPStack::DSPStack(int capacity) {
 	this->capacity = capacity;
+	count = 0;
 }
 
 void DSPStack::clear() {
-	stack.clear();
+	count = 0;
 }
 
 void DSPStack::push(uint16_t value) {
-	if (stack.size() == capacity) {
+	if (count == capacity) {
 		runtime_error("DSP stack overflow");
 	}
-	stack.push_back(value);
+	stack[count++] = value;
 }
 
 uint16_t DSPStack::peek() {
-	if (stack.empty()) {
+	if (count == 0) {
 		runtime_error("DSP stack underflow");
 	}
-	return stack[stack.size() - 1];
+	return stack[count - 1];
 }
 
 uint16_t DSPStack::pop() {
 	uint16_t value = peek();
-	stack.pop_back();
+	count--;
 	return value;
 }
 
 uint16_t DSPStack::get(int index) {
-	if (index >= stack.size()) {
+	if (index >= count) {
 		runtime_error("DSP stack invalid index");
 	}
-	return stack[stack.size() - index - 1];
+	return stack[count - index - 1];
 }
 
 bool DSPStack::empty() {
-	return stack.empty();
+	return count == 0;
 }
 
 int DSPStack::size() {
-	return stack.size();
+	return count;
 }
 
 
@@ -115,6 +115,8 @@ DSPInterpreter::DSPInterpreter(Emulator *emulator) :
 	memcpy(drom, drom_data.get(), drom_data.size());
 	
 	dma_logger.init(emulator->options.logFile("dspdma.txt"));
+	
+	init_decode_table();
 }
 
 void DSPInterpreter::reset() {
@@ -384,6 +386,135 @@ void DSPInterpreter::trigger_exception(int type) {
 	pc = type * 2;
 }
 
+const DSPInterpreter::Encoding DSPInterpreter::encodings[] = {
+	{0xFFFF, 0x0000, &DSPInterpreter::nop},
+	{0xFFFC, 0x0004, &DSPInterpreter::dar},
+	{0xFFFC, 0x0008, &DSPInterpreter::iar},
+	{0xFFFC, 0x000C, &DSPInterpreter::subarn},
+	{0xFFF0, 0x0010, &DSPInterpreter::addarn},
+	{0xFFE0, 0x0040, &DSPInterpreter::loop},
+	{0xFFE0, 0x0060, &DSPInterpreter::bloop},
+	{0xFFE0, 0x0080, &DSPInterpreter::lri},
+	{0xFFE0, 0x00C0, &DSPInterpreter::lr},
+	{0xFFE0, 0x00E0, &DSPInterpreter::sr},
+	{0xFEFF, 0x0200, &DSPInterpreter::addi},
+	{0xFEFC, 0x0210, &DSPInterpreter::ilrr},
+	{0xFEFC, 0x0214, &DSPInterpreter::ilrrd},
+	{0xFEFC, 0x0218, &DSPInterpreter::ilrri},
+	{0xFEFC, 0x021C, &DSPInterpreter::ilrrn},
+	{0xFEFF, 0x0220, &DSPInterpreter::xori},
+	{0xFEFF, 0x0280, &DSPInterpreter::cmpi},
+	{0xFEFF, 0x0240, &DSPInterpreter::andi},
+	{0xFEFF, 0x0260, &DSPInterpreter::ori},
+	{0xFFF0, 0x0290, &DSPInterpreter::jcc},
+	{0xFEFF, 0x02A0, &DSPInterpreter::andf},
+	{0xFFF0, 0x02B0, &DSPInterpreter::call},
+	{0xFEFF, 0x02C0, &DSPInterpreter::andcf},
+	{0xFFF0, 0x02D0, &DSPInterpreter::ret},
+	{0xFFF0, 0x02F0, &DSPInterpreter::rti},
+	{0xFE00, 0x0400, &DSPInterpreter::addis},
+	{0xFE00, 0x0600, &DSPInterpreter::cmpis},
+	{0xF800, 0x0800, &DSPInterpreter::lris},
+	{0xFF00, 0x1000, &DSPInterpreter::loopi},
+	{0xFF00, 0x1100, &DSPInterpreter::bloopi},
+	{0xFFF8, 0x1200, &DSPInterpreter::sbset},
+	{0xFFF8, 0x1300, &DSPInterpreter::sbclr},
+	{0xFEC0, 0x1400, &DSPInterpreter::lsl},
+	{0xFEC0, 0x1440, &DSPInterpreter::lsr},
+	{0xFEC0, 0x1480, &DSPInterpreter::asl},
+	{0xFEC0, 0x14C0, &DSPInterpreter::asr},
+	{0xFF00, 0x1600, &DSPInterpreter::si},
+	{0xFF10, 0x1700, &DSPInterpreter::jmpr},
+	{0xFF10, 0x1710, &DSPInterpreter::callr},
+	{0xFF80, 0x1800, &DSPInterpreter::lrr},
+	{0xFF80, 0x1880, &DSPInterpreter::lrrd},
+	{0xFF80, 0x1900, &DSPInterpreter::lrri},
+	{0xFF80, 0x1980, &DSPInterpreter::lrrn},
+	{0xFF80, 0x1A00, &DSPInterpreter::srr},
+	{0xFF80, 0x1A80, &DSPInterpreter::srrd},
+	{0xFF80, 0x1B00, &DSPInterpreter::srri},
+	{0xFF80, 0x1B80, &DSPInterpreter::srrn},
+	{0xFC00, 0x1C00, &DSPInterpreter::mrr},
+	{0xF800, 0x2000, &DSPInterpreter::lrs},
+	{0xF800, 0x2800, &DSPInterpreter::srs},
+	{0xFC80, 0x3000, &DSPInterpreter::xorr},
+	{0xFE80, 0x3080, &DSPInterpreter::xorc},
+	{0xFE80, 0x3280, &DSPInterpreter::not_},
+	{0xFC80, 0x3400, &DSPInterpreter::andr},
+	{0xFC80, 0x3800, &DSPInterpreter::orr},
+	{0xFE80, 0x3C00, &DSPInterpreter::andc},
+	{0xFE80, 0x3E00, &DSPInterpreter::orc},
+	{0xF800, 0x4000, &DSPInterpreter::addr},
+	{0xFC00, 0x4800, &DSPInterpreter::addax},
+	{0xFE00, 0x4C00, &DSPInterpreter::add},
+	{0xFE00, 0x4E00, &DSPInterpreter::addp},
+	{0xF800, 0x5000, &DSPInterpreter::subr},
+	{0xFC00, 0x5800, &DSPInterpreter::subax},
+	{0xFE00, 0x5C00, &DSPInterpreter::sub},
+	{0xFE00, 0x5E00, &DSPInterpreter::subp},
+	{0xF800, 0x6000, &DSPInterpreter::movr},
+	{0xFC00, 0x6800, &DSPInterpreter::movax},
+	{0xFE00, 0x6C00, &DSPInterpreter::mov},
+	{0xFE00, 0x6E00, &DSPInterpreter::movp},
+	{0xFC00, 0x7000, &DSPInterpreter::addaxl},
+	{0xFE00, 0x7400, &DSPInterpreter::incm},
+	{0xFE00, 0x7600, &DSPInterpreter::inc},
+	{0xFE00, 0x7800, &DSPInterpreter::decm},
+	{0xFE00, 0x7A00, &DSPInterpreter::dec},
+	{0xFE00, 0x7C00, &DSPInterpreter::neg},
+	{0xFE00, 0x7E00, &DSPInterpreter::movnp},
+	{0xF700, 0x8000, &DSPInterpreter::nx},
+	{0xF700, 0x8100, &DSPInterpreter::clr},
+	{0xFF00, 0x8200, &DSPInterpreter::cmp},
+	{0xFF00, 0x8300, &DSPInterpreter::mulaxh},
+	{0xFF00, 0x8400, &DSPInterpreter::clrp},
+	{0xFF00, 0x8500, &DSPInterpreter::tstprod},
+	{0xFE00, 0x8600, &DSPInterpreter::tstaxh},
+	{0xFE00, 0x8A00, &DSPInterpreter::setam},
+	{0xFE00, 0x8C00, &DSPInterpreter::setsu},
+	{0xFE00, 0x8E00, &DSPInterpreter::sxm},
+	{0xF700, 0x9000, &DSPInterpreter::mul},
+	{0xF700, 0x9100, &DSPInterpreter::asr16},
+	{0xF600, 0x9200, &DSPInterpreter::mulmvz},
+	{0xF600, 0x9400, &DSPInterpreter::mulac},
+	{0xF600, 0x9600, &DSPInterpreter::mulmv},
+	{0xE700, 0xA000, &DSPInterpreter::mulx},
+	{0xF700, 0xA100, &DSPInterpreter::abs},
+	{0xF700, 0xB100, &DSPInterpreter::tst},
+	{0xE600, 0xA200, &DSPInterpreter::mulxmvz},
+	{0xE600, 0xA400, &DSPInterpreter::mulxac},
+	{0xE600, 0xA600, &DSPInterpreter::mulxmv},
+	{0xE700, 0xC000, &DSPInterpreter::mulc},
+	{0xE700, 0xC100, &DSPInterpreter::cmpaxh},
+	{0xE600, 0xC200, &DSPInterpreter::mulcmvz},
+	{0xE600, 0xC400, &DSPInterpreter::mulcac},
+	{0xE600, 0xC600, &DSPInterpreter::mulcmv},
+	{0xFC00, 0xE000, &DSPInterpreter::maddx},
+	{0xFC00, 0xE400, &DSPInterpreter::msubx},
+	{0xFC00, 0xE800, &DSPInterpreter::maddc},
+	{0xFC00, 0xEC00, &DSPInterpreter::msubc},
+	{0xFE00, 0xF000, &DSPInterpreter::lsl16},
+	{0xFE00, 0xF200, &DSPInterpreter::madd},
+	{0xFE00, 0xF400, &DSPInterpreter::lsr16},
+	{0xFE00, 0xF600, &DSPInterpreter::msub},
+	{0xFC00, 0xF800, &DSPInterpreter::addpaxz},
+	{0xFE00, 0xFC00, &DSPInterpreter::clrl},
+	{0xFE00, 0xFE00, &DSPInterpreter::movpz},
+};
+
+// The handler of every instruction word: the first encoding that matches
+void DSPInterpreter::init_decode_table() {
+	for (int instr = 0; instr < 0x10000; instr++) {
+		decode_table[instr] = nullptr;
+		for (const Encoding &encoding : encodings) {
+			if ((instr & encoding.mask) == encoding.value) {
+				decode_table[instr] = encoding.handler;
+				break;
+			}
+		}
+	}
+}
+
 void DSPInterpreter::step() {
 	check_ai_interrupt();
 	
@@ -396,122 +527,11 @@ void DSPInterpreter::step() {
 	ext_ax[0] = ax[0];
 	ext_ax[1] = ax[1];
 	
-	if (instr == 0) nop(instr);
-	else if ((instr & 0xFFFC) == 0x0004) dar(instr);
-	else if ((instr & 0xFFFC) == 0x0008) iar(instr);
-	else if ((instr & 0xFFFC) == 0x000C) subarn(instr);
-	else if ((instr & 0xFFF0) == 0x0010) addarn(instr);
-	else if ((instr & 0xFFE0) == 0x0040) loop(instr);
-	else if ((instr & 0xFFE0) == 0x0060) bloop(instr);
-	else if ((instr & 0xFFE0) == 0x0080) lri(instr);
-	else if ((instr & 0xFFE0) == 0x00C0) lr(instr);
-	else if ((instr & 0xFFE0) == 0x00E0) sr(instr);
-	else if ((instr & 0xFEFF) == 0x0200) addi(instr);
-	else if ((instr & 0xFEFC) == 0x0210) ilrr(instr);
-	else if ((instr & 0xFEFC) == 0x0214) ilrrd(instr);
-	else if ((instr & 0xFEFC) == 0x0218) ilrri(instr);
-	else if ((instr & 0xFEFC) == 0x021C) ilrrn(instr);
-	else if ((instr & 0xFEFF) == 0x0220) xori(instr);
-	else if ((instr & 0xFEFF) == 0x0280) cmpi(instr);
-	else if ((instr & 0xFEFF) == 0x0240) andi(instr);
-	else if ((instr & 0xFEFF) == 0x0260) ori(instr);
-	else if ((instr & 0xFFF0) == 0x0290) jcc(instr);
-	else if ((instr & 0xFEFF) == 0x02A0) andf(instr);
-	else if ((instr & 0xFFF0) == 0x02B0) call(instr);
-	else if ((instr & 0xFEFF) == 0x02C0) andcf(instr);
-	else if ((instr & 0xFFF0) == 0x02D0) ret(instr);
-	else if ((instr & 0xFFF0) == 0x02F0) rti(instr);
-	else if ((instr & 0xFE00) == 0x0400) addis(instr);
-	else if ((instr & 0xFE00) == 0x0600) cmpis(instr);
-	else if ((instr & 0xF800) == 0x0800) lris(instr);
-	else if ((instr & 0xFF00) == 0x1000) loopi(instr);
-	else if ((instr & 0xFF00) == 0x1100) bloopi(instr);
-	else if ((instr & 0xFFF8) == 0x1200) sbset(instr);
-	else if ((instr & 0xFFF8) == 0x1300) sbclr(instr);
-	else if ((instr & 0xFEC0) == 0x1400) lsl(instr);
-	else if ((instr & 0xFEC0) == 0x1440) lsr(instr);
-	else if ((instr & 0xFEC0) == 0x1480) asl(instr);
-	else if ((instr & 0xFEC0) == 0x14C0) asr(instr);
-	else if ((instr & 0xFF00) == 0x1600) si(instr);
-	else if ((instr & 0xFF10) == 0x1700) jmpr(instr);
-	else if ((instr & 0xFF10) == 0x1710) callr(instr);
-	else if ((instr & 0xFF80) == 0x1800) lrr(instr);
-	else if ((instr & 0xFF80) == 0x1880) lrrd(instr);
-	else if ((instr & 0xFF80) == 0x1900) lrri(instr);
-	else if ((instr & 0xFF80) == 0x1980) lrrn(instr);
-	else if ((instr & 0xFF80) == 0x1A00) srr(instr);
-	else if ((instr & 0xFF80) == 0x1A80) srrd(instr);
-	else if ((instr & 0xFF80) == 0x1B00) srri(instr);
-	else if ((instr & 0xFF80) == 0x1B80) srrn(instr);
-	else if ((instr & 0xFC00) == 0x1C00) mrr(instr);
-	else if ((instr & 0xF800) == 0x2000) lrs(instr);
-	else if ((instr & 0xF800) == 0x2800) srs(instr);
-	else if ((instr & 0xFC80) == 0x3000) xorr(instr);
-	else if ((instr & 0xFE80) == 0x3080) xorc(instr);
-	else if ((instr & 0xFE80) == 0x3280) not_(instr);
-	else if ((instr & 0xFC80) == 0x3400) andr(instr);
-	else if ((instr & 0xFC80) == 0x3800) orr(instr);
-	else if ((instr & 0xFE80) == 0x3C00) andc(instr);
-	else if ((instr & 0xFE80) == 0x3E00) orc(instr);
-	else if ((instr & 0xF800) == 0x4000) addr(instr);
-	else if ((instr & 0xFC00) == 0x4800) addax(instr);
-	else if ((instr & 0xFE00) == 0x4C00) add(instr);
-	else if ((instr & 0xFE00) == 0x4E00) addp(instr);
-	else if ((instr & 0xF800) == 0x5000) subr(instr);
-	else if ((instr & 0xFC00) == 0x5800) subax(instr);
-	else if ((instr & 0xFE00) == 0x5C00) sub(instr);
-	else if ((instr & 0xFE00) == 0x5E00) subp(instr);
-	else if ((instr & 0xF800) == 0x6000) movr(instr);
-	else if ((instr & 0xFC00) == 0x6800) movax(instr);
-	else if ((instr & 0xFE00) == 0x6C00) mov(instr);
-	else if ((instr & 0xFE00) == 0x6E00) movp(instr);
-	else if ((instr & 0xFC00) == 0x7000) addaxl(instr);
-	else if ((instr & 0xFE00) == 0x7400) incm(instr);
-	else if ((instr & 0xFE00) == 0x7600) inc(instr);
-	else if ((instr & 0xFE00) == 0x7800) decm(instr);
-	else if ((instr & 0xFE00) == 0x7A00) dec(instr);
-	else if ((instr & 0xFE00) == 0x7C00) neg(instr);
-	else if ((instr & 0xFE00) == 0x7E00) movnp(instr);
-	else if ((instr & 0xF700) == 0x8000) nx(instr);
-	else if ((instr & 0xF700) == 0x8100) clr(instr);
-	else if ((instr & 0xFF00) == 0x8200) cmp(instr);
-	else if ((instr & 0xFF00) == 0x8300) mulaxh(instr);
-	else if ((instr & 0xFF00) == 0x8400) clrp(instr);
-	else if ((instr & 0xFF00) == 0x8500) tstprod(instr);
-	else if ((instr & 0xFE00) == 0x8600) tstaxh(instr);
-	else if ((instr & 0xFE00) == 0x8A00) setam(instr);
-	else if ((instr & 0xFE00) == 0x8C00) setsu(instr);
-	else if ((instr & 0xFE00) == 0x8E00) sxm(instr);
-	else if ((instr & 0xF700) == 0x9000) mul(instr);
-	else if ((instr & 0xF700) == 0x9100) asr16(instr);
-	else if ((instr & 0xF600) == 0x9200) mulmvz(instr);
-	else if ((instr & 0xF600) == 0x9400) mulac(instr);
-	else if ((instr & 0xF600) == 0x9600) mulmv(instr);
-	else if ((instr & 0xE700) == 0xA000) mulx(instr);
-	else if ((instr & 0xF700) == 0xA100) abs(instr);
-	else if ((instr & 0xF700) == 0xB100) tst(instr);
-	else if ((instr & 0xE600) == 0xA200) mulxmvz(instr);
-	else if ((instr & 0xE600) == 0xA400) mulxac(instr);
-	else if ((instr & 0xE600) == 0xA600) mulxmv(instr);
-	else if ((instr & 0xE700) == 0xC000) mulc(instr);
-	else if ((instr & 0xE700) == 0xC100) cmpaxh(instr);
-	else if ((instr & 0xE600) == 0xC200) mulcmvz(instr);
-	else if ((instr & 0xE600) == 0xC400) mulcac(instr);
-	else if ((instr & 0xE600) == 0xC600) mulcmv(instr);
-	else if ((instr & 0xFC00) == 0xE000) maddx(instr);
-	else if ((instr & 0xFC00) == 0xE400) msubx(instr);
-	else if ((instr & 0xFC00) == 0xE800) maddc(instr);
-	else if ((instr & 0xFC00) == 0xEC00) msubc(instr);
-	else if ((instr & 0xFE00) == 0xF000) lsl16(instr);
-	else if ((instr & 0xFE00) == 0xF200) madd(instr);
-	else if ((instr & 0xFE00) == 0xF400) lsr16(instr);
-	else if ((instr & 0xFE00) == 0xF600) msub(instr);
-	else if ((instr & 0xFC00) == 0xF800) addpaxz(instr);
-	else if ((instr & 0xFE00) == 0xFC00) clrl(instr);
-	else if ((instr & 0xFE00) == 0xFE00) movpz(instr);
-	else {
+	Handler handler = decode_table[instr];
+	if (!handler) {
 		runtime_error("Unknown DSP instruction at 0x%X: 0x%04X", pc - 1, instr);
 	}
+	(this->*handler)(instr);
 	
 	if (!st[2].empty() && st[2].peek() == prev) {
 		uint16_t counter = st[3].pop() - 1;

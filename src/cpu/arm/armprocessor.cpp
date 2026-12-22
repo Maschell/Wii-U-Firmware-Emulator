@@ -34,6 +34,23 @@ ARMProcessor::ARMProcessor(Emulator *emulator) :
 	trapEnabled = false;
 	trapStart = trapEnd = 0;
 	#endif
+
+	ARMCodeGenerator generator;
+	generator.generateEnter();
+	enterSize = generator.size();
+	void *code = exec_alloc(enterSize);
+	if (!code) {
+		runtime_error("Failed to allocate memory for generated code");
+	}
+	memcpy(code, generator.getBuffer(), enterSize);
+	enterBlock = (EnterFunc)code;
+
+	jitEra = 0;
+	memset(jitChain, 0, sizeof(jitChain));
+}
+
+ARMProcessor::~ARMProcessor() {
+	exec_free((void *)enterBlock, enterSize);
 }
 
 void ARMProcessor::reset() {
@@ -43,7 +60,14 @@ void ARMProcessor::reset() {
 	thumb.reset();
 	
 	timer = 100;
-	
+
+	jitPageBase = 0;
+	jitBudget = 0;
+	jitMode = 0;
+	jitHostPage = nullptr;
+	jitCodeChanged = false;
+	jitChainTag = 0;
+
 	#if STATS
 	armInstrs = 0;
 	#endif
@@ -86,7 +110,7 @@ void ARMProcessor::step() {
 		core.triggerException(ARMCore::PrefetchAbort);
 	}
 	
-	updateTimer();
+	updateTimer(1);
 	checkDebugPoints();
 	if (hacks.isActive()) {
 		hacks.check(); // HLE debug aids, src/hacks/armhacks.cpp
@@ -97,8 +121,96 @@ void ARMProcessor::step() {
 	#endif
 }
 
+// The debugger needs every instruction and memory access in step
+bool ARMProcessor::hasDebugPoints() {
+	#if BREAKPOINTS
+	if (!breakpoints.empty() || trapEnabled) return true;
+	#endif
+
+	#if WATCHPOINTS
+	for (int write = 0; write < 2; write++) {
+		for (int virt = 0; virt < 2; virt++) {
+			if (!watchpoints[write][virt].empty()) return true;
+		}
+	}
+	#endif
+
+	return false;
+}
+
+// The addresses that checkDebugPoints looks for
+static const uint32_t BOOT1_PRINT = 0x0D400AEC;
+static const uint32_t SEMIHOSTING = 0x0812DD20;
+static const uint32_t SYSLOG_WRITE = 0x05055294;
+
+// The pc is checked after every instruction in the pages of the addresses
+// above and of the hooks of ARMHacks
+bool ARMProcessor::isStepPage(uint32_t page) {
+	return page == (BOOT1_PRINT & ~0xFFF) || page == (SEMIHOSTING & ~0xFFF) ||
+		page == (SYSLOG_WRITE & ~0xFFF) || (hacks.isActive() && hacks.isHookPage(page));
+}
+
+// Runs ARM code up to the next timer update, with the same effects as step for
+// each instruction. Everything else goes through step.
+void ARMProcessor::stepBlock() {
+	uint32_t pc = core.regs[ARMCore::PC];
+	uint32_t page = pc & ~0xFFF;
+	bool supervisor = core.getMode() != ARMCore::User;
+
+	uint32_t addr = pc;
+	if (core.isThumb() || (pc & 3) || isStepPage(page) || hasDebugPoints() ||
+		!mmu.translate(&addr, MemoryAccess::Instruction, supervisor)) {
+		step();
+		return;
+	}
+
+	char *blocks = jit.lookup(addr) + ARMCodeGenerator::BLOCK_TABLE;
+
+	// The tag holds 30 bits of the generation: start again with an empty table
+	// before they repeat
+	uint64_t generation = mmu.epoch() + jit.generation;
+	if ((generation >> 30) != jitEra) {
+		jitEra = generation >> 30;
+		memset(jitChain, 0, sizeof(jitChain));
+	}
+	uint32_t tag = 0x80000000 | ((uint32_t)generation & 0x3FFFFFFF) << 1 | supervisor;
+	jitChainTag = (uint64_t)tag << 32;
+
+	jitPageBase = page;
+	jitHostPage = physmem->hostPointer(addr & ~0xFFF);
+	jitMode = core.cpsr & (ARMCore::T | ARMCore::Mode);
+	jitBudget = timer;
+
+	JITChainEntry &entry = jitChain[(page >> 12) % JIT_CHAIN_ENTRIES];
+	entry.tag = jitChainTag + page;
+	entry.hostPage = jitHostPage;
+	entry.blocks = blocks;
+
+	enterBlock(this, blocks + 5 * ((pc & 0xFFF) >> 2));
+
+	if (jitCodeChanged) {
+		// The code may have gone on to another page
+		jitCodeChanged = false;
+		jit.invalidateBlock(jitHostPage - physmem->hostPointer(0));
+	}
+
+	int instrs = timer - jitBudget;
+	if (!instrs) return;
+
+	#if STATS
+	armInstrs += instrs;
+	jit.instrsExecuted += instrs;
+	#endif
+
+	updateTimer(instrs);
+	checkDebugPoints();
+	if (hacks.isActive()) {
+		hacks.check();
+	}
+}
+
 void ARMProcessor::checkDebugPoints() {
-	if (core.regs[ARMCore::PC] == 0xD400AEC) {
+	if (core.regs[ARMCore::PC] == BOOT1_PRINT) {
 		std::string message = physmem->read<std::string>(core.regs[ARMCore::R0]);
 		
 		int args = 0;
@@ -119,7 +231,7 @@ void ARMProcessor::checkDebugPoints() {
 		printer.write(text);
 		console.write(text);
 	}
-	else if (core.regs[ARMCore::PC] == 0x812DD20) {
+	else if (core.regs[ARMCore::PC] == SEMIHOSTING) {
 		uint16_t instr;
 		read(core.regs[ARMCore::LR] - 2, &instr);
 		
@@ -141,7 +253,7 @@ void ARMProcessor::checkDebugPoints() {
 		}
 	}
 	#if SYSLOG
-	else if (core.regs[ARMCore::PC] == 0x5055294) {
+	else if (core.regs[ARMCore::PC] == SYSLOG_WRITE) {
 		uint32_t addr = core.regs[ARMCore::R1];
 		mmu.translate(&addr, MemoryAccess::DataRead, true);
 		
@@ -151,8 +263,9 @@ void ARMProcessor::checkDebugPoints() {
 	#endif
 }
 
-void ARMProcessor::updateTimer() {
-	if (--timer == 0) {
+void ARMProcessor::updateTimer(int instrs) {
+	timer -= instrs;
+	if (timer == 0) {
 		hardware->update();
 		checkInterrupts();
 		timer = 100;

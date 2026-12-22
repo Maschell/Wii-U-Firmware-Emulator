@@ -29,6 +29,7 @@ public:
 		this->physmem = physmem;
 		this->cpu = cpu;
 		this->checkCode = checkCode;
+		generation = 0;
 		
 		memset(table, 0, sizeof(table));
 		memset(words, 0, sizeof(words));
@@ -47,6 +48,7 @@ public:
 	void invalidateBlock(uint32_t addr) {
 		int index = addr >> 12;
 		if (table[index]) {
+			generation++;
 			exec_free(table[index], sizes[index]);
 			table[index] = nullptr;
 			delete[] words[index];
@@ -59,6 +61,7 @@ public:
 	}
 	
 	void invalidate() {
+		generation++;
 		for (int i = 0; i < 0x100000; i++) {
 			if (table[i]) {
 				exec_free(table[i], sizes[i]);
@@ -73,6 +76,20 @@ public:
 		#endif
 	}
 	
+	// The code of the page that contains the physical address pc (for the
+	// blocks of ARMCodeGenerator, which check the words themselves)
+	char *lookup(uint32_t pc) {
+		char *&target = table[pc >> 12];
+		if (!target) {
+			target = generateCode(pc & ~0xFFF);
+		}
+		return target;
+	}
+
+	// Counts the pages that were dropped: a pointer to code is only valid as
+	// long as it stays the same
+	uint64_t generation;
+
 	void execute(uint32_t pc) {
 		char *target = table[pc >> 12];
 		if (target && checkCode) {

@@ -4,10 +4,12 @@
 #include "cpu/x86codegenerator.h"
 
 #include "common/exceptions.h"
+#include "common/endian.h"
 
 #include "common/platform.h"
 
 #include <cstring>
+#include <vector>
 
 
 #define CPSR offsetof(ARMProcessor, core.cpsr)
@@ -71,11 +73,12 @@ static JIT_ABI bool storeMemory(ARMProcessor *cpu, uint32_t addr, uint32_t value
 
 
 ARMCodeGenerator::ARMCodeGenerator() : generator(0x8000) {
-	generator.seek(0x400 * 5);
+	generator.seek(0x400 * 10);
 	index = 0;
 }
 
 char *ARMCodeGenerator::get() {
+	generateBlocks();
 	generator.seek(0);
 	for (int i = 0; i < index; i++) {
 		generator.jumpRel(offsets[i]);
@@ -91,9 +94,185 @@ void ARMCodeGenerator::generate(uint32_t value) {
 	ARMInstruction instr;
 	instr.value = value;
 	
+	words[index] = value;
 	offsets[index] = generator.tell() - (index + 1) * 5;
 	generateInstr(instr);
 	index++;
+}
+
+// void (ARMProcessor *cpu, char *entry). Three words on the stack: the stack is
+// aligned for the calls of the blocks.
+void ARMCodeGenerator::generateEnter() {
+	generator.seek(0);
+	generator.pushReg64(RBP);
+	generator.pushReg64(RBX);
+	generator.pushReg64(RBX);
+	generator.movReg64(RBP, RDI);
+	generator.loadMem32(RBX, RDI, offsetof(ARMProcessor, jitBudget));
+	generator.jumpReg64(RSI);
+}
+
+void ARMCodeGenerator::generateBlockLeave() {
+	generator.storeMem32(RBP, offsetof(ARMProcessor, jitBudget), RBX);
+	generator.popReg64(RBX);
+	generator.popReg64(RBX);
+	generator.popReg64(RBP);
+}
+
+// Same order of the checks as in generateInstr
+ARMCodeGenerator::Kind ARMCodeGenerator::classify(ARMInstruction instr) {
+	if (instr.cond() == 0xF) return Kind::STATE;
+
+	int type = (instr.value >> 25) & 7;
+	if (type == 0 && (instr.value & 0x90) == 0x90) {
+		if (instr.value & 0x60) return Kind::JUMP; // load store extra
+		if ((instr.value >> 24) & 1) return Kind::JUMP; // swap
+		return Kind::PLAIN; // multiply
+	}
+	if (type == 0 && (instr.value & 0x01900000) == 0x01000000) {
+		if (((instr.value >> 24) & 0xF) != 1 || (instr.value & 0x80)) return Kind::STATE;
+		int op = (instr.value >> 4) & 7;
+		if (op == 0 && !((instr.value >> 21) & 1)) return Kind::PLAIN; // mrs
+		if (op == 1 && ((instr.value >> 22) & 1)) return Kind::PLAIN; // clz
+		if (op == 1 || op == 3) return Kind::JUMP; // bx, blx
+		return Kind::STATE; // msr and unknown instructions
+	}
+	if (type == 1 && (instr.value & 0x01900000) == 0x01000000) return Kind::STATE; // msr
+	if (type == 0 || type == 1) {
+		if (instr.r1() != ARMCore::PC) return Kind::PLAIN;
+		if (instr.s()) return Kind::STATE; // the mode is restored from SPSR
+		return Kind::JUMP;
+	}
+	if (type == 2) return Kind::JUMP;
+	if (type == 3) return instr.value & 0x10 ? Kind::STATE : Kind::JUMP;
+	if (type == 4) {
+		// ldm/stm of the user registers or with SPSR
+		return instr.value & (1 << 22) ? Kind::STATE : Kind::JUMP;
+	}
+	if (type == 5) return Kind::JUMP;
+	return Kind::STATE; // coprocessor, swi
+}
+
+#define FIELD(name) offsetof(ARMProcessor, name)
+
+void ARMCodeGenerator::generateBlocks() {
+	size_t blocks[0x400];
+	size_t mismatches[0x400];
+	std::vector<size_t> leaves;
+	std::vector<size_t> dispatches;
+
+	for (int i = 0; i < 0x400; i++) {
+		ARMInstruction instr;
+		instr.value = words[i];
+		Kind kind = classify(instr);
+
+		uint32_t swapped = words[i];
+		Endian::swap(&swapped);
+
+		blocks[i] = generator.tell();
+		generator.loadMem64(RAX, RBP, FIELD(jitHostPage));
+		generator.cmpMemImm32(RAX, i * 4, swapped);
+		mismatches[i] = generator.jumpIfRel32(COND_NE);
+
+		generator.loadMem32(RDX, RBP, FIELD(jitPageBase));
+		generator.addRegImm32(RDX, i * 4);
+		#if HISTORY
+		generator.loadMem32(RCX, RBP, FIELD(historyPos));
+		generator.loadMem32(RAX, RBP, CPSR);
+		generator.storeMemIndex4(RBP, RCX, FIELD(historyPC), RDX);
+		generator.storeMemIndex4(RBP, RCX, FIELD(historyCPSR), RAX);
+		generator.addRegImm32(RCX, 1);
+		generator.andImm32(RCX, ARMProcessor::HISTORY_SIZE - 1);
+		generator.storeMem32(RBP, FIELD(historyPos), RCX);
+		#endif
+		generator.addRegImm32(RDX, 4);
+		generator.storeMem32(RBP, REG(PC), RDX);
+
+		generator.movReg64(RDI, RBP);
+		size_t body = offsets[i] + (i + 1) * 5;
+
+		if (kind == Kind::STATE) {
+			// The instruction may free this code (invalidation of the
+			// instruction cache): it must not return here
+			generator.decReg32(RBX);
+			generateBlockLeave();
+			generator.patchRel32(generator.jumpRel32(), body);
+			continue;
+		}
+
+		generator.patchRel32(generator.callRel32(), body);
+		generator.decReg32(RBX);
+		leaves.push_back(generator.jumpIfRel32(COND_E));
+
+		if (kind == Kind::JUMP) {
+			// EAX = page offset of the pc
+			generator.loadMem32(RAX, RBP, REG(PC));
+			generator.subRegMem32(RAX, RBP, FIELD(jitPageBase));
+			generator.compareImm32(RAX, i * 4 + 4);
+			dispatches.push_back(generator.jumpIfRel32(COND_NE));
+		}
+		if (i == 0x3FF) {
+			generator.movImm32(RAX, 0x1000);
+			dispatches.push_back(generator.jumpRel32());
+		}
+	}
+
+	// The pc is not the next instruction, EAX = its offset from jitPageBase. An
+	// exception or an interworking branch changes the mode or the Thumb bit.
+	size_t dispatch = generator.tell();
+	generator.loadMem32(RCX, RBP, CPSR);
+	generator.andImm32(RCX, ARMCore::T | ARMCore::Mode);
+	generator.cmpRegMem32(RCX, RBP, FIELD(jitMode));
+	leaves.push_back(generator.jumpIfRel32(COND_NE));
+	generator.testRegImm32(RAX, 3);
+	leaves.push_back(generator.jumpIfRel32(COND_NE));
+	generator.compareImm32(RAX, 0x1000);
+	size_t otherPage = generator.jumpIfRel32(COND_AE);
+
+	generator.leaRip64(RCX);
+	generator.patchRel32(generator.tell() - 4, BLOCK_TABLE);
+	size_t jump = generator.tell();
+	generator.shrImm32(RAX, 2);
+	generator.imulRegImm32(RAX, RAX, 5);
+	generator.addRegReg64(RCX, RAX);
+	generator.jumpReg64(RCX);
+
+	generator.patchRel32(otherPage, generator.tell());
+	generator.addRegMem32(RAX, RBP, FIELD(jitPageBase));
+	generator.movReg32(RCX, RAX);
+	generator.shrImm32(RCX, 12);
+	generator.andImm32(RCX, ARMProcessor::JIT_CHAIN_ENTRIES - 1);
+	generator.shlImm32(RCX, 5); // sizeof(JITChainEntry)
+	generator.movReg32(RDX, RAX);
+	generator.andImm32(RDX, ~0xFFF);
+	generator.addRegMem64(RDX, RBP, FIELD(jitChainTag));
+	generator.cmpRegMemIndex64(RDX, RBP, RCX, FIELD(jitChain) + offsetof(ARMProcessor::JITChainEntry, tag));
+	leaves.push_back(generator.jumpIfRel32(COND_NE));
+	generator.storeMem32(RBP, FIELD(jitPageBase), RDX);
+	generator.loadMemIndex64(RDX, RBP, RCX, FIELD(jitChain) + offsetof(ARMProcessor::JITChainEntry, hostPage));
+	generator.storeMem64(RBP, FIELD(jitHostPage), RDX);
+	generator.loadMemIndex64(RCX, RBP, RCX, FIELD(jitChain) + offsetof(ARMProcessor::JITChainEntry, blocks));
+	generator.andImm32(RAX, 0xFFF);
+	generator.patchRel32(generator.jumpRel32(), jump);
+
+	// The word at the pc changed since it was translated
+	size_t mismatch = generator.tell();
+	generator.storeMemImm8(RBP, FIELD(jitCodeChanged), 1);
+
+	size_t leave = generator.tell();
+	generateBlockLeave();
+	generator.ret();
+
+	for (size_t pos : leaves) generator.patchRel32(pos, leave);
+	for (size_t pos : dispatches) generator.patchRel32(pos, dispatch);
+	for (int i = 0; i < 0x400; i++) {
+		generator.patchRel32(mismatches[i], mismatch);
+	}
+
+	generator.seek(BLOCK_TABLE);
+	for (int i = 0; i < 0x400; i++) {
+		generator.patchRel32(generator.jumpRel32(), blocks[i]);
+	}
 }
 
 void ARMCodeGenerator::generateInstr(ARMInstruction instr) {

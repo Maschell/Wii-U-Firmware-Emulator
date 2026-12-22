@@ -81,6 +81,10 @@ template bool ARMHacks::writeVirtual<uint16_t>(uint32_t, uint16_t);
 template bool ARMHacks::writeVirtual<uint32_t>(uint32_t, uint32_t);
 template bool ARMHacks::writeVirtual<uint64_t>(uint32_t, uint64_t);
 
+bool ARMHacks::isHookPage(uint32_t page) const {
+	return page == (NSEC_RESOURCE_REPLY & ~0xFFF);
+}
+
 void ARMHacks::check() {
 	ARMCore &core = cpu->core;
 	uint32_t pc = core.regs[ARMCore::PC];

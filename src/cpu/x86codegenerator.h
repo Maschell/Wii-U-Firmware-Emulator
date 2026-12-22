@@ -177,11 +177,13 @@ public:
 	// [base + index + offset]
 	void loadMemIndex64(Register dest, Register base, Register index, uint32_t offset); // 8 bytes
 	void cmpRegMemIndex64(Register reg, Register base, Register index, uint32_t offset); // 8 bytes
+	void storeMemIndex4(Register base, Register index, uint32_t offset, Register source); // 7 bytes, index * 4
 
 	// Jumps with a 32 bit displacement that is filled in later by
 	// patchRel32. They return the position of the displacement.
 	size_t jumpRel32(); // 5 bytes
 	size_t jumpIfRel32(Condition cond); // 6 bytes
+	size_t callRel32(); // 5 bytes
 	void patchRel32(size_t pos, size_t target);
 
 private:

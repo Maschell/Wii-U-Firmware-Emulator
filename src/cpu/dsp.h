@@ -4,8 +4,7 @@
 #include "cpu/processor.h"
 #include "common/bits.h"
 #include "logger.h"
-#include <vector>
-#include <mutex>
+#include <atomic>
 #include <cstdint>
 
 
@@ -26,11 +25,11 @@ public:
 	void write_l(uint16_t value);
 
 private:
-	std::mutex mutex;
+	// Bit 31: pending, bits 16-30: high half, bits 0-15: low half. The DSP
+	// polls the mailbox in its idle loop, so there is no lock.
+	static const uint32_t PENDING = 0x80000000;
 
-	uint16_t high;
-	uint16_t low;
-	bool pending;
+	std::atomic<uint32_t> mail;
 };
 
 
@@ -48,8 +47,11 @@ public:
 	int size();
 
 private:
+	static const int MAX_CAPACITY = 8;
+	
 	int capacity;
-	std::vector<uint16_t> stack;
+	int count;
+	uint16_t stack[MAX_CAPACITY];
 };
 
 
@@ -224,6 +226,20 @@ public:
 	FileLogger dma_logger;
 
 private:
+	typedef void (DSPInterpreter::*Handler)(uint16_t instr);
+	
+	struct Encoding {
+		uint16_t mask;
+		uint16_t value;
+		Handler handler;
+	};
+	
+	static const Encoding encodings[];
+	
+	Handler decode_table[0x10000];
+	
+	void init_decode_table();
+	
 	void *dma_ptr(uint16_t addr, uint16_t length, bool code);
 	
 	void skip();

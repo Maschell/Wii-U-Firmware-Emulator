@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <map>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -32,6 +34,67 @@ void exec_free(void *ptr, size_t) {
 
 int platform_mkdir(const char *path) {
 	return _mkdir(path);
+}
+
+// The CPU sets (logical processors) for platform_separate_cores: the first one
+// of each core, of the L3 cache with the most cores (the calling thread's one if
+// there are several) or, if that has too few, of all caches
+static std::vector<ULONG> find_separate_cores(int threads) {
+	ULONG size = 0;
+	GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
+	std::vector<char> buffer(size);
+	if (!size || !GetSystemCpuSetInformation(
+		(PSYSTEM_CPU_SET_INFORMATION)buffer.data(), size, &size, GetCurrentProcess(), 0)) {
+		return {};
+	}
+	
+	struct Cache {
+		std::map<int, ULONG> cores; // core index -> CPU set
+		bool current = false;
+	};
+	std::map<int, Cache> caches;
+	
+	PROCESSOR_NUMBER processor;
+	GetCurrentProcessorNumberEx(&processor);
+	
+	for (size_t pos = 0; pos < size;) {
+		PSYSTEM_CPU_SET_INFORMATION info = (PSYSTEM_CPU_SET_INFORMATION)(buffer.data() + pos);
+		if (info->Type == CpuSetInformation) {
+			Cache &cache = caches[info->CpuSet.Group << 8 | info->CpuSet.LastLevelCacheIndex];
+			cache.cores.insert({info->CpuSet.CoreIndex, info->CpuSet.Id});
+			if (info->CpuSet.Group == processor.Group &&
+				info->CpuSet.LogicalProcessorIndex == processor.Number) {
+				cache.current = true;
+			}
+		}
+		pos += info->Size;
+	}
+	
+	const Cache *best = nullptr;
+	for (const auto &entry : caches) {
+		const Cache &cache = entry.second;
+		if (!best || cache.cores.size() > best->cores.size() ||
+			(cache.cores.size() == best->cores.size() && cache.current)) {
+			best = &cache;
+		}
+	}
+	
+	std::vector<ULONG> sets;
+	for (const auto &entry : caches) {
+		const Cache &cache = entry.second;
+		if (&cache == best || best->cores.size() < (size_t)threads) {
+			for (const auto &core : cache.cores) sets.push_back(core.second);
+		}
+	}
+	if (sets.size() < (size_t)threads) return {};
+	return sets;
+}
+
+void platform_separate_cores(int threads) {
+	static const std::vector<ULONG> sets = find_separate_cores(threads);
+	if (!sets.empty()) {
+		SetThreadSelectedCpuSets(GetCurrentThread(), sets.data(), (ULONG)sets.size());
+	}
 }
 
 long long pread(int fd, void *buf, size_t count, uint64_t offset) {
@@ -74,6 +137,8 @@ int fsync(int fd) {
 }
 
 #else
+
+void platform_separate_cores(int) {}
 
 void *exec_alloc(size_t size) {
 	void *ptr = mmap(

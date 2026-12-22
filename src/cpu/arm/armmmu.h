@@ -30,6 +30,9 @@ public:
 	
 	MMUCache cache;
 
+	// Changes whenever a translation may have become invalid
+	uint64_t epoch() { return cache.generation + tableChanges; }
+
 private:
 	bool translateCached(uint32_t *addr, MemoryAccess type, bool supervisor);
 	bool translateFromTable(uint32_t *addr, MemoryAccess type, bool supervisor, uint32_t *base, uint32_t *mask);
@@ -50,8 +53,6 @@ private:
 	};
 	
 	static const int TLB_SIZE = 4096;
-	
-	uint64_t epoch() { return cache.generation + tableChanges; }
 	
 	std::vector<TLBEntry> tlb;
 	uint64_t tableChanges;
