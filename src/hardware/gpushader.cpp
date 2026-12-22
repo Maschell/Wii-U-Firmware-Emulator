@@ -728,6 +728,33 @@ void GPUShader::exec_alu_clause(State &state, uint32_t addr, uint32_t count, uin
 	}
 }
 
+bool GPUShader::is_float_result(const AluInst &inst) {
+	if (inst.op3) return inst.opcode < OP3_CNDE_INT;
+	return inst.opcode < OP2_PRED_SETGT_UINT ||
+		(inst.opcode >= OP2_DOT4 && inst.opcode <= OP2_MAX4) ||
+		(inst.opcode >= OP2_EXP_IEEE && inst.opcode <= OP2_SQRT_IEEE) ||
+		inst.opcode == OP2_INT_TO_FLT || inst.opcode == OP2_UINT_TO_FLT ||
+		inst.opcode == OP2_SIN || inst.opcode == OP2_COS;
+}
+
+uint32_t GPUShader::modify_result(const AluInst &inst, uint32_t value) {
+	uint32_t omod = inst.op3 ? 0 : (inst.word1 >> 5) & 3;
+	if (omod) {
+		float f = as_float(value);
+		if (omod == 1) f *= 2;
+		else if (omod == 2) f *= 4;
+		else f /= 2;
+		value = as_bits(f);
+	}
+	if (inst.word1 >> 31) { // CLAMP
+		float f = as_float(value);
+		if (!(f > 0)) f = 0;
+		if (f > 1) f = 1;
+		value = as_bits(f);
+	}
+	return value;
+}
+
 uint32_t GPUShader::read_src(State &state, uint32_t sel, uint32_t chan, bool rel, bool neg, bool abs,
 	const uint32_t *literals, const uint32_t *kcache, uint32_t index_mode)
 {
@@ -802,26 +829,7 @@ void GPUShader::exec_alu_group(State &state, AluGroup &group, const uint32_t *li
 		if (inst.op3) value = alu_op3(inst, srcs[i]);
 		else value = alu_op2(state, inst, srcs[i], vec, &write);
 
-		// OMOD and CLAMP apply to float results
-		bool is_float = inst.op3 ? inst.opcode < OP3_CNDE_INT : inst.opcode < OP2_PRED_SETGT_UINT ||
-			(inst.opcode >= OP2_DOT4 && inst.opcode <= OP2_MAX4) ||
-			(inst.opcode >= OP2_EXP_IEEE && inst.opcode <= OP2_SQRT_IEEE) ||
-			inst.opcode == OP2_INT_TO_FLT || inst.opcode == OP2_UINT_TO_FLT ||
-			inst.opcode == OP2_SIN || inst.opcode == OP2_COS;
-		if (!inst.op3 && is_float) {
-			uint32_t omod = (inst.word1 >> 5) & 3;
-			float f = as_float(value);
-			if (omod == 1) f *= 2;
-			else if (omod == 2) f *= 4;
-			else if (omod == 3) f /= 2;
-			if (omod) value = as_bits(f);
-		}
-		if ((inst.word1 >> 31) && is_float) {
-			float f = as_float(value);
-			if (!(f > 0)) f = 0;
-			if (f > 1) f = 1;
-			value = as_bits(f);
-		}
+		if (is_float_result(inst)) value = modify_result(inst, value);
 
 		// PRED_SEL: 0 = always, 2 = predicate false, 3 = predicate true
 		uint32_t pred_sel = (inst.word0 >> 29) & 3;
@@ -1102,6 +1110,22 @@ void GPUShader::exec_vtx_clause(State &state, uint32_t addr, uint32_t count) {
 	}
 }
 
+// The fields of a vertex fetch instruction but the index
+void GPUShader::decode_fetch(uint32_t word0, uint32_t word1, uint32_t word2, Type type, GPUTextureUnit::VertexFetch *fetch) {
+	// BUFFER_ID is relative to the resources of the shader stage, like
+	// RESOURCE_ID: GX2 sets the attribute buffers at 320 + n and the
+	// fetch shader reads them with BUFFER_ID 160 + n [RE run log].
+	fetch->buffer = (word0 >> 8) & 0xFF;
+	if (type != TYPE_PIXEL) fetch->buffer += 160;
+	fetch->index = 0;
+	fetch->use_const_fields = (word1 >> 21) & 1;
+	fetch->format = (word1 >> 22) & 0x3F;
+	fetch->num_format = (word1 >> 28) & 3;
+	fetch->format_signed = (word1 >> 30) & 1;
+	fetch->offset = word2 & 0xFFFF;
+	fetch->endian = (word2 >> 16) & 3;
+}
+
 // One vertex fetch instruction, from a vertex fetch clause or a texture
 // clause (TEX_INST 0 = VTX_FETCH: a pixel shader reads a uniform block with a
 // dynamic index this way)
@@ -1129,11 +1153,7 @@ void GPUShader::exec_vtx_fetch(State &state, uint32_t word0, uint32_t word1, uin
 	}
 
 	GPUTextureUnit::VertexFetch fetch;
-	// BUFFER_ID is relative to the resources of the shader stage, like
-	// RESOURCE_ID: GX2 sets the attribute buffers at 320 + n and the
-	// fetch shader reads them with BUFFER_ID 160 + n [RE run log].
-	fetch.buffer = (word0 >> 8) & 0xFF;
-	if (state.type != TYPE_PIXEL) fetch.buffer += 160;
+	decode_fetch(word0, word1, word2, state.type, &fetch);
 	uint32_t src_gpr = (word0 >> 16) & 0x7F;
 	uint32_t src_sel = (word0 >> 24) & 3;
 	fetch.index = state.gpr[src_gpr].v[src_sel];
@@ -1144,12 +1164,6 @@ void GPUShader::exec_vtx_fetch(State &state, uint32_t word0, uint32_t word1, uin
 	uint32_t fetch_type = (word0 >> 5) & 3;
 	if (fetch_type == 0) fetch.index += state.context->regs[VTX_BASE_VTX_LOC / 4];
 	else if (fetch_type == 1) fetch.index += state.context->regs[VTX_START_INST_LOC / 4];
-	fetch.use_const_fields = (word1 >> 21) & 1;
-	fetch.format = (word1 >> 22) & 0x3F;
-	fetch.num_format = (word1 >> 28) & 3;
-	fetch.format_signed = (word1 >> 30) & 1;
-	fetch.offset = word2 & 0xFFFF;
-	fetch.endian = (word2 >> 16) & 3;
 
 	uint32_t data[4];
 	if (!textures->fetch_vertex(state.context->regs, fetch, data)) return;

@@ -2,6 +2,7 @@
 
 #include "hardware/gputiling.h"
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -227,14 +228,29 @@ public:
 	virtual void draw(const uint32_t *regs, const Draw &draw) = 0;
 
 	// Makes emulated memory reflect every draw so far. Called before the
-	// command processor accesses memory itself (fences, semaphores, events,
-	// cache flushes) and when it runs out of commands.
+	// command processor accesses memory itself (MEM_WRITE, semaphores, events
+	// with an address).
 	virtual void flush() = 0;
+
+	// End of pipe: calls retire (may be empty) when emulated memory reflects
+	// every draw so far, in the order of the calls. A host GPU backend does
+	// not wait for that here, so the draws after it are prepared while the
+	// host GPU works on the ones before it.
+	virtual void fence(const std::function<void()> &retire) {
+		flush();
+		if (retire) retire();
+	}
+
+	// Finishes the fences whose draws are done
+	virtual void poll() {}
+
+	// Called from any thread when poll() has something to finish
+	std::function<void()> draws_done;
 
 	// A cache flush of the GPU (SURFACE_SYNC, events without a memory write):
 	// the draws after it see the results of the draws before it and what the
-	// CPU wrote. The CPU looks at the results after a fence, which calls
-	// flush(), so a host GPU backend can keep them.
+	// CPU wrote. The CPU looks at the results after a fence, so a host GPU
+	// backend can keep them until then.
 	virtual void sync() { flush(); }
 
 	// Logs the state and result of the next draws

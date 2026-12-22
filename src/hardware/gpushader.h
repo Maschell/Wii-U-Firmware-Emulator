@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hardware/gputexture.h"
+
 #include <mutex>
 #include <vector>
 
@@ -7,8 +9,6 @@
 
 
 class PhysicalMemory;
-class GPUTiling;
-class GPUTextureUnit;
 
 
 // One 128 bit shader register (x, y, z, w), raw bits
@@ -62,28 +62,6 @@ public:
 		uint32_t fetch_program; // SQ_PGM_START_FS << 8
 	};
 
-	GPUShader(PhysicalMemory *physmem, GPUTextureUnit *textures);
-
-	void reset();
-
-	// Runs the program at the given address. gpr holds the input registers
-	// and is changed by the program. interpolated: the first registers that
-	// hold interpolated pixel shader inputs (see TextureFetch::interpolated).
-	void run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports,
-		uint32_t interpolated = 0);
-
-	// Runs the pixel shader for the four pixels of a 2x2 quad (0 = x, y,
-	// 1 = x + 1, 2 = y + 1, 3 = both), which execute their texture clauses
-	// together: the texture unit takes the derivatives of the coordinates
-	// from the quad (LOD of SAMPLE, GET_GRADIENTS).
-	void run_quad(const Context &context, uint32_t program, GPUVector *const *gpr, Exports *const *exports,
-		uint32_t interpolated);
-
-	// True if the pixel shader at the given address uses derivatives, so it
-	// must run per quad
-	bool uses_derivatives(uint32_t program);
-
-private:
 	enum CFInst {
 		CF_NOP = 0,
 		CF_TEX = 1,
@@ -247,6 +225,46 @@ private:
 		OP3_CNDGE_INT = 0x1E
 	};
 
+	struct AluInst {
+		uint32_t word0;
+		uint32_t word1;
+		bool op3;
+		uint32_t opcode;
+		int slot; // 0-3 = x-w, 4 = t
+	};
+
+	GPUShader(PhysicalMemory *physmem, GPUTextureUnit *textures);
+
+	void reset();
+
+	// Runs the program at the given address. gpr holds the input registers
+	// and is changed by the program. interpolated: the first registers that
+	// hold interpolated pixel shader inputs (see TextureFetch::interpolated).
+	void run(const Context &context, Type type, uint32_t program, GPUVector *gpr, Exports *exports,
+		uint32_t interpolated = 0);
+
+	// Runs the pixel shader for the four pixels of a 2x2 quad (0 = x, y,
+	// 1 = x + 1, 2 = y + 1, 3 = both), which execute their texture clauses
+	// together: the texture unit takes the derivatives of the coordinates
+	// from the quad (LOD of SAMPLE, GET_GRADIENTS).
+	void run_quad(const Context &context, uint32_t program, GPUVector *const *gpr, Exports *const *exports,
+		uint32_t interpolated);
+
+	// True if the pixel shader at the given address uses derivatives, so it
+	// must run per quad
+	bool uses_derivatives(uint32_t program);
+
+	// Parts of the interpreter that GPUVertexShader shares
+
+	// OMOD and CLAMP apply to the result
+	static bool is_float_result(const AluInst &inst);
+	static uint32_t modify_result(const AluInst &inst, uint32_t value);
+	static bool is_trans_only(const AluInst &inst);
+	static void decode_fetch(uint32_t word0, uint32_t word1, uint32_t word2, Type type, GPUTextureUnit::VertexFetch *fetch);
+
+private:
+	friend class GPUVertexShader; // alu_op2, alu_op3
+
 	// Fixed size stack, no allocation per invocation. The hardware stack is
 	// limited as well; overflows are dropped.
 	template <class T, int N>
@@ -261,14 +279,6 @@ private:
 		void push_back(const T &value) { if (count < N) items[count++] = value; }
 		void pop_back() { if (count) count--; }
 		void clear() { count = 0; }
-	};
-
-	struct AluInst {
-		uint32_t word0;
-		uint32_t word1;
-		bool op3;
-		uint32_t opcode;
-		int slot; // 0-3 = x-w, 4 = t
 	};
 
 	typedef Stack<AluInst, 5> AluGroup;
@@ -323,8 +333,6 @@ private:
 		const uint32_t *literals, const uint32_t *kcache, uint32_t index_mode);
 	uint32_t alu_op2(State &state, const AluInst &inst, const uint32_t *src, const uint32_t (*vec)[2], bool *write);
 	uint32_t alu_op3(const AluInst &inst, const uint32_t *src);
-
-	bool is_trans_only(const AluInst &inst);
 
 	void warn_once(uint32_t key, const char *message);
 

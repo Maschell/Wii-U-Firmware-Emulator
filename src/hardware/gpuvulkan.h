@@ -11,9 +11,13 @@
 #include "common/vulkan.h"
 
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -51,9 +55,11 @@ class PhysicalMemory;
 // results are not written back but compared with emulated memory, which the
 // software renderer has updated.
 //
-// Draws are recorded into one command buffer, which is submitted and waited
-// for at flush(). Memory gets the results only there: a sync() (cache flush of
-// the guest) keeps them in the regions.
+// Draws are recorded into a batch. A flush() submits it, waits for it and
+// writes the results to memory. A fence() submits it too, but the next batch
+// is recorded while the host GPU works: the results go to memory, and the
+// fence retires, when the batch is done (poll). A sync() (cache flush of the
+// guest) keeps the results in the regions.
 class GPUVulkanRenderer : public GPUBackend {
 public:
 	GPUVulkanRenderer(PhysicalMemory *physmem, const GPUTiling *tiling, bool compare);
@@ -63,6 +69,8 @@ public:
 	void draw(const uint32_t *regs, const Draw &draw);
 	void flush();
 	void sync();
+	void fence(const std::function<void()> &retire);
+	void poll();
 	void log_draws(uint32_t count);
 	uint64_t zpass_count(int rb) { return zpass_total[rb & 1]; }
 
@@ -120,6 +128,32 @@ private:
 		Region *region;
 		uint32_t start, end; // addresses
 		Allocation memory;
+	};
+
+	// GPU_VULKAN_PROFILE (config.h)
+	struct ProfileEntry {
+		uint32_t shader; // address of the pixel shader, 0 = texture decoder
+		uint64_t pixels; // of the bounding box
+	};
+
+	// Command buffers that are submitted one after the other, and everything
+	// that is in use until the host GPU is done with them
+	struct Batch {
+		VkCommandPool command_pool;
+		std::vector<VkCommandBuffer> command_buffers;
+		size_t submitted; // command buffers that the host GPU has
+		VkFence fence;
+		VkDescriptorPool descriptor_pool;
+		uint32_t descriptor_sets; // allocated
+		std::vector<HostBuffer> uploads;
+		std::vector<HostBuffer> readbacks;
+		std::vector<DeviceBuffer> retired; // destroyed when the batch is done
+		std::vector<const uint32_t *> zpass; // occlusion counters of the draws (host memory)
+		std::vector<Readback> results; // go to memory when the batch is done
+		std::vector<std::function<void()>> fences; // called after that
+		VkQueryPool query_pool;
+		std::vector<ProfileEntry> profile_entries; // two queries each
+		bool done; // with watch_lock: the fence is signaled
 	};
 
 	struct VertexBuffer {
@@ -181,8 +215,18 @@ private:
 	void begin_commands();
 	void submit(VkFence signal);
 	void submit_early(uint64_t pixels);
-	void submit_and_wait();
+	void create_batch(Batch *batch);
+	void destroy_batch(Batch *batch);
+	void end_batch();
+	void finish_batch();
+	void finish_all();
+	bool batch_done(const Batch *batch);
+	void write_results(const Batch *batch);
+	void drop_unused();
+	void watch();
 	void flush_for(const char *cause);
+	void wait_overlapping(uint32_t start, uint32_t end);
+	bool unfinished(const Region *region);
 	void barrier();
 
 	Allocation allocate_upload(VkDeviceSize size);
@@ -225,23 +269,27 @@ private:
 	bool compare_mode;
 
 	VulkanDevice vk;
-	VkCommandPool command_pool;
-	std::vector<VkCommandBuffer> command_buffers; // of the batch, recorded and submitted one after the other
-	size_t submitted; // command buffers of the batch that the host GPU has
+	std::vector<std::unique_ptr<Batch>> free_batches;
+	std::unique_ptr<Batch> batch; // the one that is recorded
+	std::deque<std::unique_ptr<Batch>> running; // on the host GPU, oldest first
 	uint32_t unsubmitted_draws; // in the current command buffer
 	uint64_t unsubmitted_pixels;
 	VkCommandBuffer command_buffer; // the one that is recorded
-	VkFence fence;
 	VkDescriptorSetLayout set_layout;
 	VkPipelineLayout pipeline_layout;
-	VkDescriptorPool descriptor_pool;
 	VkShaderModule raster_vs;
 	DeviceBuffer dummy; // bound to the surface bindings a draw does not use
-	uint32_t descriptor_sets; // allocated in this batch
 	bool recording;
 
-	std::vector<HostBuffer> uploads;
-	std::vector<HostBuffer> readbacks;
+	// Waits for the fences of the running batches in their order
+	std::thread watcher;
+	std::mutex watch_lock;
+	std::condition_variable watch_wake; // watching or watch_stop changed
+	std::condition_variable watch_done; // a batch is done
+	std::deque<Batch *> watching;
+	uint32_t stress_count = 0; // GPU_VULKAN_STRESS
+	bool watch_stop;
+
 	std::vector<std::unique_ptr<Surface>> surfaces;
 	std::vector<std::unique_ptr<Region>> regions; // disjoint
 	uint64_t region_serial;
@@ -251,7 +299,6 @@ private:
 	std::unordered_multimap<uint64_t, std::unique_ptr<Program>> programs;
 	std::map<std::vector<uint32_t>, CachedTexture> texture_cache; // by resource words 0-6
 	uint64_t texture_cache_bytes;
-	std::vector<DeviceBuffer> retired; // destroyed when the batch that may use them is done
 	uint64_t texture_hits, texture_misses;
 
 	GPURenderState state;
@@ -270,18 +317,12 @@ private:
 	uint32_t log_budget;
 	uint64_t flush_count;
 	uint64_t zpass_total[2]; // zpass_count()
-	std::vector<const uint32_t *> zpass_pending; // the counters of the draws of the batch (host memory)
 	uint64_t compared; // surfaces
 	uint64_t mismatched; // surfaces with differences
 	uint64_t upload_count; // surfaces
 	double upload_time; // seconds, statistics
 	double download_time;
 
-	// GPU_VULKAN_PROFILE (config.h)
-	struct ProfileEntry {
-		uint32_t shader; // address of the pixel shader, 0 = texture decoder
-		uint64_t pixels; // of the bounding box
-	};
 	struct ProfileTotal {
 		double time; // seconds on the host GPU
 		uint64_t pixels;
@@ -289,14 +330,12 @@ private:
 	};
 	void profile_begin(uint32_t shader, uint64_t pixels);
 	void profile_end();
-	void profile_collect();
+	void profile_collect(Batch *batch);
 	void profile_log();
-	VkQueryPool query_pool;
-	std::vector<ProfileEntry> profile_entries; // of the batch, two queries each
 	std::map<uint32_t, ProfileTotal> profile_totals;
 	uint64_t profile_vertices, profile_triangles;
 	double profile_shade;
-	double profile_wait, profile_front, profile_texture, profile_draw, profile_compile; // seconds of the CPU
+	double profile_wait, profile_write, profile_front, profile_texture, profile_draw, profile_compile; // seconds of the CPU
 	uint32_t profile_programs; // compiled
 	uint64_t profile_bytes; // read back
 	const char *flush_cause; // of the next flush

@@ -396,9 +396,90 @@ bool GPUTextureUnit::encode(const Element &element, const uint32_t *values, uint
 	return true;
 }
 
-bool GPUTextureUnit::fetch_vertex(const uint32_t *regs, const VertexFetch &fetch, uint32_t *result) {
+bool GPUTextureUnit::vertex_element(const uint32_t *regs, const VertexFetch &fetch, VertexElement *e) {
 	const uint32_t *res = &regs[(RESOURCE_BASE + fetch.buffer * 0x1C) / 4];
-	if ((res[6] >> 30) != RESOURCE_BUFFER) {
+	if ((res[6] >> 30) != RESOURCE_BUFFER) return false;
+
+	e->base = res[0];
+	e->size = res[1] + 1;
+	e->stride = (res[2] >> 8) & 0x7FF;
+
+	Element &element = e->element;
+	if (fetch.use_const_fields) {
+		element.format = (res[2] >> 20) & 0x3F;
+		element.num_format = (res[2] >> 26) & 3;
+		bool sign = (res[2] >> 28) & 1;
+		for (int i = 0; i < 4; i++) element.format_signed[i] = sign;
+		e->endian = res[2] >> 30;
+	}
+	else {
+		element.format = fetch.format;
+		element.num_format = fetch.num_format;
+		for (int i = 0; i < 4; i++) element.format_signed[i] = fetch.format_signed;
+		e->endian = fetch.endian;
+	}
+	element.srgb = false;
+
+	bool is_float;
+	e->bytes = format_bits(element.format) / 8;
+	if (!e->bytes || !format_components(element.format, e->bits, &is_float)) return false;
+
+	// Measured on the console with gx2t_vertex [V]:
+	// - Components narrower than 8 bits (4_4, the 2 bit field of
+	//   10_10_10_2) are unsigned also with FORMAT_COMP signed.
+	// - 32 bit integer components are not converted: NORM and SCALED give
+	//   the raw bits as INT does (SEL_1 still follows NUM_FORMAT).
+	for (int c = 0; c < 4; c++) {
+		if (e->bits[c] && e->bits[c] < 8) element.format_signed[c] = false;
+	}
+	e->raw32 = !is_float && e->bits[0] == 32 && element.num_format != NUM_INT;
+	if (e->raw32) element.num_format = NUM_INT;
+	e->align = e->bytes >= 4 ? 4 : e->bytes >= 2 ? 2 : 1;
+	return true;
+}
+
+// The element address is aligned down to the element size, at most 4
+// bytes (an 8_8 element at offset 7 reads bytes 6 and 7, a 32 bit
+// element at 7 bytes 4-7), and the endian swap works on aligned memory
+// words, not inside the element (8_8 with 8IN32 at offset 2 reads bytes
+// 1 and 0) [V gx2t_vertex]. Elements of 8 bytes and more at unaligned
+// offsets are not measured.
+bool GPUTextureUnit::vertex_offset(const VertexElement &e, uint32_t index, uint32_t offset, uint32_t *result) {
+	*result = (index * e.stride + offset) & ~(e.align - 1);
+	return *result + e.bytes <= e.size;
+}
+
+void GPUTextureUnit::read_vertex(PhysicalMemory *physmem, const VertexElement &e, uint32_t offset, uint8_t *data) {
+	uint32_t unit = e.endian == 1 ? 2 : e.endian == 2 ? 4 : e.endian == 3 ? 8 : 1;
+	uint32_t address = e.base + offset;
+	uint32_t first = address & ~(unit - 1);
+	uint32_t length = ((address + e.bytes + unit - 1) & ~(unit - 1)) - first;
+	uint8_t words[32];
+	physmem->read(first, words, length);
+	swap_bytes(words, length, e.endian);
+	memcpy(data, words + (address - first), e.bytes);
+}
+
+bool GPUTextureUnit::decode_vertex(const VertexElement &e, const uint8_t *data, uint32_t *result) {
+	if (!decode(e.element, data, result)) return false;
+	if (e.raw32) {
+		// Components that are not in the format keep the NORM default
+		for (int c = 0; c < 4; c++) {
+			if (!e.bits[c]) result[c] = c == 3 ? FLOAT_ONE : 0;
+		}
+	}
+	return true;
+}
+
+bool GPUTextureUnit::fetch_vertex(const uint32_t *regs, const VertexFetch &fetch, uint32_t *result) {
+	VertexElement e;
+	if (!vertex_element(regs, fetch, &e)) {
+		const uint32_t *res = &regs[(RESOURCE_BASE + fetch.buffer * 0x1C) / 4];
+		if ((res[6] >> 30) == RESOURCE_BUFFER) {
+			uint32_t format = fetch.use_const_fields ? (res[2] >> 20) & 0x3F : fetch.format;
+			warn_once(0x02000000 | format, StringUtils::format("vertex format 0x%X not implemented", format).c_str());
+			return false;
+		}
 		std::string buffers;
 		for (uint32_t i = 0; i < 0x200; i++) {
 			if ((regs[(RESOURCE_BASE + i * 0x1C) / 4 + 6] >> 30) == RESOURCE_BUFFER) {
@@ -412,77 +493,15 @@ bool GPUTextureUnit::fetch_vertex(const uint32_t *regs, const VertexFetch &fetch
 		return false;
 	}
 
-	uint32_t base = res[0];
-	uint32_t size = res[1] + 1;
-	uint32_t stride = (res[2] >> 8) & 0x7FF;
-
-	Element element;
-	uint32_t endian;
-	if (fetch.use_const_fields) {
-		element.format = (res[2] >> 20) & 0x3F;
-		element.num_format = (res[2] >> 26) & 3;
-		bool sign = (res[2] >> 28) & 1;
-		for (int i = 0; i < 4; i++) element.format_signed[i] = sign;
-		endian = res[2] >> 30;
-	}
-	else {
-		element.format = fetch.format;
-		element.num_format = fetch.num_format;
-		for (int i = 0; i < 4; i++) element.format_signed[i] = fetch.format_signed;
-		endian = fetch.endian;
-	}
-	element.srgb = false;
-
-	uint32_t bytes = format_bits(element.format) / 8;
-	uint32_t comp_bits[4];
-	bool is_float;
-	if (!bytes || !format_components(element.format, comp_bits, &is_float)) {
-		warn_once(0x02000000 | element.format, StringUtils::format("vertex format 0x%X not implemented", element.format).c_str());
-		return false;
-	}
-
-	// Measured on the console with gx2t_vertex [V]:
-	// - Components narrower than 8 bits (4_4, the 2 bit field of
-	//   10_10_10_2) are unsigned also with FORMAT_COMP signed.
-	// - 32 bit integer components are not converted: NORM and SCALED give
-	//   the raw bits as INT does (SEL_1 still follows NUM_FORMAT).
-	for (int c = 0; c < 4; c++) {
-		if (comp_bits[c] && comp_bits[c] < 8) element.format_signed[c] = false;
-	}
-	bool raw32 = !is_float && comp_bits[0] == 32 && element.num_format != NUM_INT;
-	if (raw32) element.num_format = NUM_INT;
-
-	// The element address is aligned down to the element size, at most 4
-	// bytes (an 8_8 element at offset 7 reads bytes 6 and 7, a 32 bit
-	// element at 7 bytes 4-7), and the endian swap works on aligned memory
-	// words, not inside the element (8_8 with 8IN32 at offset 2 reads bytes
-	// 1 and 0) [V gx2t_vertex]. Elements of 8 bytes and more at unaligned
-	// offsets are not measured.
-	uint32_t align = bytes >= 4 ? 4 : bytes >= 2 ? 2 : 1;
-	uint32_t offset = (fetch.index * stride + fetch.offset) & ~(align - 1);
-	if (offset + bytes > size) {
+	uint32_t offset;
+	if (!vertex_offset(e, fetch.index, fetch.offset, &offset)) {
 		// Out of bounds fetches return 0 [R]
 		result[0] = result[1] = result[2] = result[3] = 0;
 		return true;
 	}
-
-	uint32_t unit = endian == 1 ? 2 : endian == 2 ? 4 : endian == 3 ? 8 : 1;
-	uint32_t address = base + offset;
-	uint32_t first = address & ~(unit - 1);
-	uint32_t length = ((address + bytes + unit - 1) & ~(unit - 1)) - first;
-	uint8_t words[32];
-	physmem->read(first, words, length);
-	swap_bytes(words, length, endian);
 	uint8_t data[16];
-	memcpy(data, words + (address - first), bytes);
-	if (!decode(element, data, result)) return false;
-	if (raw32) {
-		// Components that are not in the format keep the NORM default
-		for (int c = 0; c < 4; c++) {
-			if (!comp_bits[c]) result[c] = c == 3 ? FLOAT_ONE : 0;
-		}
-	}
-	return true;
+	read_vertex(physmem, e, offset, data);
+	return decode_vertex(e, data, result);
 }
 
 bool GPUTextureUnit::read_texture(const uint32_t *regs, uint32_t index, Texture *texture) {

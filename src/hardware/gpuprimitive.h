@@ -2,9 +2,12 @@
 
 #include "hardware/gpubackend.h"
 #include "hardware/gpushader.h"
+#include "hardware/gpuvertex.h"
 
 #include <deque>
+#include <atomic>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <cstdint>
@@ -86,10 +89,14 @@ public:
 	static uint32_t fetch_index(PhysicalMemory *physmem, const GPUBackend::Draw &draw, uint32_t i);
 
 	// The input registers of the vertex shader: vertex and instance id
+	static void first_input(const uint32_t *regs, uint32_t index, uint32_t instance, GPUVector *r0); // R0
 	static void vertex_inputs(const uint32_t *regs, uint32_t index, uint32_t instance, GPUVector *gprs);
 
 private:
 	bool shade_vertex(uint32_t index, uint32_t instance, GPUVector *gprs, Vertex *vertex);
+	void shade_block(const uint32_t *index, uint32_t count, uint32_t instance, int thread, Vertex *vertices);
+	void check_vertex(uint32_t index, uint32_t instance, GPUVector *gprs, const Vertex &vertex);
+	uint32_t find_slot(uint32_t index);
 	void project(Vertex *vertex);
 	bool clipping() const;
 	void clip(std::vector<const Vertex *> &polygon, bool closed);
@@ -114,6 +121,22 @@ private:
 	uint32_t vs_program;
 
 	std::vector<GPUVector> gprs; // of the vertex shader, MAX_GPRS for each thread
+	GPUVertexShader vertex_shader; // fast path of shader
+	bool fast; // it can run the draw
+	std::vector<GPUVertexShader::Worker> workers;
+	std::atomic<uint64_t> checked{0}, different{0}; // GPU_VERTEX_CHECK
+
+	// Post transform cache: the slot of a vertex index, valid for the current
+	// instance only. Indices above 16 bits are in large_slots.
+	struct IndexSlot {
+		uint32_t serial;
+		uint32_t slot;
+	};
+	std::vector<IndexSlot> small_slots;
+	std::unordered_map<uint32_t, uint32_t> large_slots;
+	uint32_t instance_serial;
+	std::vector<uint32_t> slots; // of every index of the draw
+	std::vector<const Vertex *> shaded; // the same, null: no position
 	std::vector<uint32_t> indices; // of the instance, each one once
 	std::vector<Vertex> vertices; // shaded vertices of the instance, like indices
 	std::vector<uint8_t> valid; // the vertex has a position

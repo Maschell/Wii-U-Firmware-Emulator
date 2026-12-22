@@ -313,6 +313,10 @@ void DCController::write(uint32_t addr, uint32_t value) {
 //    STRMOUT_BUFFER_UPDATE and SET_ALL_CONTEXTS layouts.
 
 static const uint32_t PM4_REG_FILE_SIZE = 0x40000; // bytes of register space
+static const uint32_t PM4_CONFIG_START = 0x8000; // config registers, around them: MMIO of other blocks
+static const uint32_t PM4_CONFIG_END = 0xAC00;
+static const uint32_t PM4_SCRATCH_START = 0x8500; // scratch registers, written to memory too
+static const uint32_t PM4_SCRATCH_END = 0x8520;
 static const uint32_t PM4_CONTEXT_START = 0x28000; // below: config / MMIO
 static const uint32_t PM4_MAX_IB_DEPTH = 8;
 
@@ -386,9 +390,9 @@ void PM4Processor::reset() {
 
 	warned.clear();
 	cur_opcode = 0;
-	retired = 0;
 
 	renderer->reset();
+	retired = 0; // after the last fences
 	index_base = 0;
 	index_type = 0;
 	num_instances = 1;
@@ -505,7 +509,6 @@ void PM4Processor::draw(uint32_t count, bool indexed, uint32_t index_addr, const
 // results of the draws before them
 bool PM4Processor::accesses_memory(int opcode) {
 	switch (opcode) {
-		case PM4_EVENT_WRITE_EOP:
 		case PM4_MEM_WRITE:
 		case PM4_MEM_SEMAPHORE:
 		case PM4_WAIT_REG_MEM:
@@ -515,6 +518,12 @@ bool PM4Processor::accesses_memory(int opcode) {
 			return true;
 	}
 	return false;
+}
+
+// WAIT_REG_MEM on a register: no memory access. GX2 waits this way for the
+// end of the SURFACE_SYNC before it.
+bool PM4Processor::register_wait(const std::vector<uint32_t> &args) {
+	return ((args[0] >> 8) & 0xFF) == PM4_WAIT_REG_MEM && !(args.at(1) & 0x10);
 }
 
 void PM4Processor::call_ib(uint32_t addr, uint32_t size) {
@@ -602,6 +611,13 @@ void PM4Processor::set_reg(uint32_t offset, uint32_t value) {
 		return;
 	}
 	if (offset < PM4_CONTEXT_START) {
+		// Other devices (display, DMA, ...) may use the results after it, and
+		// the CPU may wait for the memory copy of a scratch register
+		if (offset < PM4_CONFIG_START || offset >= PM4_CONFIG_END ||
+			(offset >= PM4_SCRATCH_START && offset < PM4_SCRATCH_END))
+		{
+			renderer->flush();
+		}
 		physmem->write<uint32_t>(0xC200000 + offset, value);
 		return;
 	}
@@ -706,7 +722,10 @@ bool PM4Processor::execute(Parser &parser) {
 	if (predicated_out(args[0])) {
 		return true;
 	}
-	if (accesses_memory(opcode)) {
+	// Results go to memory before a packet reads or writes it. Only
+	// EVENT_WRITE_EOP does not wait: its write happens when the draws before
+	// it are done, the packets behind it go on, like on the hardware [R].
+	if (accesses_memory(opcode) && !register_wait(args)) {
 		renderer->flush();
 	}
 	else if (opcode == PM4_EVENT_WRITE) {
@@ -908,8 +927,11 @@ bool PM4Processor::execute(Parser &parser) {
 			if (control & 0x10) value = read32(addr & ~3, addr & 3);
 			else value = get_reg(addr << 2);
 			if (!pm4_compare(control & 7, value & mask, reference)) {
+				// Whoever changes the register may look at the results first
+				if (!(control & 0x10)) renderer->flush();
 				return false;
 			}
+			if (!(control & 0x10)) renderer->sync();
 			return true;
 		}
 
@@ -981,14 +1003,19 @@ bool PM4Processor::execute(Parser &parser) {
 			int intsel = (args.at(3) >> 24) & 3;
 			uint32_t datalo = args.at(4);
 			uint32_t datahi = args.at(5);
-			if (intsel != 1) {
-				if (datasel == 1) write32(addr & ~3, datalo, swap);
-				else if (datasel == 2) write64(addr & ~7, datalo | ((uint64_t)datahi << 32), swap);
-				else if (datasel == 3) write64(addr & ~7, gpu_clock(), swap);
-			}
-			if (intsel == 1 || intsel == 2) {
-				retired++;
-			}
+			renderer->fence([=] {
+				int current = cur_opcode; // for log_write
+				cur_opcode = PM4_EVENT_WRITE_EOP;
+				if (intsel != 1) {
+					if (datasel == 1) write32(addr & ~3, datalo, swap);
+					else if (datasel == 2) write64(addr & ~7, datalo | ((uint64_t)datahi << 32), swap);
+					else if (datasel == 3) write64(addr & ~7, gpu_clock(), swap);
+				}
+				if (intsel == 1 || intsel == 2) {
+					retired++;
+				}
+				cur_opcode = current;
+			});
 			return true;
 		}
 
@@ -1048,8 +1075,16 @@ CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const 
 	fetching = false;
 	drawing = false;
 	waiting = false;
+	draws_done = false;
 	resets = 0;
 
+	pm4.set_draws_done([this] {
+		{
+			std::lock_guard<std::mutex> guard(wake_lock);
+			draws_done = true;
+		}
+		wake.notify_one();
+	});
 	pm4.draw_started = [this] {
 		// Only this thread changes drawing
 		if (drawing) return;
@@ -1076,6 +1111,7 @@ void CPController::shutdown() {
 	if (thread.joinable()) {
 		thread.join();
 	}
+	pm4.shutdown(); // its threads use wake
 }
 
 void CPController::kick() {
@@ -1108,13 +1144,24 @@ void CPController::wait_fetched() {
 // to the CPU on the console: a PPC that submits commands does not execute
 // (and render) them itself any more. It does not take part in TimeSync: the
 // packets up to the first draw of a kick are done when the write of
-// CP_RB_WPTR returns (wait_fetched), the draws and everything behind them
+// CP_RB_WPTR returns (wait_fetched), but for the writes of EVENT_WRITE_EOP
+// packets behind older draws; the draws and everything behind them
 // take host time, so in emulated time they depend on the host [V].
 void CPController::thread_func() {
 	std::unique_lock<std::mutex> guard(wake_lock);
 	while (true) {
-		wake.wait(guard, [this] { return work || stop; });
+		wake.wait(guard, [this] { return work || stop || draws_done; });
 		if (stop) return;
+		if (draws_done) {
+			draws_done = false;
+			guard.unlock();
+			{
+				std::lock_guard<std::recursive_mutex> pm4_guard(pm4_lock);
+				pm4.poll();
+			}
+			guard.lock();
+			if (!work) continue;
+		}
 		work = false;
 		fetching = true;
 		uint32_t generation = resets;

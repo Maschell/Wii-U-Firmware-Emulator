@@ -216,7 +216,16 @@ public:
 	void log_draws(uint32_t count) { renderer->log_draws(count); }
 
 	// Called when the ring buffer is empty: rendering results go to memory
-	void idle() { renderer->flush(); }
+	// when the draws are done
+	void idle() { renderer->fence(nullptr); }
+
+	// Finishes the fences whose draws are done. draws_done is called from
+	// another thread when there are some.
+	void poll() { renderer->poll(); }
+	void set_draws_done(const std::function<void()> &callback) { renderer->draws_done = callback; }
+
+	// Stops the renderer, nothing may be processed after it
+	void shutdown() { renderer.reset(); }
 
 	// Called at the start of every draw (CPController)
 	std::function<void()> draw_started;
@@ -315,6 +324,7 @@ private:
 	bool execute(Parser &parser); // false: the packet has to wait
 
 	static bool accesses_memory(int opcode);
+	static bool register_wait(const std::vector<uint32_t> &args);
 	void call_ib(uint32_t addr, uint32_t size);
 	void draw(uint32_t count, bool indexed, uint32_t index_addr, const uint32_t *immediate);
 	void set_regs(RegClass cls, uint32_t index, const uint32_t *values, size_t count);
@@ -464,6 +474,7 @@ private:
 	bool stop;
 	bool fetching; // executes packets, no draw since the thread took the work
 	bool drawing; // since the first draw until the ring is processed
+	bool draws_done; // the renderer has fences to finish
 	std::condition_variable fetched; // with wake_lock: fetching or drawing changed
 	std::atomic<bool> waiting;
 	std::atomic<uint32_t> resets; // incremented by reset (pm4_lock)

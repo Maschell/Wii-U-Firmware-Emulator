@@ -117,9 +117,11 @@ DSPInterpreter::DSPInterpreter(Emulator *emulator) :
 	dma_logger.init(emulator->options.logFile("dspdma.txt"));
 	
 	init_decode_table();
+	
 }
 
 void DSPInterpreter::reset() {
+	memset(warned, 0, sizeof(warned));
 	memset(iram, 0, sizeof(iram));
 	memset(dram, 0, sizeof(dram));
 	memset(ar, 0, sizeof(ar));
@@ -144,6 +146,7 @@ void DSPInterpreter::reset() {
 	pc = 0x8000;
 	
 	irq = false;
+	side_effects = false;
 	
 	ai_interrupt = false;
 	
@@ -196,9 +199,15 @@ uint16_t DSPInterpreter::read(uint16_t addr) {
 	
 	if (addr == DMBH) return mailbox_out.read_h();
 	if (addr == CMBH) return mailbox_in.read_h();
-	if (addr == CMBL) return mailbox_in.read_l();
+	if (addr == CMBL) {
+		side_effects = true;
+		return mailbox_in.read_l();
+	}
 	
-	Logger::warning("Unknown DSP read at 0x%X: 0x%X", pc, addr);
+	if (!warned[0][addr]) {
+		warned[0][addr] = true;
+		Logger::warning("Unknown DSP read at 0x%X: 0x%X (logged once)", pc, addr);
+	}
 	return 0;
 }
 
@@ -206,6 +215,8 @@ void DSPInterpreter::write(uint16_t addr, uint16_t value) {
 	#if WATCHPOINTS
 	checkWatchpoints(true, false, addr, 1);
 	#endif
+	
+	side_effects = true;
 	
 	if (addr < 0x3000) dram[addr] = Endian::swap16(value);
 	
@@ -282,8 +293,9 @@ void DSPInterpreter::write(uint16_t addr, uint16_t value) {
 	else if (addr == DMBH) mailbox_out.write_h(value);
 	else if (addr == DMBL) mailbox_out.write_l(value);
 	
-	else {
-		Logger::warning("Unknown DSP write at 0x%X: 0x%X (0x%04X)", pc, addr, value);
+	else if (!warned[1][addr]) {
+		warned[1][addr] = true;
+		Logger::warning("Unknown DSP write at 0x%X: 0x%X (0x%04X, logged once)", pc, addr, value);
 	}
 }
 
@@ -504,34 +516,136 @@ const DSPInterpreter::Encoding DSPInterpreter::encodings[] = {
 
 // The handler of every instruction word: the first encoding that matches
 void DSPInterpreter::init_decode_table() {
+	const int count = sizeof(encodings) / sizeof(encodings[0]);
+	static_assert(count <= INVALID_INSTR, "Too many DSP encodings");
+	
 	for (int instr = 0; instr < 0x10000; instr++) {
-		decode_table[instr] = nullptr;
-		for (const Encoding &encoding : encodings) {
-			if ((instr & encoding.mask) == encoding.value) {
-				decode_table[instr] = encoding.handler;
+		decode_table[instr] = INVALID_INSTR;
+		for (int i = 0; i < count; i++) {
+			if ((instr & encodings[i].mask) == encodings[i].value) {
+				decode_table[instr] = i;
 				break;
 			}
 		}
+		
+		// The extended opcodes that call snapreg (see doext): mv, s, sn, ls, sl
+		int ext = instr & (instr < 0x4000 ? 0x7F : 0xFF);
+		snapshot_table[instr] = instr >= 0x3000 && (
+			(ext & 0xF0) == 0x10 || (ext & 0xE0) == 0x20 || (ext & 0xC0) == 0x80
+		);
+	}
+}
+
+void DSPInterpreter::save_registers(Registers *regs) {
+	memcpy(regs->ar, ar, sizeof(ar));
+	memcpy(regs->ix, ix, sizeof(ix));
+	memcpy(regs->wr, wr, sizeof(wr));
+	memcpy(regs->st, st, sizeof(st));
+	memcpy(regs->ac, ac, sizeof(ac));
+	memcpy(regs->ax, ax, sizeof(ax));
+	memcpy(regs->prod, &prod, sizeof(prod));
+	regs->config = config;
+	regs->status = status;
+}
+
+bool DSPInterpreter::same_registers(const Registers &regs) {
+	return regs.status == status && regs.config == config &&
+		!memcmp(regs.ac, ac, sizeof(ac)) && !memcmp(regs.ax, ax, sizeof(ax)) &&
+		!memcmp(regs.ar, ar, sizeof(ar)) && !memcmp(regs.ix, ix, sizeof(ix)) &&
+		!memcmp(regs.wr, wr, sizeof(wr)) && !memcmp(regs.st, st, sizeof(st)) &&
+		!memcmp(regs.prod, &prod, sizeof(prod));
+}
+
+// While it has no work the microcode polls the mailbox or a flag in DRAM in a
+// loop of a few instructions. When such a loop comes back to its start with
+// the same registers and without a side effect, every further iteration does
+// the same: DRAM and ai_interrupt only change on this thread, a mail that a
+// PPC core sends in the meantime is seen by the next call, one clock tick
+// later at most. So only the count of the remaining iterations is taken off.
+void DSPInterpreter::run(int steps) {
+	bool detect = true;
+	#if BREAKPOINTS
+	if (!breakpoints.empty()) detect = false;
+	#endif
+	#if WATCHPOINTS
+	if (!watchpoints[false][false].empty()) detect = false;
+	#endif
+	
+	Registers start;
+	int start_pc = -1;
+	int start_steps = 0;
+	#if DSP_IDLE_CHECK
+	uint16_t mail_in = 0, mail_out = 0;
+	#endif
+	
+	while (steps > 0) {
+		if (!isEnabled() || isPaused()) return;
+		
+		uint16_t prev = pc;
+		execute();
+		steps--;
+		
+		if (!detect || pc > prev || prev - pc >= IDLE_LOOP_WORDS) continue;
+		
+		if (pc == start_pc && !side_effects && same_registers(start)) {
+			int length = start_steps - steps;
+			int skipped = steps - steps % length;
+			#if DSP_IDLE_CHECK
+			// The PPC threads may send or take a mail since the start of the loop
+			bool mail = false;
+			for (int i = 0; i < skipped; i++) {
+				mail |= mailbox_in.read_h() != mail_in || mailbox_out.read_h() != mail_out;
+				execute();
+				mail |= mailbox_in.read_h() != mail_in || mailbox_out.read_h() != mail_out;
+			}
+			if (mail) {}
+			else if (pc != start_pc || side_effects || !same_registers(start)) {
+				Logger::warning("DSP idle loop at 0x%X is not idle", start_pc);
+			}
+			#elif STATS
+			instrs_executed += skipped;
+			#endif
+			steps -= skipped;
+			detect = false;
+			continue;
+		}
+		
+		#if DSP_IDLE_CHECK
+		mail_in = mailbox_in.read_h();
+		mail_out = mailbox_out.read_h();
+		#endif
+		save_registers(&start);
+		start_pc = pc;
+		start_steps = steps;
+		side_effects = false;
 	}
 }
 
 void DSPInterpreter::step() {
+	execute();
+}
+
+// One instruction. Not JIT_ABI: with that calling convention the Windows
+// build saves ten XMM registers at every call.
+void DSPInterpreter::execute() {
 	check_ai_interrupt();
 	
 	uint16_t prev = this->pc;
 	
 	uint16_t instr = fetch();
 	
-	ext_ac[0] = ac[0];
-	ext_ac[1] = ac[1];
-	ext_ax[0] = ax[0];
-	ext_ax[1] = ax[1];
+	if (snapshot_table[instr]) {
+		ext_ac[0] = ac[0];
+		ext_ac[1] = ac[1];
+		ext_ax[0] = ax[0];
+		ext_ax[1] = ax[1];
+	}
 	
-	Handler handler = decode_table[instr];
-	if (!handler) {
+	uint8_t index = decode_table[instr];
+	if (index == INVALID_INSTR) {
 		runtime_error("Unknown DSP instruction at 0x%X: 0x%04X", pc - 1, instr);
 	}
-	(this->*handler)(instr);
+	(this->*encodings[index].handler)(instr);
 	
 	if (!st[2].empty() && st[2].peek() == prev) {
 		uint16_t counter = st[3].pop() - 1;

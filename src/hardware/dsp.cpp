@@ -75,10 +75,7 @@ void DSPController::reset() {
 // audio frame took longer than the 25 ms in which sndcore2
 // stop_os_audio_transition waits for the DSP.
 void DSPController::update() {
-	for (int i = 0; i < STEPS_PER_TICK; i++) {
-		if (!interpreter->isEnabled() || interpreter->isPaused()) break;
-		interpreter->step();
-	}
+	interpreter->run(STEPS_PER_TICK);
 
 	std::lock_guard<std::mutex> guard(ai_lock);
 	if (ai_tv.update()) {

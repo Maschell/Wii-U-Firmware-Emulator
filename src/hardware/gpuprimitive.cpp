@@ -1,14 +1,15 @@
 #include "hardware/gpuprimitive.h"
 #include "hardware/gpuregs.h"
 
+#include "common/logger.h"
 #include "common/stringutils.h"
 #include "common/threadpool.h"
 
 #include "physicalmemory.h"
+#include "config.h"
 
 #include <algorithm>
 #include <atomic>
-#include <unordered_map>
 
 #include <cmath>
 #include <cstring>
@@ -19,7 +20,7 @@ static const uint32_t MAX_GPRS = 128;
 // Draws with fewer vertices are shaded on the GPU thread alone; the threads
 // take blocks of vertices
 static const size_t PARALLEL_MIN_VERTICES = 32;
-static const size_t VERTEX_BLOCK = 8;
+static const size_t VERTEX_BLOCK = GPUVertexShader::LANES;
 
 
 static float as_float(uint32_t value) {
@@ -43,7 +44,8 @@ static void swap_bytes(uint8_t *data, uint32_t size, uint32_t endian) {
 
 
 GPUPrimitiveAssembler::GPUPrimitiveAssembler(PhysicalMemory *physmem, GPUShader *shader, GPUWarnings *warnings,
-	ThreadPool *pool)
+	ThreadPool *pool) :
+	vertex_shader(physmem, shader)
 {
 	this->physmem = physmem;
 	this->shader = shader;
@@ -56,6 +58,10 @@ GPUPrimitiveAssembler::GPUPrimitiveAssembler(PhysicalMemory *physmem, GPUShader 
 	logging = false;
 	triangles = nullptr;
 	gprs.resize(MAX_GPRS * pool->size());
+	fast = false;
+	workers.resize(pool->size());
+	small_slots.assign(0x10000, IndexSlot{0, 0});
+	instance_serial = 0;
 }
 
 void GPUPrimitiveAssembler::warn_once(uint32_t key, const char *message) {
@@ -93,6 +99,7 @@ bool GPUPrimitiveAssembler::begin(const uint32_t *regs, const GPUBackend::Draw &
 	if (prim == PRIM_POINTLIST && (regs[PA_CL_VS_OUT_CNTL / 4] & 1)) {
 		warn_once(0x0C000000, "point size from the vertex shader not implemented");
 	}
+	fast = vertex_shader.prepare(regs);
 	return true;
 }
 
@@ -117,16 +124,20 @@ void GPUPrimitiveAssembler::vertex_inputs(const uint32_t *regs, uint32_t index, 
 	for (uint32_t i = 0; i < std::max<uint32_t>(num_gprs, 1); i++) {
 		gprs[i] = GPUVector{{0, 0, 0, 0}};
 	}
+	first_input(regs, index, instance, &gprs[0]);
+}
+
+void GPUPrimitiveAssembler::first_input(const uint32_t *regs, uint32_t index, uint32_t instance, GPUVector *r0) {
 	// [V] vertex id in R0.x, instance id in R0.w (R6xx fetch shader convention).
 	// R0.y and R0.z hold the instance id divided by VGT_INSTANCE_STEP_RATE_0
 	// and _1: GX2 fetch shaders read per instance attributes with a divisor
 	// other than 1 through them (fetch shader dumps and values of the
 	// gx2t_vertex inst_div2/3 cases on the console) [V]
-	gprs[0].v[0] = index + regs[VGT_INDX_OFFSET / 4];
+	r0->v[0] = index + regs[VGT_INDX_OFFSET / 4];
 	uint32_t rate0 = regs[VGT_INSTANCE_STEP_RATE_0 / 4], rate1 = regs[VGT_INSTANCE_STEP_RATE_1 / 4];
-	gprs[0].v[1] = rate0 ? instance / rate0 : 0;
-	gprs[0].v[2] = rate1 ? instance / rate1 : 0;
-	gprs[0].v[3] = instance;
+	r0->v[1] = rate0 ? instance / rate0 : 0;
+	r0->v[2] = rate1 ? instance / rate1 : 0;
+	r0->v[3] = instance;
 }
 
 bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, GPUVector *gprs, Vertex *vertex) {
@@ -151,6 +162,42 @@ bool GPUPrimitiveAssembler::shade_vertex(uint32_t index, uint32_t instance, GPUV
 	memcpy(vertex->param, exports.param, sizeof(exports.param));
 	project(vertex);
 	return true;
+}
+
+// Up to VERTEX_BLOCK vertices with the fast path
+void GPUPrimitiveAssembler::shade_block(const uint32_t *index, uint32_t count, uint32_t instance, int thread,
+	Vertex *vertices)
+{
+	GPUVector inputs[VERTEX_BLOCK];
+	GPUVertexShader::Output outputs[VERTEX_BLOCK];
+	for (uint32_t i = 0; i < count; i++) {
+		first_input(regs, index[i], instance, &inputs[i]);
+		outputs[i].param = vertices[i].param;
+	}
+	vertex_shader.run(workers[thread], inputs, count, outputs);
+	for (uint32_t i = 0; i < count; i++) {
+		for (int c = 0; c < 4; c++) vertices[i].clip[c] = as_float(outputs[i].pos.v[c]);
+		vertices[i].param_mask = outputs[i].param_mask;
+		project(&vertices[i]);
+#if GPU_VERTEX_CHECK
+		check_vertex(index[i], instance, &gprs[thread * MAX_GPRS], vertices[i]);
+#endif
+	}
+}
+
+// GPU_VERTEX_CHECK: the interpreter exports the same bits
+void GPUPrimitiveAssembler::check_vertex(uint32_t index, uint32_t instance, GPUVector *gprs, const Vertex &vertex) {
+	Vertex expected;
+	bool same = shade_vertex(index, instance, gprs, &expected) && expected.param_mask == vertex.param_mask &&
+		memcmp(expected.clip, vertex.clip, sizeof(vertex.clip)) == 0;
+	for (int p = 0; p < 32 && same; p++) {
+		if ((vertex.param_mask >> p) & 1) same = memcmp(&expected.param[p], &vertex.param[p], sizeof(GPUVector)) == 0;
+	}
+	uint64_t n = ++checked;
+	if (!same && ++different <= 100) {
+		Logger::error("GPU vertex check: vs 0x%08X fs 0x%08X vertex %i differs", vs_program, context.fetch_program, index);
+	}
+	if (n % 1000000 == 0) Logger::info("GPU vertex check: %i vertices, %i differ", (int)n, (int)different);
 }
 
 // Clip space to window coordinates
@@ -184,28 +231,50 @@ void GPUPrimitiveAssembler::project(Vertex *vertex) {
 	vertex->inv_w = inv_w;
 }
 
+// The slot of a vertex index in indices, a new one for its first use in the
+// instance
+uint32_t GPUPrimitiveAssembler::find_slot(uint32_t index) {
+	if (index >= small_slots.size()) {
+		auto entry = large_slots.emplace(index, (uint32_t)indices.size());
+		if (entry.second) indices.push_back(index);
+		return entry.first->second;
+	}
+	IndexSlot &entry = small_slots[index];
+	if (entry.serial != instance_serial) {
+		entry.serial = instance_serial;
+		entry.slot = indices.size();
+		indices.push_back(index);
+	}
+	return entry.slot;
+}
+
 void GPUPrimitiveAssembler::assemble(uint32_t instance, std::vector<Triangle> &triangles) {
 	this->triangles = &triangles;
 	extra_vertices.clear();
 
 	// Every vertex is shaded once per instance (post transform cache)
-	std::unordered_map<uint32_t, uint32_t> cache;
-	std::vector<uint32_t> slots(draw.count);
+	large_slots.clear();
+	if (++instance_serial == 0) { // the old serials would be valid again
+		small_slots.assign(small_slots.size(), IndexSlot{0, 0});
+		instance_serial = 1;
+	}
+	slots.resize(draw.count);
 	indices.clear();
 	for (uint32_t i = 0; i < draw.count; i++) {
-		uint32_t index = fetch_index(physmem, draw, i);
-		auto entry = cache.emplace(index, (uint32_t)indices.size());
-		if (entry.second) indices.push_back(index);
-		slots[i] = entry.first->second;
+		slots[i] = find_slot(fetch_index(physmem, draw, i));
 	}
 	vertices.resize(indices.size());
-	valid.assign(indices.size(), 0);
+	valid.assign(indices.size(), fast);
 
 	// The vertices do not depend on each other
 	std::atomic<size_t> next(0);
 	auto shade = [&](int thread) {
 		for (size_t start = next.fetch_add(VERTEX_BLOCK); start < indices.size(); start = next.fetch_add(VERTEX_BLOCK)) {
 			size_t end = std::min(start + VERTEX_BLOCK, indices.size());
+			if (fast) {
+				shade_block(&indices[start], end - start, instance, thread, &vertices[start]);
+				continue;
+			}
 			for (size_t i = start; i < end; i++) {
 				valid[i] = shade_vertex(indices[i], instance, &gprs[thread * MAX_GPRS], &vertices[i]);
 			}
@@ -214,7 +283,7 @@ void GPUPrimitiveAssembler::assemble(uint32_t instance, std::vector<Triangle> &t
 	if (indices.size() < PARALLEL_MIN_VERTICES) shade(0);
 	else pool->run_shared(shade);
 
-	std::vector<const Vertex *> shaded(draw.count);
+	shaded.resize(draw.count);
 	for (uint32_t i = 0; i < draw.count; i++) {
 		shaded[i] = valid[slots[i]] ? &vertices[slots[i]] : nullptr;
 	}

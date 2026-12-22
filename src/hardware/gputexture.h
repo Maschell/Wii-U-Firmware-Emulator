@@ -114,6 +114,26 @@ public:
 
 	void reset();
 
+	// A vertex buffer with the format of its elements
+	struct VertexElement {
+		Element element;
+		uint32_t endian;
+		uint32_t bits[4]; // of the components
+		uint32_t bytes;
+		uint32_t align;
+		uint32_t base, size, stride;
+		bool raw32; // 32 bit integer components without conversion
+	};
+
+	// The parts of fetch_vertex. vertex_element: false if the resource is not a
+	// buffer or the format is unknown. vertex_offset: the offset of an element
+	// in the buffer, false if it is out of bounds. read_vertex: the bytes of
+	// the element (16 at most) after the endian swap.
+	static bool vertex_element(const uint32_t *regs, const VertexFetch &fetch, VertexElement *e);
+	static bool vertex_offset(const VertexElement &e, uint32_t index, uint32_t offset, uint32_t *result);
+	static void read_vertex(PhysicalMemory *physmem, const VertexElement &e, uint32_t offset, uint8_t *data);
+	static bool decode_vertex(const VertexElement &e, const uint8_t *data, uint32_t *result);
+
 	bool fetch_vertex(const uint32_t *regs, const VertexFetch &fetch, uint32_t *result);
 	bool fetch_texture(const uint32_t *regs, const TextureFetch &fetch, uint32_t *result);
 

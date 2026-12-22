@@ -168,6 +168,9 @@ public:
 	
 	void reset();
 	JIT_ABI void step();
+	
+	// Executes up to the given number of instructions, like step one by one
+	void run(int steps);
 
 	uint16_t readreg(int reg);
 
@@ -236,9 +239,42 @@ private:
 	
 	static const Encoding encodings[];
 	
-	Handler decode_table[0x10000];
+	// Per instruction word: the index into encodings, INVALID_INSTR if there is
+	// none, and whether the extended opcode reads ext_ac / ext_ax
+	static const uint8_t INVALID_INSTR = 0xFF;
+	uint8_t decode_table[0x10000];
+	bool snapshot_table[0x10000];
 	
 	void init_decode_table();
+	
+	// Idle loop detection of run: the registers at the target of a short
+	// backward jump. The loop repeats without an effect if it comes back with
+	// the same registers and side_effects is still false.
+	static const int IDLE_LOOP_WORDS = 16;
+	
+	struct Registers {
+		uint16_t ar[4];
+		uint16_t ix[4];
+		uint16_t wr[4];
+		uint8_t st[4 * sizeof(DSPStack)];
+		Acc40 ac[2];
+		Acc32 ax[2];
+		uint16_t prod[4];
+		uint16_t config;
+		uint16_t status;
+	};
+	
+	bool side_effects;
+	
+	void execute();
+	
+	void save_registers(Registers *regs);
+	bool same_registers(const Registers &regs);
+	
+	// Addresses with a warning about an unknown access (read, write). The
+	// audio microcode accesses the unknown accelerator registers for every
+	// sample, so each address is logged once.
+	bool warned[2][0x10000];
 	
 	void *dma_ptr(uint16_t addr, uint16_t length, bool code);
 	
