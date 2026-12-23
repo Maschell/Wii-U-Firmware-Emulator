@@ -14,7 +14,8 @@
 // Aroma AutobootModule after 50 s, 5 needs 91 s, accurate 70 s).
 static const uint32_t TIMING_ACCURATE = 20;
 static const uint32_t TIMING_FAST = 10;
-// free: 1 instruction per tick and no coupling (diagnosis)
+// free: only the start value, a PPC core changes it to follow the time of the
+// ARM (PPCProcessor::followARM)
 static const uint32_t TIMING_FREE = 1;
 
 
@@ -194,8 +195,9 @@ void Options::printUsage(const char *program) {
 		"    --timing <mode>        accurate (default): the PPC runs 20 instructions\n"
 		"                           per time base tick as measured on the console;\n"
 		"                           fast: 10, faster runs, the PPC looks slower to\n"
-		"                           the guest; free: 1, the cores are not coupled\n"
-		"                           and each runs at host speed (diagnosis only)\n"
+		"                           the guest; free: the PPC runs at host speed and\n"
+		"                           its time follows the ARM: often the fastest,\n"
+		"                           but the speed of the PPC depends on the host\n"
 		"    --idle-skip            debug aid (HLE): an idle PPC core skips most of its\n"
 		"                           yield syscalls (KeProcYieldCore of the retail\n"
 		"                           5.5.x kernel) and only moves its time on\n"

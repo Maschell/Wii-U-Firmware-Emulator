@@ -35,7 +35,8 @@ static const int YIELD_WORDS = sizeof(YIELD_CODE) / 4;
 static const uint32_t YIELD_TAIL = 6;
 
 // Every REAL_CALLS-th call runs for real [V]: a call costs about 15 time
-// base ticks, so a process switch is seen at most about 4 us late
+// base ticks (20 instructions per tick; the ratio varies with --timing free),
+// so a process switch is seen at most about 4 us late
 static const uint32_t REAL_CALLS = 16;
 
 // A real call that took longer is not taken as the cost of a skipped one

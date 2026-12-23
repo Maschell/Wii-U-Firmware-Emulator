@@ -64,9 +64,11 @@ uint64_t TimeSync::time(int core) {
 
 bool TimeSync::mayRun(Processor *cpu, int core, uint64_t time) {
 	if (cpu->isPaused() || !cpu->isEnabled()) return true;
+	if (!coupled && core != 0) return true;
 	if (time > limit) return false;
+	uint64_t window = coupled ? WINDOW : WINDOW_FREE;
 	for (int i = 0; i < CORES; i++) {
-		if (i != core && active[i] && time > times[i] + WINDOW) {
+		if (i != core && active[i] && time > times[i] + window) {
 			return false;
 		}
 	}
@@ -78,7 +80,6 @@ void TimeSync::advance(Processor *cpu, int core, uint64_t time) {
 	// either this core sees a waiter and wakes it, or the waiter sees the
 	// new time before it sleeps
 	times[core] = time;
-	if (!coupled) return;
 	if (waiters > 0) {
 		std::lock_guard<std::mutex> guard(mutex);
 		changed.notify_all();

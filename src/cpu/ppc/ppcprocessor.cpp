@@ -6,6 +6,7 @@
 #include "common/exceptions.h"
 #include "common/logger.h"
 
+#include <algorithm>
 #include <cstring>
 
 
@@ -19,6 +20,8 @@ PPCProcessor::PPCProcessor(Emulator *emulator, PPCReservation *reservation, PPCS
 	this->control = control;
 	this->snoop = snoop;
 	instrsPerTick = emulator->options.ppcInstrsPerTick;
+	instrsCounted = 0;
+	nextFollow = emulator->options.timeCoupling ? UINT64_MAX : 0;
 
 	wg = &emulator->hardware.pi.wg[index];
 	
@@ -44,6 +47,7 @@ void PPCProcessor::reset() {
 	
 	timer = 0;
 	tickInstrs = 0;
+	instrsPerTick = emulator->options.ppcInstrsPerTick;
 	
 	jitPageBase = 0;
 	jitBudget = 0;
@@ -335,6 +339,7 @@ void PPCProcessor::checkDebugPoints() {
 // time base ticks. execute ends a block at the instruction that makes DEC -1
 // or the timer 100.
 void PPCProcessor::updateTimer(uint32_t instrs) {
+	instrsCounted += instrs;
 	tickInstrs += instrs;
 	uint32_t ticks = tickInstrs / instrsPerTick;
 	tickInstrs %= instrsPerTick;
@@ -360,6 +365,32 @@ void PPCProcessor::updateTimer(uint32_t instrs) {
 	// Emulated time against the other cores (TimeSync), not the guest
 	// time base, which the guest can write
 	syncTo(syncTime + ticks);
+	if (instrsCounted >= nextFollow) {
+		followARM();
+	}
+}
+
+// --timing free: a PPC core runs at host speed, and its time follows the time
+// of the ARM, which drives the devices. The further the core is ahead, the
+// more instructions it runs per time base tick, instead of waiting; a core
+// that is behind catches up with one instruction per tick (the ARM waits for
+// it at TimeSync::WINDOW_FREE). With a fixed ratio of 1 the time of the PPC
+// runs away from the devices and the GPU, and the guest gives up waiting:
+// GX2WaitTimeStamp after 1000 ms [RE tcl.rpl TCLWaitTimestamp], then "GX2:Hang
+// detected" and a GPU reset. "User Heartbeat Timeout" while core 1 polls the
+// audio interface at the Cafe OS start probably has the same cause [V].
+void PPCProcessor::followARM() {
+	nextFollow = instrsCounted + FOLLOW_INSTRS;
+
+	uint64_t arm = emulator->timeSync.time(0);
+	uint64_t ahead = syncTime > arm ? syncTime - arm : 0;
+
+	// 2^(ahead / FOLLOW_STEP) in steps of a quarter: 1, 1.25, 1.5, 1.75, 2, ...
+	uint64_t quarters = std::min<uint64_t>(ahead * 4 / FOLLOW_STEP, FOLLOW_MAX_SHIFT * 4);
+	instrsPerTick = ((4 + quarters % 4) << (quarters / 4)) / 4;
+
+	// Less than a tick is left over, as execute and skipInstrs expect
+	tickInstrs %= instrsPerTick;
 }
 
 void PPCProcessor::skipInstrs(uint32_t instrs) {

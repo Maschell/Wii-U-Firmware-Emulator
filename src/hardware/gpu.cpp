@@ -1193,7 +1193,10 @@ void CPController::set_stalled(bool value) {
 // Called with wake_lock held
 void CPController::update_limit() {
 	if (ring_stalled || submissions.empty()) time_sync->setLimit(TimeSync::NO_LIMIT);
-	else time_sync->setLimit(submissions.front().time + SUBMISSION_TICKS);
+	else {
+		uint64_t ticks = time_sync->isCoupled() ? SUBMISSION_TICKS : SUBMISSION_TICKS_FREE;
+		time_sync->setLimit(submissions.front().time + ticks);
+	}
 }
 
 // On the console the command processor fetches the ring as soon as CP_RB_WPTR

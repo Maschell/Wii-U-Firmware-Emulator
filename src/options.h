@@ -81,8 +81,9 @@ public:
 	// --timing accurate|fast|free: PPC instructions per time base tick. accurate
 	// is the value measured on the console (20); fast gives the PPC fewer
 	// instructions per tick, so the emulated time runs faster while the PPC
-	// looks slower to the guest. The cores stay coupled (TimeSync) in both
-	// modes. free: 1 instruction per tick without coupling (diagnosis).
+	// looks slower to the guest. The cores stay coupled (TimeSync) in both modes. free: the PPC cores
+	// never wait, their time follows the ARM at a changing ratio
+	// (PPCProcessor::followARM); 1 is only the start value.
 	uint32_t ppcInstrsPerTick;
 	bool timeCoupling; // false with --timing free
 

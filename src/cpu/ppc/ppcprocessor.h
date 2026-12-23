@@ -173,8 +173,8 @@ public:
 	uint64_t instrsExecuted;
 	#endif
 
-	// Instructions since the core joined the emulated time (TimeSync)
-	uint64_t instrClock() { return syncTime * instrsPerTick + tickInstrs; }
+	// Instructions that the time of the core counted, with those of skipInstrs
+	uint64_t instrClock() { return instrsCounted; }
 
 	// Moves the time on as if instrs instructions ran (decrementer and
 	// interrupt checks as in execute); for the HLE debug aids (PPCHacks)
@@ -215,6 +215,7 @@ private:
 
 	uint64_t jitEra; // of the tags, see setJITTags
 	void updateTimer(uint32_t instrs);
+	void followARM();
 	bool hasDebugPoints();
 	void checkDebugPoints();
 	void checkInterrupts();
@@ -226,8 +227,21 @@ private:
 	// 1.24 GHz [R], 20 cycles per tick): Options::ppcInstrsPerTick (--timing).
 	// Measured with ppc_bench, console time base ticks against the
 	// instructions of the same kernels: 0.65 (cache misses) to 33, median
-	// 19.9.
+	// 19.9. --timing free changes it all
+	// the time (followARM).
 	uint32_t instrsPerTick;
+	uint64_t instrsCounted;
+	uint64_t nextFollow; // instrsCounted at the next followARM
+
+	// --timing free: the ratio doubles for every FOLLOW_STEP time base ticks
+	// that the core is ahead of the ARM, up to 2^FOLLOW_MAX_SHIFT [V, tuned:
+	// a core that runs 20 instructions per tick is 0.28 ms ahead, about
+	// TimeSync::WINDOW]
+	static const int FOLLOW_STEP = 4096;
+	// Instructions between two calls [V]: a fixed number of ticks would take
+	// long at a high ratio, when the ARM goes on after it waited for the GPU
+	static const int FOLLOW_INSTRS = 16384;
+	static const int FOLLOW_MAX_SHIFT = 10;
 	
 	int timer;
 	uint32_t tickInstrs;

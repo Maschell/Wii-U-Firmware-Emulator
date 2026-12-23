@@ -37,6 +37,12 @@ public:
 	// which the cores report (STEP) [V, measure].
 	static const uint64_t WINDOW = 16384;
 
+	// --timing free: allowed lead of the ARM over the slowest PPC core, 2^21
+	// ticks = 33.7 ms [V]. Without it a core that the host did not run fell up
+	// to 355 ms behind on a busy host (four emulators); 4.2 ms made the
+	// emulator less than half as fast there, one emulator alone needs neither.
+	static const uint64_t WINDOW_FREE = 0x200000;
+
 	// A core reports its time every STEP ticks (32 EmulatedClock ticks)
 	static const uint64_t STEP = 1024;
 
@@ -50,9 +56,11 @@ public:
 
 	void reset();
 
-	// --timing free: the cores only report their time, nobody waits (for
-	// diagnosis)
+	// --timing free: the PPC cores never wait, their time follows the ARM
+	// (PPCProcessor::followARM). Only the ARM waits, for setLimit and for a
+	// PPC core that is more than WINDOW_FREE behind.
 	void setCoupled(bool coupled) { this->coupled = coupled; }
+	bool isCoupled() { return coupled; }
 
 	// The core starts running (enabled): it starts at the time of the
 	// slowest running core, which is returned
@@ -66,7 +74,8 @@ public:
 	void advance(Processor *cpu, int core, uint64_t time);
 
 	// A device that works on its own host thread (the GPU command processor)
-	// holds the cores at this time until its work is done
+	// holds the cores at this time until its work is done (--timing free: the
+	// ARM, whose time the PPC cores follow)
 	void setLimit(uint64_t limit);
 
 	// Wakes the waiting cores so that they see that they were paused

@@ -474,6 +474,13 @@ private:
 	// 2^19 time base ticks = 8.4 ms, half a frame [V]: the emulator has no
 	// model of the time a draw takes on the console.
 	static const uint64_t SUBMISSION_TICKS = 0x80000;
+	// The same for the ARM with --timing free: 12.7 ms, three quarters of a
+	// frame [V, measured]. Close to a frame or longer, a program that waits for
+	// the GPU while it draws has no time left before the next frame: the loader
+	// thread of the Wii U Menu waits for a mutex while the main thread waits
+	// for the GPU (thread snapshots) and hardly ran (ready after 112 s with
+	// 25.3 ms). 100 ms led to GX2 resets with a slow GPU.
+	static const uint64_t SUBMISSION_TICKS_FREE = 0xC0000;
 
 	void process();
 	void thread_func();
