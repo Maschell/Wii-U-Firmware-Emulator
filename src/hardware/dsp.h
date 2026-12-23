@@ -42,6 +42,12 @@ public:
 		DSP_MAILBOX_OUT_H = 0xC280004,
 		DSP_MAILBOX_OUT_L = 0xC280006,
 		DSP_CONTROL_STATUS = 0xC28000A,
+		// Bits 29-31 of the physical address of the AX command list: snd_core
+		// __AXIstRun writes it before it sends 0xBABE00C0 and the address to
+		// the DSP mailbox [RE: snd_core 02005ba4]. [V] The high address bits
+		// of the DSP DMA, like AI_*_DMA_START_HIGH. The DSP code writes the
+		// whole address to DSMAH/DSMAL, so it changes nothing here.
+		DSP_ADDRESS_HIGH = 0xC28001A,
 
 		// GamePad audio, Cafe OS interrupt 5 (KERNEL_INTERRUPT_DSP_AI)
 		// [RE: snd_core AI2InitDMA, kernel interrupt table 0xFFE84624]
@@ -104,6 +110,7 @@ private:
 
 	bool int_status;
 	bool int_enabled;
+	uint16_t address_high;
 
 	// Guards the audio DMA state: update() runs on the ARM thread, MMIO
 	// accesses come from the PPC threads

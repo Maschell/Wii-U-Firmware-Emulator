@@ -56,6 +56,7 @@ DSPController::DSPController(Emulator *emulator) {
 
 void DSPController::reset() {
 	int_enabled = false;
+	address_high = 0;
 
 	interpreter->reset();
 
@@ -122,6 +123,8 @@ uint16_t DSPController::read(uint32_t addr) {
 				(ai_tv_int << 12) | (ai_tv_enabled << 13);
 		}
 
+		case DSP_ADDRESS_HIGH: return address_high;
+
 		case AI_DRC_DMA_START_H: return ai_drc.start_h;
 		case AI_DRC_DMA_START_L: return ai_drc.start_l;
 		case AI_DRC_DMA_CONTROL: return ai_drc.control;
@@ -162,6 +165,7 @@ void DSPController::write(uint32_t addr, uint16_t value) {
 			interpreter->reset();
 		}
 	}
+	else if (addr == DSP_ADDRESS_HIGH) address_high = value;
 	else if (addr == AI_DRC_DMA_START_H) ai_drc.start_h = value;
 	else if (addr == AI_DRC_DMA_START_L) ai_drc.start_l = value;
 	else if (addr == AI_DRC_DMA_CONTROL) ai_drc.control = value;
