@@ -10,7 +10,8 @@
 // Texture fetches of the Vulkan renderer's pixel shader: GPUTextureUnit
 // (gputexture.cpp) operation by operation, with the texels that
 // GPUTextureUnit::read_texels decoded into the draw data. What the resource
-// and sampler registers select is known at translation time.
+// and sampler registers select is known at translation time, but not the size
+// of the texture (TextureData).
 
 typedef SPIRVModule S;
 
@@ -567,17 +568,20 @@ void GPUShaderTranslator::emit_texture_fetch(const TexFetch &fetch, uint32_t *re
 	}
 	auto ult = [&](uint32_t a, uint32_t b) { return m->op(S::OpULessThan, t_bool, {a, b}); };
 	auto uadd = [&](uint32_t a, uint32_t b) { return m->op(S::OpIAdd, t_uint, {a, b}); };
+	// TD_WIDTH, TD_HEIGHT or TD_DEPTH
+	auto full_size = [&](uint32_t field) { return data(c(DD_TEXTURES + fetch.slot * TD_SIZE + field)); };
 
 	if (fetch.inst == TEX_GET_RESINFO) {
 		uint32_t lod = fetch.coord_bits[0];
 		uint32_t inside = ult(lod, c(levels));
 		uint32_t level = m->ext(S::GLSL_UMin, t_uint, {uadd(c(texture.base_level), lod), c(31)});
 		auto size = [&](uint32_t value) {
-			return m->ext(S::GLSL_UMax, t_uint, {m->op(S::OpShiftRightLogical, t_uint, {c(value), level}), c(1)});
+			return m->ext(S::GLSL_UMax, t_uint, {m->op(S::OpShiftRightLogical, t_uint, {value, level}), c(1)});
 		};
-		result[0] = select(inside, size(texture.width), c(0));
-		result[1] = select(inside, size(texture.height), c(0));
-		result[2] = select(inside, texture.dim == DIM_3D ? size(texture.depth) : c(texture.depth), c(0));
+		result[0] = select(inside, size(full_size(TD_WIDTH)), c(0));
+		result[1] = select(inside, size(full_size(TD_HEIGHT)), c(0));
+		uint32_t depth = full_size(TD_DEPTH);
+		result[2] = select(inside, texture.dim == DIM_3D ? size(depth) : depth, c(0));
 		result[3] = c(levels);
 		return;
 	}
@@ -612,7 +616,8 @@ void GPUShaderTranslator::emit_texture_fetch(const TexFetch &fetch, uint32_t *re
 		if (array) {
 			uint32_t s = fetch.coord[texture.dim == DIM_1D_ARRAY ? 1 : 2];
 			uint32_t value = float_max(cf(0), m->ext(S::GLSL_Floor, t_float, {fadd(s, cf(0.5f))}));
-			slice = float_to_uint(float_min(value, cf((float)(texture.depth - 1))));
+			uint32_t last = m->op(S::OpISub, t_uint, {full_size(TD_DEPTH), c(1)});
+			slice = float_to_uint(float_min(value, m->op(S::OpConvertUToF, t_float, {last})));
 		}
 		// Cube maps: the face in z, S and T in 1-2
 		uint32_t coord[2] = {fetch.coord[0], fetch.coord[1]};
@@ -655,11 +660,13 @@ void GPUShaderTranslator::emit_texture_fetch(const TexFetch &fetch, uint32_t *re
 		if (fetch.inst == TEX_SAMPLE_L) lod = fetch.coord[3];
 		else if (gradients || derivatives) {
 			const uint32_t (*g)[4] = gradients ? fetch.gradients : fetch.derivatives;
+			uint32_t width = m->op(S::OpConvertUToF, t_float, {full_size(TD_WIDTH)});
+			uint32_t height = m->op(S::OpConvertUToF, t_float, {full_size(TD_HEIGHT)});
 			uint32_t length[2];
 			for (int i = 0; i < 2; i++) {
 				uint32_t gx = g[i][0], gy = g[i][1];
-				if (fetch.normalized[0]) gx = fmul(gx, cf((float)texture.width));
-				if (fetch.normalized[1]) gy = fmul(gy, cf((float)texture.height));
+				if (fetch.normalized[0]) gx = fmul(gx, width);
+				if (fetch.normalized[1]) gy = fmul(gy, height);
 				// [V] sqrt of the double is the correctly rounded float sqrt
 				uint32_t square = fadd(fmul(gx, gx), fmul(gy, gy));
 				length[i] = to_float(m->ext(S::GLSL_Sqrt, t_double, {to_double(square)}));

@@ -219,13 +219,17 @@ void GPUShaderTranslator::warn(uint32_t key, const char *message) {
 	warnings->warn(key, message);
 }
 
-uint32_t GPUShaderTranslator::reg(uint32_t offset) {
+// The bits of a register in mask; the code may only depend on these
+uint32_t GPUShaderTranslator::reg(uint32_t offset, uint32_t mask) {
 	uint32_t value = regs[offset / 4];
-	for (auto &dep : program->regs) {
-		if (dep.first == offset) return value;
+	for (Register &dep : program->regs) {
+		if (dep.offset != offset) continue;
+		dep.mask |= mask;
+		dep.value = value & dep.mask;
+		return value & mask;
 	}
-	program->regs.push_back(std::make_pair(offset, value));
-	return value;
+	program->regs.push_back(Register{offset, mask, value & mask});
+	return value & mask;
 }
 
 // Shader code is little endian, like in the interpreter
@@ -237,8 +241,8 @@ uint64_t GPUShaderTranslator::read64(uint32_t addr) {
 }
 
 bool GPUShaderTranslator::matches(const Program &program, const uint32_t *regs) {
-	for (auto &dep : program.regs) {
-		if (regs[dep.first / 4] != dep.second) return false;
+	for (const Register &dep : program.regs) {
+		if ((regs[dep.offset / 4] & dep.mask) != dep.value) return false;
 	}
 	std::vector<uint8_t> bytes;
 	for (auto &range : program.code) {
@@ -1541,6 +1545,22 @@ bool GPUShaderTranslator::uses_derivatives(uint32_t program) {
 }
 
 // Texture clause: 16 bytes per instruction, like GPUShader::exec_tex_clause
+// Fields of SQ_TEX_RESOURCE_WORD0-6 that the code of a texture fetch depends
+// on (GPUTextureUnit::parse_resource). The rest describes where the texels are
+// in memory, or is a size: read_texels and the draw data (TextureData) have it.
+static const uint32_t TEX_RESOURCE_MASKS[7] = {
+	0x00000007, // DIM
+	0xFC000000, // DATA_FORMAT
+	0, 0, // addresses
+	0xFFFF0BFF, // FORMAT_COMP, NUM_FORMAT_ALL, FORCE_DEGAMMA, DST_SEL, BASE_LEVEL
+	0x0000000F, // LAST_LEVEL
+	0xC0000000 // TYPE
+};
+
+// Fields of SQ_TEX_SAMPLER_WORD0-1: clamp, filters and depth compare
+// function; LOD range and bias. The border color is in the draw data.
+static const uint32_t TEX_SAMPLER_MASKS[2] = {0x1C07FFFF, 0xFFFFFFFF};
+
 void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t count) {
 	for (uint32_t i = 0; i < count; i++) {
 		uint32_t base = flow.program + addr * 8 + i * 16;
@@ -1630,11 +1650,11 @@ void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t co
 			for (int k = 0; k < 4; k++) fetch.gradients[g][k] = as_float(m->op(S::OpCompositeExtract, t_uint, {bits, (uint32_t)k}));
 		}
 
-		// The resource words without the addresses, which the shader does not
-		// need (the texels are in the draw data)
+		// Only the fields that the code depends on, so that textures of
+		// another size or layout use the same translation
 		uint32_t res_words[7];
 		const uint32_t res = SQ_TEX_RESOURCE_WORD0_0 + resource * 0x1C;
-		for (int k = 0; k < 7; k++) res_words[k] = k == 2 || k == 3 ? 0 : reg(res + k * 4);
+		for (int k = 0; k < 7; k++) res_words[k] = TEX_RESOURCE_MASKS[k] ? reg(res + k * 4, TEX_RESOURCE_MASKS[k]) : 0;
 		uint32_t result[4] = {c(0), c(0), c(0), c(0)};
 		if ((res_words[6] >> 30) != RESOURCE_TEXTURE) {
 			warn(0x10000000 | resource, StringUtils::format("texture fetch from resource %i, which is not a texture", resource).c_str());
@@ -1647,8 +1667,9 @@ void GPUShaderTranslator::emit_tex_clause(Flow &flow, uint32_t addr, uint32_t co
 			fetch.slot = texture_slot(resource, sampler);
 			if (fetch.slot == MAX_TEXTURES) warn(0x11000000, "too many textures");
 			else {
-				fetch.sampler[0] = reg(SQ_TEX_SAMPLER_WORD0_0 + sampler * 12);
-				fetch.sampler[1] = reg(SQ_TEX_SAMPLER_WORD0_0 + sampler * 12 + 4);
+				for (int k = 0; k < 2; k++) {
+					fetch.sampler[k] = reg(SQ_TEX_SAMPLER_WORD0_0 + sampler * 12 + k * 4, TEX_SAMPLER_MASKS[k]);
+				}
 				emit_texture_fetch(fetch, result);
 			}
 		}

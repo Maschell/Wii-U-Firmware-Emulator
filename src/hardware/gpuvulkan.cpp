@@ -1928,10 +1928,13 @@ void GPUVulkanRenderer::draw(const uint32_t *regs, const Draw &draw) {
 	}
 	for (size_t i = 0; i < bound.size(); i++) {
 		uint32_t *info = &words[Translator::DD_TEXTURES + i * Translator::TD_SIZE];
-		if (!bound[i].levels) continue;
 		GPUTextureUnit::Texture t;
 		const uint32_t *res = &regs[(SQ_TEX_RESOURCE_WORD0_0 + code.textures[i].resource * 0x1C) / 4];
 		if (!GPUTextureUnit::parse_resource(res, &t)) continue;
+		info[Translator::TD_WIDTH] = t.width;
+		info[Translator::TD_HEIGHT] = t.height;
+		info[Translator::TD_DEPTH] = t.depth;
+		if (!bound[i].levels) continue;
 		GPUTextureUnit::sampler_border(regs, code.textures[i].sampler, t.element, &info[Translator::TD_BORDER],
 			&info[Translator::TD_BORDER_CODES]);
 		for (size_t l = 0; l < bound[i].levels->size() && l < Translator::MAX_TEXTURE_LEVELS; l++) {

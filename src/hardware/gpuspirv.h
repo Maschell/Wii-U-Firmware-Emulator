@@ -77,8 +77,8 @@ public:
 		DD_SRGB_ENCODE = 512, // smallest linear float of each 8 bit sRGB value
 		DD_CFILE = 768, // SQ_ALU_CONSTANT, 512 vectors
 		DD_TEXTURES = 2816, // per texture slot: TextureData
-		DD_KCACHE = 2816 + 16 * 72, // per kcache window pair: 2 * 32 vectors
-		DD_HEADER_SIZE = 2816 + 16 * 72
+		DD_KCACHE = 2816 + 16 * 76, // per kcache window pair: 2 * 32 vectors
+		DD_HEADER_SIZE = 2816 + 16 * 76
 	};
 
 	// Draw data of a texture slot, in dwords
@@ -86,7 +86,10 @@ public:
 		TD_BORDER = 0, // border color values (GPUTextureUnit::sampler_border)
 		TD_BORDER_CODES = 4,
 		TD_LEVELS = 8, // per level of the view: width, height, slices, dword of the texels in the slot buffer
-		TD_SIZE = 72
+		TD_WIDTH = 72, // of level 0, which may be outside of the view
+		TD_HEIGHT = 73,
+		TD_DEPTH = 74, // slices of an array
+		TD_SIZE = 76
 	};
 
 	// Triangle record, in dwords
@@ -188,6 +191,13 @@ public:
 		uint32_t sampler;
 	};
 
+	// Bits of a register that the code depends on
+	struct Register {
+		uint32_t offset;
+		uint32_t mask;
+		uint32_t value; // masked
+	};
+
 	struct Program {
 		std::vector<uint32_t> ps; // SPIR-V
 		std::vector<KcacheWindows> kcache;
@@ -195,7 +205,7 @@ public:
 		std::vector<TextureSlot> textures;
 
 		// What the translation depends on
-		std::vector<std::pair<uint32_t, uint32_t>> regs; // offset, value
+		std::vector<Register> regs;
 		std::vector<std::pair<uint32_t, std::vector<uint8_t>>> code; // address, bytes
 	};
 
@@ -265,8 +275,8 @@ private:
 	struct TexFetch {
 		uint32_t inst;
 		uint32_t slot;
-		GPUTextureUnit::Texture texture;
-		uint32_t sampler[2]; // SQ_TEX_SAMPLER_WORD0-1
+		GPUTextureUnit::Texture texture; // only the fields of TEX_RESOURCE_MASKS, the sizes are in the draw data
+		uint32_t sampler[2]; // SQ_TEX_SAMPLER_WORD0-1, bits of TEX_SAMPLER_MASKS
 		uint32_t coord[4]; // float
 		uint32_t coord_bits[4]; // uint
 		bool normalized[4];
@@ -283,7 +293,7 @@ private:
 		uint32_t front; // bool
 	};
 
-	uint32_t reg(uint32_t offset);
+	uint32_t reg(uint32_t offset, uint32_t mask = 0xFFFFFFFF);
 	uint64_t read64(uint32_t addr);
 
 	// Module setup
