@@ -29,7 +29,7 @@ Hardware::Hardware(Emulator *emulator) :
 	nand(&emulator->physmem, emulator->options.consoleFile("slc.bin"),
 		emulator->options.consoleFile("slccmpt.bin"), emulator->options.dumpMode,
 		emulator->options.blankStorage),
-	gpu(&emulator->physmem, &clock, emulator->options.gpuBackend),
+	gpu(&emulator->physmem, &clock, &emulator->timeSync, emulator->options.gpuBackend),
 
 	odd(&clock),
 	ahci(&emulator->physmem),

@@ -22,6 +22,7 @@
 
 class PhysicalMemory;
 class EmulatedClock;
+class TimeSync;
 
 
 // Display controller
@@ -218,6 +219,9 @@ public:
 	// Called when the ring buffer is empty: rendering results go to memory
 	// when the draws are done
 	void idle() { renderer->fence(nullptr); }
+
+	// Calls done when emulated memory reflects every draw so far
+	void finish(const std::function<void()> &done) { renderer->fence(done); }
 
 	// Finishes the fences whose draws are done. draws_done is called from
 	// another thread when there are some.
@@ -417,7 +421,7 @@ public:
 		CP_ME_RAM_DATA = 0xC20C160
 	};
 	
-	CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend);
+	CPController(PhysicalMemory *physmem, EmulatedClock *clock, TimeSync *time_sync, const GPUTiling *tiling, const std::string &backend);
 	~CPController();
 
 	// Stops the command processor thread (GPUController destructor)
@@ -458,12 +462,40 @@ public:
 	std::recursive_mutex pm4_lock;
 
 private:
+	// Commands up to a write pointer that the ring got at an emulated time
+	struct Submission {
+		uint64_t id;
+		uint32_t end; // CP_RB_WPTR
+		uint64_t time; // time base ticks
+	};
+
+	// Emulated time that the GPU gets for a submission: the cores wait
+	// (TimeSync) when they are further ahead of the oldest unfinished one.
+	// 2^19 time base ticks = 8.4 ms, half a frame [V]: the emulator has no
+	// model of the time a draw takes on the console.
+	static const uint64_t SUBMISSION_TICKS = 0x80000;
+
 	void process();
 	void thread_func();
 
+	void submit();
+	void pass_submissions();
+	void finish_submissions(uint64_t id);
+	void set_stalled(bool value);
+	void update_limit();
+	uint64_t emulated_time();
+
 	PhysicalMemory *physmem;
+	EmulatedClock *clock;
+	TimeSync *time_sync;
 
 	PM4Processor pm4;
+
+	// Submissions whose results are not in memory yet, oldest first (wake_lock)
+	std::deque<Submission> submissions;
+	uint64_t submission_id; // last one
+	uint64_t passed_id; // last one whose packets are executed
+	bool ring_stalled; // the GPU waits for the CPU or a device, or is halted
 
 	// Command processor thread: it executes the ring buffer
 	// while the PPC that wrote CP_RB_WPTR runs on. Started by the first kick.
@@ -730,7 +762,7 @@ public:
 		GPU_TILING_END = 0xD2000000
 	};
 	
-	GPUController(PhysicalMemory *physmem, EmulatedClock *clock, const std::string &backend);
+	GPUController(PhysicalMemory *physmem, EmulatedClock *clock, TimeSync *time_sync, const std::string &backend);
 	~GPUController();
 	
 	void reset();

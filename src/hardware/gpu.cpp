@@ -2,6 +2,7 @@
 #include "hardware/gpu.h"
 #include "hardware/gpuregs.h"
 #include "hardware/clock.h"
+#include "cpu/timesync.h"
 #include "physicalmemory.h"
 
 #include "common/exceptions.h"
@@ -1066,10 +1067,15 @@ bool PM4Processor::execute(Parser &parser) {
 }
 
 
-CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const GPUTiling *tiling, const std::string &backend) :
+CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, TimeSync *time_sync, const GPUTiling *tiling, const std::string &backend) :
 	pm4(physmem, clock, tiling, backend)
 {
 	this->physmem = physmem;
+	this->clock = clock;
+	this->time_sync = time_sync;
+	submission_id = 0;
+	passed_id = 0;
+	ring_stalled = false;
 	work = false;
 	stop = false;
 	fetching = false;
@@ -1092,6 +1098,7 @@ CPController::CPController(PhysicalMemory *physmem, EmulatedClock *clock, const 
 			std::lock_guard<std::mutex> guard(wake_lock);
 			fetching = false;
 			drawing = true;
+			set_stalled(false);
 		}
 		fetched.notify_all();
 	};
@@ -1105,6 +1112,8 @@ void CPController::shutdown() {
 	{
 		std::lock_guard<std::mutex> guard(wake_lock);
 		stop = true;
+		submissions.clear();
+		update_limit();
 	}
 	wake.notify_one();
 	fetched.notify_all();
@@ -1125,6 +1134,68 @@ void CPController::kick() {
 	wake.notify_one();
 }
 
+uint64_t CPController::emulated_time() {
+	return clock->now() * TimeSync::TICKS_PER_CLOCK;
+}
+
+// CP_RB_WPTR was written: the commands up to it have to be done within
+// SUBMISSION_TICKS of emulated time. Without this the emulated time of a slow
+// host runs away from the GPU, and GX2 resets a GPU that works: before the
+// first flip GX2SwapScanBuffers allows only 3 swaps that are not displayed
+// yet [RE gx2.rpl, "GX2:Hang detected"], and the reset drops the commands, so
+// a program that needs longer for its first frame never shows one.
+void CPController::submit() {
+	std::lock_guard<std::mutex> guard(wake_lock);
+	uint32_t last = submissions.empty() ? (uint32_t)rb_rptr : submissions.back().end;
+	if (rb_wptr == last) return;
+	submissions.push_back({++submission_id, rb_wptr, emulated_time()});
+	update_limit();
+}
+
+// The packets up to rb_rptr are executed. Their submissions are finished when
+// the draws are done. Runs on the command processor thread.
+void CPController::pass_submissions() {
+	uint64_t id = 0;
+	{
+		std::lock_guard<std::mutex> guard(wake_lock);
+		for (const Submission &submission : submissions) {
+			if (submission.id > passed_id && submission.end == rb_rptr) {
+				id = submission.id;
+				break;
+			}
+		}
+		if (id == 0) return;
+		passed_id = id;
+	}
+	pm4.finish([this, id] { finish_submissions(id); });
+}
+
+void CPController::finish_submissions(uint64_t id) {
+	std::lock_guard<std::mutex> guard(wake_lock);
+	while (!submissions.empty() && submissions.front().id <= id) {
+		submissions.pop_front();
+	}
+	update_limit();
+}
+
+// Called with wake_lock held. While the GPU waits, the emulated time has to go
+// on: a core or a device ends the wait. The time after it counts from its end.
+void CPController::set_stalled(bool value) {
+	if (ring_stalled == value) return;
+	ring_stalled = value;
+	if (!value) {
+		uint64_t now = emulated_time();
+		for (Submission &submission : submissions) submission.time = now;
+	}
+	update_limit();
+}
+
+// Called with wake_lock held
+void CPController::update_limit() {
+	if (ring_stalled || submissions.empty()) time_sync->setLimit(TimeSync::NO_LIMIT);
+	else time_sync->setLimit(submissions.front().time + SUBMISSION_TICKS);
+}
+
 // On the console the command processor fetches the ring as soon as CP_RB_WPTR
 // is written and executes packets that only write registers or memory within
 // a few microseconds [V], while a draw takes longer. Waking the thread takes
@@ -1142,7 +1213,8 @@ void CPController::wait_fetched() {
 
 // The command processor runs on its own host thread, like the GPU runs next
 // to the CPU on the console: a PPC that submits commands does not execute
-// (and render) them itself any more. It does not take part in TimeSync: the
+// (and render) them itself any more. TimeSync bounds the emulated time that
+// the work may take (submit), not the order inside of it: the
 // packets up to the first draw of a kick are done when the write of
 // CP_RB_WPTR returns (wait_fetched), but for the writes of EVENT_WRITE_EOP
 // packets behind older draws; the draws and everything behind them
@@ -1178,6 +1250,8 @@ void CPController::thread_func() {
 		}
 
 		guard.lock();
+		// New work: the next pass decides
+		if (!work) set_stalled(waiting || rb_rptr != rb_wptr);
 		fetching = false;
 		drawing = false;
 		fetched.notify_all();
@@ -1218,6 +1292,9 @@ void CPController::reset() {
 	resets++;
 	std::lock_guard<std::mutex> guard(wake_lock);
 	work = false;
+	submissions.clear();
+	ring_stalled = false;
+	update_limit();
 	fetched.notify_all();
 }
 
@@ -1229,7 +1306,9 @@ void CPController::process() {
 
 	uint32_t bufsize = 2 << (rb_cntl & 0x3F);
 
-	while (pm4.run() && rb_rptr != rb_wptr) {
+	while (pm4.run()) {
+		pass_submissions();
+		if (rb_rptr == rb_wptr) break;
 		uint32_t value = physmem->read<uint32_t>(rb_base + rb_rptr * 4);
 		pm4.process(value);
 		rb_rptr = (rb_rptr + 1) % bufsize;
@@ -1281,6 +1360,7 @@ void CPController::write(uint32_t addr, uint32_t value) {
 		if (rb_cntl & RB_RPTR_WR_ENA) {
 			rb_rptr = rb_rptr_wr; // with pm4_lock (GPUController::uses_pm4)
 		}
+		submit();
 		kick();
 	}
 	else if (addr == CP_RB_WPTR_DELAY) rb_wptr_delay = value;
@@ -1712,10 +1792,10 @@ void GPUController::check_config_reg(uint32_t addr, const char *access) {
 }
 
 
-GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock, const std::string &backend) :
+GPUController::GPUController(PhysicalMemory *physmem, EmulatedClock *clock, TimeSync *time_sync, const std::string &backend) :
 	dc0("TV"),
 	dc1("DRC"),
-	cp(physmem, clock, &tiling, backend),
+	cp(physmem, clock, time_sync, &tiling, backend),
 	dma(physmem),
 	hdp(physmem, &tiling),
 	uvd(physmem)

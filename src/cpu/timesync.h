@@ -40,6 +40,9 @@ public:
 	// A core reports its time every STEP ticks (32 EmulatedClock ticks)
 	static const uint64_t STEP = 1024;
 
+	// setLimit without a limit
+	static const uint64_t NO_LIMIT = UINT64_MAX;
+
 	// Rounds of std::this_thread::yield before a waiting core sleeps [V]
 	static const int SPIN_ROUNDS = 4000;
 
@@ -62,6 +65,10 @@ public:
 	// is paused or disabled.
 	void advance(Processor *cpu, int core, uint64_t time);
 
+	// A device that works on its own host thread (the GPU command processor)
+	// holds the cores at this time until its work is done
+	void setLimit(uint64_t limit);
+
 	// Wakes the waiting cores so that they see that they were paused
 	void wake();
 
@@ -78,6 +85,7 @@ private:
 
 	std::atomic<uint64_t> times[CORES];
 	std::atomic<bool> active[CORES];
+	std::atomic<uint64_t> limit;
 	std::atomic<int> waiters;
 	bool coupled;
 

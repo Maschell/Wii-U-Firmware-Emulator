@@ -20,6 +20,7 @@ void TimeSync::reset() {
 		waitedMicros[i] = 0;
 		#endif
 	}
+	limit = NO_LIMIT;
 	waiters = 0;
 }
 
@@ -46,6 +47,12 @@ void TimeSync::leave(int core) {
 	changed.notify_all();
 }
 
+void TimeSync::setLimit(uint64_t limit) {
+	if (this->limit.exchange(limit) >= limit) return; // lower: nobody to wake
+	std::lock_guard<std::mutex> guard(mutex);
+	changed.notify_all();
+}
+
 void TimeSync::wake() {
 	std::lock_guard<std::mutex> guard(mutex);
 	changed.notify_all();
@@ -57,6 +64,7 @@ uint64_t TimeSync::time(int core) {
 
 bool TimeSync::mayRun(Processor *cpu, int core, uint64_t time) {
 	if (cpu->isPaused() || !cpu->isEnabled()) return true;
+	if (time > limit) return false;
 	for (int i = 0; i < CORES; i++) {
 		if (i != core && active[i] && time > times[i] + WINDOW) {
 			return false;
